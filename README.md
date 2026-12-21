@@ -157,6 +157,15 @@ with the PDK's library and wrappers untouched, and reports the difference;
 that run is what showed that one card per device type gave every
 multi-finger switch too much capacitance.
 
+The cards are no longer a necessity: vamos now reads the PDK's ngspice
+library and device wrappers as shipped (sv2ghdl c62c359). With them in place
+of the cards the twin reads the same on vamos, to less than a microvolt over
+twelve cycles; so the 2 mV against ngspice is between the two simulators,
+not between the cards and the library. The twin keeps its cards because a
+run with them takes 12 s where the library takes 31 s (two model sources to
+compile), and because the file then stands on its own; the tests hold the
+two together.
+
 Not circuits yet inside this twin: the supply and the two bias currents are
 ideal sources, and the resistors and capacitors are ideal elements. The
 blocks have no supply pins, so each twin carries its own supply.

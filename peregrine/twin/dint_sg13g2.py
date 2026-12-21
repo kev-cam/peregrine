@@ -64,12 +64,15 @@ def _nf(w, finger=2e-6):
     return max(1, int(round(w / finger)))
 
 
-def netlist(sub, size, note="", dialect="vamos", cards=None):
+def netlist(sub, size, note="", dialect="vamos", cards=None, pdk_root=None):
     """The twin as a SPICE file.  size: units, c_int, w_rst.
 
     dialect "vamos" uses model cards worked out from the PDK's files (`cards`,
     an sg13g2.Cards, which the file then carries); "ngspice" the PDK's own
-    device wrappers, for a run against the PDK's library.
+    device wrappers, for a run against the PDK's library; "pdk" those
+    wrappers with the lines that load the PDK's library and model source as
+    shipped, for a simulator that reads them itself (vamos does from sv2ghdl
+    c62c359 on: the file then names the PDK by its path and carries no model).
     """
     m = size["units"]
     p, n = "sg13_lv_pmos", "sg13_lv_nmos"
@@ -77,7 +80,7 @@ def netlist(sub, size, note="", dialect="vamos", cards=None):
         cards = sg13g2.Cards()
 
     def dev(name, d, g, s_, b, card, w, l, ng=1, mult=1):
-        if dialect == "ngspice":
+        if dialect in ("ngspice", "pdk"):
             return "x%s %s %s %s %s %s w=%.6g l=%.6g ng=%d m=%d" % (name, d, g, s_, b, card, w, l, ng, mult)
         return cards.mos(name, d, g, s_, b, card, w, l, ng, mult)
 
@@ -133,6 +136,13 @@ def netlist(sub, size, note="", dialect="vamos", cards=None):
         # the PDK's own).
         head += ["*", "* IHP SG13G2 low-voltage MOS models, typical corner, from the PDK's files:",
                  cards.text(VA_FILE).rstrip("\n")]
+    elif dialect == "pdk":
+        tech = os.path.join(sg13g2.pdk_root(pdk_root), sg13g2.PDK, "libs.tech")
+        psp = os.path.join(tech, "verilog-a", "psp103")
+        head += ["*", "* IHP SG13G2 low-voltage MOS: the PDK's library as shipped, typical corner",
+                 '.hdl "%s"' % os.path.join(psp, "psp103.va"),
+                 '.hdl "%s"' % os.path.join(psp, "psp103_nqs.va"),
+                 '.lib "%s" mos_tt' % os.path.join(tech, "ngspice", "models", "cornerMOSlv.lib")]
     return "\n".join(head + lines)
 
 

@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from peregrine import engine
@@ -74,6 +76,24 @@ class TestTwinNetlist(unittest.TestCase):
         net = dint_sg13g2.netlist("tk_dint_sg13g2", dict(units=1, c_int=10e-15, w_rst=6e-6), dialect="ngspice")
         self.assertEqual(re.search(r"^\.subckt (\S+) (.*)$", net, re.M).groups(),
                          ("tk_dint_sg13g2", " ".join(ports)))
+
+    def test_with_the_pdk_library_as_shipped(self):
+        # the PDK's wrappers, and the lines that load its model source and
+        # library: no card of pgrin's own
+        size = dict(units=1, c_int=10e-15, w_rst=6e-6)
+        root = tempfile.mkdtemp(prefix="pgrin-pdk-")
+        self.addCleanup(shutil.rmtree, root, True)
+        tech = os.path.join(root, "ihp-sg13g2", "libs.tech")
+        os.makedirs(tech)
+        net = dint_sg13g2.netlist("x", size, dialect="pdk", pdk_root=root)
+        self.assertIn('.hdl "%s/verilog-a/psp103/psp103.va"' % tech, net)
+        self.assertIn('.hdl "%s/verilog-a/psp103/psp103_nqs.va"' % tech, net)
+        self.assertIn('.lib "%s/ngspice/models/cornerMOSlv.lib" mos_tt' % tech, net)
+        self.assertNotIn(".model", net)
+        # the same devices as the form for ngspice
+        body = lambda t: [l for l in t.splitlines() if l.startswith("x")]
+        self.assertEqual(body(net), body(dint_sg13g2.netlist("x", size, dialect="ngspice")))
+        self.assertTrue(net.index(".lib ") < net.index(".subckt x "))
 
     def test_what_the_common_level_rejection_rests_on(self):
         net = dint_sg13g2.netlist("x", dict(units=1, c_int=10e-15, w_rst=6e-6), dialect="ngspice")
@@ -221,6 +241,31 @@ class TestTwinOnVamos(unittest.TestCase):
         self.assertIsNotNone(n, self.said)
         self.assertLess(abs(n["mean"]), 4e-3)
         self.assertLess(n["rms"], 2e-3)
+
+    def test_the_pdk_library_as_shipped_gives_the_same(self):
+        # The twin carries model cards that pgrin worked out from the PDK's
+        # files.  The same circuit with the PDK's own library and device
+        # wrappers, on the same simulator, must read the same: what is left
+        # against ngspice is then the simulators', not the cards'.
+        d = self.design
+        sub = self.record["subckt"]
+        size = self.record["size"]
+        sw = d.spec.swing
+        pairs = [(a * sw, b * sw) for a, b in ((0.5, 0.5), (1, 0), (0, 1), (0.75, 0.25), (1, 1), (0, 0), (0.5, 0.5))]
+        got = {}
+        for dialect, twins in (("vamos", os.path.join(self.ip, "twins")), ("pdk", os.path.join(self.tmp, "pdk"))):
+            if dialect == "pdk":
+                os.makedirs(twins)
+                with open(os.path.join(twins, sub + ".sp"), "w") as f:
+                    f.write(dint_sg13g2.netlist(sub, size, dialect="pdk"))
+            try:
+                waves, starts, tick = dint_sg13g2.simulate(d, twins, sub, pairs)
+            except ValueError as e:
+                if dialect == "pdk" and ".if is not supported" in str(e):
+                    self.skipTest("this vamos does not read the PDK's library (sv2ghdl c62c359 does)")
+                raise
+            got[dialect] = dint_sg13g2._readings(d, waves, starts, tick, ":ot")[1]
+        self.assertLess(float(np.max(np.abs(got["pdk"] - got["vamos"]))), 50e-6)
 
     def test_twin_does_what_the_block_does(self):
         m = self.record["measured"]
