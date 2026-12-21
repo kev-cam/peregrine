@@ -144,19 +144,35 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
             return float(np.trapezoid(v[last], t[last]) / (t[last][-1] - t[last][0]))
 
         # Alignment voltages over the last 100 symbols against the design.
+        # With ideal blocks they must sit where the engine says.  A twin
+        # moves them: then they must settle inside their range, and how far
+        # they moved is the result.
         k_d = b["vcdl"]["k_d"]
-        vph = mean(col("sync_vph"))
+        tol_t, tol_a = (0.10, 0.10) if twins else (0.03, 0.02)
+        vph_all = col("sync_vph")
+        vph = mean(vph_all)
         vph_want = b["sync"]["vph0"] - skew / k_d
-        res.update(vph=vph, vph_expected=vph_want)
-        tol_ph = 0.03 * ui / k_d                       # 3% of a symbol
-        verdict("timing", abs(vph - vph_want) <= tol_ph,
-                "vph %.4f V, design %.4f V (%+.2f%% of a symbol)"
-                % (vph, vph_want, 100.0 * (vph - vph_want) * k_d / ui))
+        wander = float(np.ptp(vph_all[last])) * k_d / ui
+        res.update(vph=vph, vph_expected=vph_want, vph_wander=wander)
+        at_limit = not (0.12 * s.vdd < vph < 0.88 * s.vdd)
+        verdict("timing", abs(vph - vph_want) <= tol_t * ui / k_d and not at_limit,
+                "vph %.4f V, design %.4f V (%+.2f%% of a symbol%s); it moves over %.2f%% of a symbol"
+                % (vph, vph_want, 100.0 * (vph - vph_want) * k_d / ui,
+                   ", at the end of its range" if at_limit else "", 100.0 * wander))
         vgn = mean(col("pred00_vgn"))
         vgn_want = b["sync"]["vgn0"] * (swing / s.swing if swing else 1.0)
         res.update(vgn=vgn, vgn_expected=vgn_want)
-        verdict("amplitude", abs(vgn - vgn_want) <= 0.02 * vgn_want,
+        verdict("amplitude", abs(vgn - vgn_want) <= tol_a * vgn_want,
                 "vgn %.4f V, design %.4f V (%+.2f%%)" % (vgn, vgn_want, 100.0 * (vgn / vgn_want - 1.0)))
+
+        # The matchers: each integrator's output at the decision against the
+        # integral of the squared difference of the waveforms it was given.
+        m = _matchers(design, t, col)
+        res.update(matchers=m)
+        verdict("matchers", 0.3 <= m["gain"] <= 1.5,
+                "outputs are %.3f of the ideal integral %+.1f mV, within %.1f mV rms; where the template "
+                "fits, rising edges read %+.2f mV against falling ones (ideal %+.2f mV)"
+                % (m["gain"], 1e3 * m["offset"], 1e3 * m["rms"], 1e3 * m["edge_twin"], 1e3 * m["edge_ideal"]))
 
         # The line at the receiver pad against the engine's pulse response.
         half = int(round(ui * 1e15)) // 2 * 1e-15
@@ -182,6 +198,55 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
         else:
             shutil.rmtree(work, ignore_errors=True)
             res["kept"] = False
+
+
+def _matchers(design, t, col, windows=200):
+    """Compare the integrators with the waveforms they integrate.
+
+    Over the last `windows` symbols: a line fitted through output against
+    ideal (gain, offset, rms residue), and the mean reading of the matcher
+    whose template fits, for rising edges minus falling edges.
+    """
+    s = design.spec
+    ui, tick = design.ui, design.tick
+    k_int = design.blocks["dint"]["k_int"]
+    sfx = ["%d%d" % (c, a) for c in design.contexts for a in (0, 1)]
+    en = col("dint00_en")
+    rise = np.nonzero((en[1:] > 0.5 * s.vdd) & (en[:-1] <= 0.5 * s.vdd))[0]
+    starts = t[rise] - s.reset_ticks * tick
+    starts = starts[starts + ui < t[-1]][-windows:]
+    rx = col("chan_b")
+    out = {x: col("cmp%s_%s" % (x[0], "p" if x[1] == "0" else "n")) for x in sfx}
+    tpl = {x: col("dint%s_tpl" % x) for x in sfx}
+    ideal = {x: [] for x in sfx}
+    got = {x: [] for x in sfx}
+    for w0 in starts:
+        i0, i1 = np.searchsorted(t, [w0, w0 + ui])
+        tm = t[i0:i1]
+        gate = np.clip(en[i0:i1] / s.vdd, 0.0, 1.0)
+        for x in sfx:
+            ideal[x].append(k_int * np.trapezoid(gate * (rx[i0:i1] - tpl[x][i0:i1]) ** 2, tm))
+            got[x].append(np.interp(w0 + (s.ticks - s.hold_ticks + 1) * tick, t, out[x]))
+    ideal = {x: np.array(v) for x, v in ideal.items()}
+    got = {x: np.array(v) for x, v in got.items()}
+    xi = np.concatenate([ideal[x] for x in sfx])
+    yi = np.concatenate([got[x] for x in sfx])
+    gain, offset = np.polyfit(xi, yi, 1)
+    rms = float(np.sqrt(np.mean((yi - (gain * xi + offset)) ** 2)))
+    # which template fits each window: follow the smaller ideal mismatch
+    bits, prev = [], 0
+    for k in range(len(starts)):
+        c = prev if s.history else 0
+        cur = int(ideal["%d1" % c][k] < ideal["%d0" % c][k])
+        bits.append(cur)
+        prev = cur
+    bits = np.array(bits)
+    before = np.r_[bits[0], bits[:-1]]
+    up, down = (before == 0) & (bits == 1), (before == 1) & (bits == 0)
+    r_key, f_key = ("01", "10") if s.history else ("01", "00")
+    edge = lambda v: float(v[r_key][up].mean() - v[f_key][down].mean()) if up.any() and down.any() else 0.0
+    return dict(gain=float(gain), offset=float(offset), rms=rms, edge_twin=edge(got),
+                edge_ideal=edge(ideal), windows=int(len(starts)))
 
 
 def _edit(path, pattern, repl):

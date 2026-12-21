@@ -62,6 +62,9 @@ def emit_harness(design, block_files, texts=None):
         "choose xa cells.sp -o %s;\n%s\n"
         "d2a hiv=%s lov=0 rf_time=%s node=*;\n"
         "a2d loth=%s hith=%s node=*;\n"
+        "// The digital blocks are ideal drivers: a transistor twin's control inputs are\n"
+        "// real gates, and the default 500.7 ohm source resistance cannot drive them.\n"
+        "map_by_node r=20 node=*;\n"
         % (n, n, "\n".join(uses), num(s.vdd), num(design.t_ctl), num(s.vdd / 2), num(s.vdd / 2)),
         0o644)
     links = "\n".join('ln -sf "../vams/%s" "%s"' % (f, f[:-5] + ".v") for f in structural)

@@ -40,6 +40,10 @@ taken from the system clock generator.
 ./pgrin gen --name falco --rate 16G --channel interposer --length 2m
 ./pgrin check falco            # simulate it and compare it with its design
 ./pgrin rate --channel organic --length 10m     # highest rate at the BER target
+
+./pgrin gen --name gyr --rate 4G --process sg13g2     # a link meant for IHP SG13G2
+./pgrin twin gyr dint          # build the transistor twin of its difference integrator
+./pgrin check gyr --twin dint  # the link again, with the twin in place of the block
 ```
 
 `pgrin gen` prints the design summary and writes:
@@ -56,11 +60,13 @@ taken from the system clock generator.
 values are illustrative, worked out from a stated geometry, and each can be
 overridden (`--r-per-m`, `--c-rx`, `--r-term` and so on).
 
-`pgrin` needs Python 3.10 or later with NumPy and SciPy. `pgrin check` also
-needs vamos (from [sv2ghdl](https://github.com/kev-cam/sv2ghdl)) with nvc,
-VACASK and OpenVAF-r: put `vamos` on `PATH` or set `VAMOS`, and set
+`pgrin` needs Python 3.10 or later with NumPy and SciPy. `pgrin check` and
+`pgrin twin` also need vamos (from [sv2ghdl](https://github.com/kev-cam/sv2ghdl))
+with nvc, VACASK and OpenVAF-r: put `vamos` on `PATH` or set `VAMOS`, and set
 `VAMOS_NVC`, `VAMOS_IVERILOG` and `VAMOS_VACASK_HOME` if the builds vamos
-should use are not the ones on `PATH`.
+should use are not the ones on `PATH`. `pgrin twin` reads the process's
+device models from your own copy of the PDK: set `PDK_ROOT` to the directory
+that holds `ihp-sg13g2`.
 
 ## The model
 
@@ -85,18 +91,94 @@ only wire blocks together; they declare their analog nets `electrical` under
 
 With `--history 0` the receiver has two matchers instead of four.
 
-## Twinning a block
+## Transistor twins
 
-On vamos each analog block runs as a SPICE cell, chosen by one line of
-`vamos/vcsAD.init`. To try another implementation of a block, name it:
+A twin is a SPICE subckt with the ports of the block it stands in for, built
+from a process's devices. On vamos each analog block runs as a SPICE cell
+chosen by one line of `vamos/vcsAD.init`, so a block is swapped by naming
+another subckt:
 
 ```sh
 ./pgrin check falco --twin falco_chan=chan_rlc.sp:chan_rlc
 ```
 
-This simulates the link with `falco_chan` replaced by the subckt `chan_rlc`
-of that file (same ports, in the same order) and applies the same checks.
-The tests do this with the channel written as plain R, L and C elements.
+runs the link with `falco_chan` replaced by the subckt `chan_rlc` of that
+file and applies the same checks.
+
+`pgrin twin DIR BLOCK` builds a twin itself. The link has to be generated
+for a process (`--process sg13g2`), which sets the supply and the integrator
+timing and range that suit it. The twin is sized by simulation to the
+block's parameters, measured beside the block on the same inputs, and written
+to `DIR/twins/` with a record of what was measured. `pgrin check DIR --twin
+BLOCK` then runs the link with it.
+
+One twin exists so far.
+
+### The difference integrator on IHP SG13G2
+
+`<name>_dint_sg13g2`, 1.2 V CMOS, about 0.5 mW. The inputs sit between
+ground and the swing, so they are PMOS. Two source-coupled pairs, each with
+one device eight times the other, feed two resistors in the same ratio; the
+voltage between the resistors is zero when the inputs are equal, whatever
+their common level does to the pairs, and grows as the square of their
+difference. A second pair turns that voltage into a current that NMOS
+switches steer onto the integration capacitor while `en` is high; a wide NMOS
+resets the capacitor to ground.
+
+For a 4 Gb/s link (2 mm interposer, 0.4 V swing), against the behavioral
+block:
+
+| measured | result |
+|---|---|
+| gain, differences up to half the swing | 0.93 of the block's |
+| gain at the full swing | 0.66: the response flattens for large differences |
+| either sign of the same difference | within 0.5 mV |
+| reading against the level of the inputs, ground to the swing | within 0.9 mV, 1.4 mV more in the first symbol after the level changes |
+| both inputs stepping together mid-window, rising against falling | 1.2 mV apart |
+| left at the end of the reset | 5 mV |
+| droop while holding | 0.8 mV per tick |
+| twin minus block over all tested points | 4.8 mV rms, 22 mV at the full swing |
+
+In the link, with all four integrators replaced: 450 bits checked and none
+wrong. The alignment loops stay in range but do not sit where they do with
+ideal blocks: the timing settles 4.5% of a symbol away and moves over 2%,
+and the gain settles 5.5% away. `pgrin check` reports this and each
+integrator's output against the integral of the waveforms it was given.
+
+Not circuits yet inside this twin: the supply and the two bias currents are
+ideal sources, and the resistors and capacitors are ideal elements. The
+blocks have no supply pins, so each twin carries its own supply.
+
+### What the twin showed
+
+- **Rate.** At 16 Gb/s a timing tick is 3.9 ps, a quarter of a 130 nm gate
+  delay; the behavioral blocks' control edges, a tick apart, cannot be built
+  there. SG13G2 CMOS fits about 5 Gb/s and below with 16 ticks, and `pgrin
+  gen --process sg13g2` says so above that.
+- **Control inputs are loads.** The reset switches of four integrators are
+  tens of microns of gate on one signal. The co-simulation's default 500 ohm source
+  could not drive them in two ticks: the integrators kept half of the
+  previous symbol and the link made errors. The harness now drives control
+  signals from 20 ohm; a transistor timing generator will need real drivers,
+  and their delay has to be taken out of the timing.
+- **The squarer must not see the level of the line.** The first version let
+  the pairs' tail currents set a pedestal. At a high line level the tail
+  sources run out of headroom, so the pedestal followed the level by 23 mV,
+  the timing detector read that as a timing error, and the loop ran to its
+  limit. A test with the inputs held in the middle of their range did not
+  show it. The twin's measurements now include every level from ground to
+  the swing and both inputs moving together.
+- **The alignment signals are small.** With the integrator's range set by
+  the wrong template's mismatch, 1% of a symbol of timing error is 0.1 mV at
+  the integrator outputs, and 1% of gain error 0.2 mV. Ideal blocks resolve
+  that; a circuit with millivolt effects only just does, and device mismatch
+  between the rising-edge and falling-edge matchers (not simulated here: one
+  typical corner, no mismatch) would be larger still. Two changes follow
+  from this, neither made yet: let the integrators saturate on the wrong
+  template and spend their range on the template that fits, and find the
+  timing error by moving one matcher's template back and forth in time
+  (the provisional's alternative) so that each matcher is compared only with
+  itself.
 
 ## How it has been checked
 
@@ -123,7 +205,8 @@ The BER estimate has been compared with a Monte Carlo of the decision rule at
 noise levels where errors can be counted; they agree to a few percent.
 
 Run the tests with `python3 -m unittest discover -s tests`. The end-to-end
-tests are skipped when vamos is not found.
+tests are skipped when vamos is not found, and the twin tests when
+`PDK_ROOT` is not set.
 
 ## Design notes
 
@@ -135,9 +218,9 @@ tests are skipped when vamos is not found.
   solves the two loops together, so the generated starting voltages and the
   BER estimate are taken at the real lock point.
 - **Integration window.** Of the 16 ticks in a symbol, one resets the
-  integrators and two hold the result for the decision and the alignment
-  samples; 13 integrate. Two integrators per matcher, used in turn, would get
-  the whole symbol.
+  integrators (two on SG13G2) and two hold the result for the decision and
+  the alignment samples; the rest integrate. Two integrators per matcher,
+  used in turn, would get the whole symbol.
 
 ## Not done yet
 
@@ -157,4 +240,5 @@ tests are skipped when vamos is not found.
   of the receiver's own circuits, which the behavioral blocks do not have.
 - The model has been simulated on vamos only, not on a commercial Verilog-AMS
   simulator.
-- Transistor twins, sizing for a process, and layout.
+- Twins of the other blocks, corners and mismatch for the one that exists,
+  supply pins on the blocks, and layout.

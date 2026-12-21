@@ -62,6 +62,25 @@ CHANNEL_PRESETS = {
 }
 
 
+# What a process asks of the link, where the specification leaves it open.
+# The entry with no name is the process-free default: ideal blocks only.
+PROCESS_PROFILES = {
+    None: dict(vdd=0.8, int_range=None, reset_ticks=1, hold_ticks=2),
+    # IHP SG13G2, 1.2 V low-voltage CMOS.  The integrators reset through a
+    # switch, and their output carries a pedestal that leaves about 0.12 V
+    # for the mismatch.
+    "sg13g2": dict(vdd=1.2, int_range=0.12, reset_ticks=2, hold_ticks=2),
+}
+
+
+# What a process cannot do, for the notes a design carries.
+PROCESS_LIMITS = {
+    # A 130 nm CMOS gate takes about 15 ps: control edges a tick apart need
+    # ticks of at least that order.
+    "sg13g2": dict(min_tick=12e-12),
+}
+
+
 @dataclass
 class LinkSpec:
     name: str = "pgrin_d2d"          # the IP name: prefix of every module and file
@@ -76,11 +95,15 @@ class LinkSpec:
     c_rx: float = None               # F, receiver pad
     r_tx: float = None               # ohm, driver output resistance
     r_term: float = None             # ohm to vterm at the receiver; 0 = unterminated
-    vdd: float = 0.8                 # V, logic supply of the control signals
+    process: str = None              # process the twins are built on; None = none yet
+    vdd: float = None                # V, logic supply of the control signals
     swing: float = 0.4               # V, driver swing (0 .. swing at the driver)
     t_edge: float = None             # s, driver edge time constant (None = UI/10)
     history: int = 1                 # earlier symbols a template knows (0 or 1)
     ticks: int = 16                  # timing ticks per UI
+    reset_ticks: int = None          # ticks that reset the integrators
+    hold_ticks: int = None           # ticks that hold the result (decision, alignment)
+    int_range: float = None          # V, largest integrator excursion (None = 0.6 vdd)
     steps: int = 8                   # template steps per UI
     template_bits: int = 6           # template level resolution; 0 = ideal
     skew_ticks: int = 1              # template skew used for phase alignment
@@ -97,10 +120,15 @@ class LinkSpec:
         if self.channel not in CHANNEL_PRESETS:
             raise ValueError("unknown channel %r (have: %s)"
                              % (self.channel, ", ".join(sorted(CHANNEL_PRESETS))))
+        if self.process not in PROCESS_PROFILES:
+            raise ValueError("unknown process %r (have: %s)" % (
+                self.process, ", ".join(sorted(p for p in PROCESS_PROFILES if p))))
         d = asdict(self)
-        for k, v in CHANNEL_PRESETS[self.channel].items():
+        for k, v in list(CHANNEL_PRESETS[self.channel].items()) + list(PROCESS_PROFILES[self.process].items()):
             if d.get(k) is None:
                 d[k] = v
+        if d["int_range"] is None:
+            d["int_range"] = 0.6 * d["vdd"]
         if d["t_edge"] is None:
             d["t_edge"] = 0.1 / d["rate"]
         s = LinkSpec(**d)
@@ -121,6 +149,14 @@ class LinkSpec:
             raise ValueError("ticks must be at least 8")
         if not 1 <= self.skew_ticks <= self.ticks // 8:
             raise ValueError("skew_ticks must be between 1 and ticks/8")
+        if self.reset_ticks < 1 or self.hold_ticks < 2:
+            raise ValueError("reset_ticks must be at least 1 and hold_ticks at least 2")
+        if self.skew_ticks > min(self.reset_ticks, self.hold_ticks):
+            raise ValueError("skew_ticks must not exceed reset_ticks or hold_ticks")
+        if self.reset_ticks + self.hold_ticks > self.ticks // 2:
+            raise ValueError("reset_ticks + hold_ticks must leave half the symbol to integrate")
+        if not 0 < self.int_range <= self.vdd:
+            raise ValueError("int_range must be positive and at most vdd")
         if self.rate <= 0 or self.length <= 0 or self.swing <= 0:
             raise ValueError("rate, length and swing must be positive")
         if self.word < 2:

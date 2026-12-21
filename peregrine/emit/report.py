@@ -32,6 +32,7 @@ def report_text(design):
         "| | |",
         "|---|---|",
         "| Rate | %s, NRZ |" % eng(s.rate, "b/s"),
+        "| Process | %s |" % (s.process or "none: ideal blocks only"),
         "| Channel | %s, %s: %s, %s, %s per metre |" % (
             s.channel, eng(s.length, "m"), eng(s.r_per_m, "ohm"), eng(s.l_per_m, "H"),
             eng(s.c_per_m, "F")),
@@ -43,7 +44,7 @@ def report_text(design):
         "| Templates | %d levels per symbol, %s |" % (
             s.steps, ("%d bits" % s.template_bits) if s.template_bits else "not quantised"),
         "| Window | starts %s after the data edge; %d of %d ticks integrate |" % (
-            eng(r["tau"], "s"), s.ticks - 3, s.ticks),
+            eng(r["tau"], "s"), r["integrate_ticks"], s.ticks),
         "| Worst margin | %s at the integrator outputs, %.1f sigma |" % (
             eng(r["v_margin_min"], "V"), r["q_min"]),
         "| Estimated BER | %s (target %.3g): %s |" % (
@@ -67,6 +68,8 @@ def report_text(design):
     for (ctx, sym), lv in sorted(design.levels.items()):
         lines.append("| %s | %d | %s |" % (ctx if s.history else "-", sym,
                                            " | ".join("%.4f" % (v + 0.0) for v in lv)))
+    if r["notes"]:
+        lines += ["", "## Notes", ""] + ["- " + n[0].upper() + n[1:] + "." for n in r["notes"]]
     lines += ["", "## Files", "",
               "- `vams/`: the Verilog-AMS model.  Analog blocks are `*.vams` with an `analog`",
               "  block, digital blocks are `*.v`, and `%s_tx`, `%s_rx` and `%s_tb` wire them"

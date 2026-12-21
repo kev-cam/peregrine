@@ -6,14 +6,15 @@ import sys
 
 from . import __version__
 from .emit.report import ber_text
-from .spec import LinkSpec, CHANNEL_PRESETS, parse_si, eng
+from .spec import LinkSpec, CHANNEL_PRESETS, PROCESS_PROFILES, parse_si, eng
 
 # (option, LinkSpec field, unit for parsing, help)
 _NUMBERS = [
     ("--rate", "rate", "b/s", "bit rate, e.g. 16G (default 16G)"),
     ("--length", "length", "m", "line length, e.g. 2m for 2 mm (default: the channel's)"),
     ("--swing", "swing", "V", "driver swing, e.g. 0.4 (default 0.4)"),
-    ("--vdd", "vdd", "V", "logic supply of the control signals (default 0.8)"),
+    ("--vdd", "vdd", "V", "logic supply of the control signals (default 0.8, or the process's)"),
+    ("--int-range", "int_range", "V", "largest integrator excursion (default 0.6 vdd, or the process's)"),
     ("--r-per-m", "r_per_m", "ohm", "line resistance per metre"),
     ("--l-per-m", "l_per_m", "H", "line inductance per metre"),
     ("--c-per-m", "c_per_m", "F", "line capacitance per metre"),
@@ -32,6 +33,8 @@ _NUMBERS = [
 _INTEGERS = [
     ("--history", "history", "earlier symbols each template knows: 0 or 1 (default 1)"),
     ("--ticks", "ticks", "timing ticks per symbol (default 16)"),
+    ("--reset-ticks", "reset_ticks", "ticks that reset the integrators (default 1, or the process's)"),
+    ("--hold-ticks", "hold_ticks", "ticks that hold the result (default 2)"),
     ("--steps", "steps", "template levels per symbol (default 8)"),
     ("--template-bits", "template_bits", "bits of a template level; 0 = not quantised (default 6)"),
     ("--skew-ticks", "skew_ticks", "template skew used for timing alignment (default 1)"),
@@ -44,6 +47,9 @@ def _link_arguments(p):
                                   "(default: made from the channel and rate)")
     p.add_argument("--channel", default="interposer", choices=sorted(CHANNEL_PRESETS),
                    help="channel preset (default interposer)")
+    p.add_argument("--process", choices=sorted(k for k in PROCESS_PROFILES if k),
+                   help="process the transistor twins will be built on: sets the supply and the "
+                        "integrator timing and range that suit it")
     for opt, _, _, text in _NUMBERS:
         p.add_argument(opt, help=text)
     for opt, _, text in _INTEGERS:
@@ -51,7 +57,7 @@ def _link_arguments(p):
 
 
 def _spec(args):
-    kw = dict(channel=args.channel)
+    kw = dict(channel=args.channel, process=args.process)
     for opt, key, unit, _ in _NUMBERS:
         v = getattr(args, key)
         if v is not None:
@@ -82,7 +88,7 @@ def _summary(design):
             100.0 * r["lock_offset"] / r["ui"]),
         "  amplitude lock    template gain %.3f" % r["gain_lock"],
         "  line energy       %s per bit" % eng(r["energy_line"], "J"),
-    ])
+    ] + ["  note: " + n for n in r["notes"]])
 
 
 def cmd_gen(args):
@@ -118,13 +124,25 @@ def cmd_rate(args):
 
 def cmd_check(args):
     from .check import check, format_result
+    from .check import load
+    from .twin import twin_paths
     twins = {}
     for t in args.twin or []:
+        if "=" not in t:
+            # a block by its short name: the twin `pgrin twin` wrote for it
+            name, _, design = load(args.dir)
+            path, subckt = twin_paths(args.dir, name, t, design.spec.process)
+            if not os.path.isfile(path):
+                print("pgrin: no twin of %r in %s: run `pgrin twin %s %s` first"
+                      % (t, os.path.join(args.dir, "twins"), args.dir, t), file=sys.stderr)
+                return 2
+            twins["%s_%s" % (name, t)] = (path, subckt)
+            continue
         try:
             block, rest = t.split("=", 1)
             path, subckt = rest.rsplit(":", 1)
         except ValueError:
-            print("pgrin: --twin takes BLOCK=FILE:SUBCKT, not %r" % t, file=sys.stderr)
+            print("pgrin: --twin takes a block name or BLOCK=FILE:SUBCKT, not %r" % t, file=sys.stderr)
             return 2
         twins[block] = (path, subckt)
     res = check(args.dir, symbols=args.symbols, settle=args.settle,
@@ -133,6 +151,18 @@ def cmd_check(args):
                 twins=twins, keep=args.keep)
     print(format_result(res))
     return 0 if res["ok"] else 1
+
+
+def cmd_twin(args):
+    from .twin import build
+    from .twin import dint_sg13g2
+    from .check import load
+    record = build(args.dir, args.block, pdk_root=args.pdk_root)
+    _, _, design = load(args.dir)
+    print(dint_sg13g2.summary(record, design))
+    print("  wrote %s" % os.path.join(args.dir, "twins", record["file"]))
+    print("Run the link with it: pgrin check %s --twin %s" % (args.dir, args.block))
+    return 0
 
 
 def main(argv=None):
@@ -156,10 +186,17 @@ def main(argv=None):
     p.add_argument("--settle", type=int, default=450, help="symbols before errors count (default 450)")
     p.add_argument("--skew", help="receiver clock offset, e.g. 3p")
     p.add_argument("--swing", help="driver swing in the testbench, e.g. 0.44")
-    p.add_argument("--twin", action="append", metavar="BLOCK=FILE:SUBCKT",
-                   help="simulate BLOCK as the SPICE subckt SUBCKT of FILE (may repeat)")
+    p.add_argument("--twin", action="append", metavar="BLOCK",
+                   help="simulate a block as its twin: a short name (dint) for the twin "
+                        "`pgrin twin` wrote, or MODULE=FILE:SUBCKT for any SPICE subckt (may repeat)")
     p.add_argument("--keep", action="store_true", help="keep the run directory")
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("twin", help="build the transistor twin of a block of a generated IP")
+    p.add_argument("dir", help="directory written by `pgrin gen --process ...`")
+    p.add_argument("block", choices=["dint"], help="the block: dint = difference integrator")
+    p.add_argument("--pdk-root", help="where the PDK is (default: $PDK_ROOT)")
+    p.set_defaults(func=cmd_twin)
 
     args = parser.parse_args(argv)
     if not args.command:

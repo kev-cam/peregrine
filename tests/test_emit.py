@@ -91,6 +91,11 @@ class TestEmit(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "generate it again"):
             load(other)
 
+    def test_harness_drives_control_inputs_hard(self):
+        # Real gates on a control input need a low source resistance.
+        with open(os.path.join(self.tmp, "vamos", "vcsAD.init")) as f:
+            self.assertIn("map_by_node r=20 node=*;", f.read())
+
     def test_history_zero_has_two_matchers(self):
         texts = emit_blocks(engine.design_link(LinkSpec(name="kite", history=0)))
         self.assertEqual(sorted(f for f in texts if "_pred" in f), ["kite_pred00.vams", "kite_pred01.vams"])

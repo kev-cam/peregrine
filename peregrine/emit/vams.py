@@ -277,8 +277,8 @@ endmodule
     out[n + "_tgen.v"] = _header(design, (n + "_tgen", "timing generator"), "Digital") + """`timescale 1fs/1fs
 
 // Divides the symbol into {ns} ticks of {tick} fs from each edge of the delayed
-// clock.  Counted from tick `coarse`: tick 0 resets the integrators, ticks 1
-// to {last} integrate, tick {hold} holds, and tick {smp} is the decision (smp).
+// clock.  Counted from tick `coarse`: ticks 0 to {rlast} reset the integrators,
+// ticks {first} to {last} integrate, the rest hold, and tick {smp} is the decision (smp).
 // The one-hot phases step through the {k} template levels on time (ph_n),
 // {skew} tick early (ph_e) and {skew} tick late (ph_l).
 module {n}_tgen (clk_d, coarse, rst, en, smp, ph_e, ph_n, ph_l);
@@ -301,8 +301,8 @@ module {n}_tgen (clk_d, coarse, rst, en, smp, ph_e, ph_n, ph_l);
   always @(posedge clk_d) begin
     for (t = 0; t < {ns}; t = t + 1) begin
       w = (t + {ns} - coarse) % {ns};
-      rst_r = (w == 0);
-      en_r  = (w >= 1 && w <= {last});
+      rst_r = (w <= {rlast});
+      en_r  = (w >= {first} && w <= {last});
       smp_r = (w == {smp});
       n_r   = 1 << (w / {per});
       e_r   = 1 << (((w + {skew}) % {ns}) / {per});
@@ -312,7 +312,8 @@ module {n}_tgen (clk_d, coarse, rst, en, smp, ph_e, ph_n, ph_l);
   end
 endmodule
 """.format(n=n, ns=s.ticks, tick=tick_fs, k=k, km1=k - 1, per=per, skew=s.skew_ticks,
-           last=s.ticks - 3, hold=s.ticks - 2, smp=s.ticks - 1)
+           rlast=s.reset_ticks - 1, first=s.reset_ticks, last=s.ticks - s.hold_ticks - 1,
+           smp=s.ticks - s.hold_ticks + 1)
 
     hist = s.history
     out[n + "_des.v"] = _header(design, (n + "_des", "decision, deserializer and alignment strobes"),

@@ -20,7 +20,7 @@ import numpy as np
 from scipy.special import erfc
 
 from . import channel
-from .spec import LinkSpec
+from .spec import LinkSpec, PROCESS_LIMITS, eng
 
 SUB = 8                 # waveform samples per timing tick
 MAX_POST = 9            # earlier symbols enumerated exactly
@@ -71,13 +71,13 @@ class Design:
 def _weights(spec, osr, t_ctl, dt):
     """Integration weight over the window: 1 while the integrator is enabled.
 
-    Tick 0 resets the integrators, ticks 1 .. ticks-3 integrate, and the last
-    two ticks hold the result for the decision and the alignment samples.
-    The enable follows its control edge linearly over t_ctl.
+    The first reset_ticks reset the integrators, the last hold_ticks hold the
+    result for the decision and the alignment samples, and the ticks between
+    integrate.  The enable follows its control edge linearly over t_ctl.
     """
     sub = osr // spec.ticks
     t = (np.arange(osr) + 0.5) * dt
-    t_on, t_off = sub * dt, (spec.ticks - 2) * sub * dt
+    t_on, t_off = spec.reset_ticks * sub * dt, (spec.ticks - spec.hold_ticks) * sub * dt
     up = np.clip((t - t_on) / t_ctl, 0.0, 1.0)
     down = np.clip((t - t_off) / t_ctl, 0.0, 1.0)
     return up - down
@@ -338,7 +338,7 @@ def design_link(spec):
 
     # --- block parameters ----------------------------------------------------
     b = {}
-    v_int = 0.6 * s.vdd                      # largest integrator output
+    v_int = s.int_range                      # largest integrator output
     k_int = v_int / float(dd.max())          # volts per V^2 s
     c_int = 20e-15
     b["dint"] = dict(c=c_int, gm2=k_int * c_int, g_rst=8.0 * c_int / tick, k_int=k_int)
@@ -369,13 +369,21 @@ def design_link(spec):
     b["drv"] = dict(tau=s.t_edge)
     d.blocks = b
 
+    notes = []
+    limit = PROCESS_LIMITS.get(s.process, {})
+    if tick < limit.get("min_tick", 0.0):
+        notes.append("a tick is %s, shorter than a gate delay on %s: the timing the blocks assume "
+                     "(control edges a tick apart) cannot be built at this rate; %s or slower fits"
+                     % (eng(tick, "s"), s.process, eng(1.0 / (s.ticks * limit["min_tick"]), "b/s")))
     d.report = dict(
+        notes=notes,
         ui=ui, tick=tick, t_ctl=t_ctl, tau=d.tau, n_post=d.n_post,
         lock_offset=z, gain_lock=g_lock, k_pd=k_pd, k_g=k_g,
         q_min=qmin, ber=ber, ber_target=s.ber, meets_ber=bool(ber <= s.ber),
         margin_min=float(margin.min()), margin_typ=float(np.median(margin)),
         v_margin_min=v_margin, v_int_max=v_int,
         matchers=2 * len(d.contexts),
+        integrate_ticks=s.ticks - s.reset_ticks - s.hold_ticks,
         energy_line=channel.line_energy_per_bit(s),
         pd_curve=dict(shift=shifts.tolist(), e=e_p.tolist()),
         gain_curve=dict(gain=gains.tolist(), e=e_g.tolist()),
