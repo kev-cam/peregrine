@@ -1,0 +1,424 @@
+"""Design engine: from a link specification to every number the IP needs.
+
+The receiver does not sample an eye.  For each symbol it could be receiving
+it holds an expected waveform (a template), integrates the squared difference
+between the line and each template over the symbol, and takes the symbol
+whose template differs least (US 12,206,442).  It stays aligned by skewing
+the templates of the two edge directions in opposite directions in time, and
+by dithering the template amplitude: the difference between the two skewed
+mismatches says which way the timing has drifted, the difference between the
+two dithered mismatches says which way the amplitude has.
+
+For a short die-to-die link the channel is fixed hardware, so the templates
+are worked out here, from the channel, and built into the IP.
+"""
+
+from dataclasses import dataclass, field
+import math
+
+import numpy as np
+from scipy.special import erfc
+
+from . import channel
+from .spec import LinkSpec
+
+SUB = 8                 # waveform samples per timing tick
+MAX_POST = 9            # earlier symbols enumerated exactly
+
+
+def qfunc(x):
+    return 0.5 * erfc(np.asarray(x) / math.sqrt(2.0))
+
+
+def timing_class(history, ctx, sym):
+    """'late', 'early' or 'nom': which way a matcher's template is skewed.
+
+    The matcher that sees rising edges is skewed late and the one that sees
+    falling edges early.  With no history every 1 is treated as rising and
+    every 0 as falling.
+    """
+    if history == 0:
+        return "late" if sym else "early"
+    if ctx == 0 and sym == 1:
+        return "late"
+    if ctx == 1 and sym == 0:
+        return "early"
+    return "nom"
+
+
+@dataclass
+class Design:
+    spec: LinkSpec
+    ui: float
+    osr: int
+    dt: float
+    tick: float
+    t_ctl: float                    # ramp time of every control edge
+    pulse: np.ndarray               # response to a +1 symbol, from the data edge
+    v_dc: float                     # resting level of the receiver pad
+    tau: float = 0.0                # window start, after the data edge
+    n_post: int = 0
+    levels: dict = field(default_factory=dict)     # (ctx, sym) -> template levels
+    weights: np.ndarray = None      # integration weight over the window
+    report: dict = field(default_factory=dict)
+    blocks: dict = field(default_factory=dict)
+
+    @property
+    def contexts(self):
+        return [0, 1] if self.spec.history else [0]
+
+
+def _weights(spec, osr, t_ctl, dt):
+    """Integration weight over the window: 1 while the integrator is enabled.
+
+    Tick 0 resets the integrators, ticks 1 .. ticks-3 integrate, and the last
+    two ticks hold the result for the decision and the alignment samples.
+    The enable follows its control edge linearly over t_ctl.
+    """
+    sub = osr // spec.ticks
+    t = (np.arange(osr) + 0.5) * dt
+    t_on, t_off = sub * dt, (spec.ticks - 2) * sub * dt
+    up = np.clip((t - t_on) / t_ctl, 0.0, 1.0)
+    down = np.clip((t - t_off) / t_ctl, 0.0, 1.0)
+    return up - down
+
+
+def _staircase(levels, spec, osr, t_ctl, dt):
+    """The template waveform a set of step levels gives over one window.
+
+    Each level is selected for one step; the output crosses from one level to
+    the next linearly over t_ctl, starting at the step boundary.  The first
+    step is entered from the last (the selection is cyclic).
+    """
+    k = spec.steps
+    per = osr // k
+    t = (np.arange(osr) + 0.5) * dt
+    step = np.minimum((t / (per * dt)).astype(int), k - 1)
+    frac = np.clip((t - step * per * dt) / t_ctl, 0.0, 1.0)
+    lv = np.asarray(levels, dtype=float)
+    return lv[step - 1] * (1.0 - frac) + lv[step] * frac
+
+
+class _Eval:
+    """Mismatch of every enumerated bit pattern against the templates."""
+
+    def __init__(self, design, tau_idx):
+        d = design
+        self.d = d
+        self.tau_idx = tau_idx
+        # Symbols enumerated: one later (the next symbol's start can fall in
+        # the window), the cursor, and n_post earlier ones.
+        self.offsets = [-1] + list(range(0, d.n_post + 1))
+        nb = len(self.offsets)
+        pats = ((np.arange(2 ** nb)[:, None] >> np.arange(nb)[None, :]) & 1) * 2.0 - 1.0
+        self.bits = pats                      # column i belongs to offsets[i]
+        self.cur = (pats[:, 1] > 0).astype(int)
+        self.prev = (pats[:, 2] > 0).astype(int) if nb > 2 else np.zeros(len(pats), int)
+
+    def rows(self, shift=0):
+        """Line waveform over the window for every pattern (shift in samples)."""
+        d = self.d
+        osr = d.osr
+        w = np.zeros((len(self.offsets), osr))
+        for i, j in enumerate(self.offsets):
+            a = self.tau_idx + shift + j * osr
+            idx = a + np.arange(osr)
+            ok = (idx >= 0) & (idx < len(d.pulse))
+            w[i, ok] = d.pulse[idx[ok]]
+        # Summed term by term: a threaded matrix product is slower here.
+        rows = np.full((len(self.bits), osr), d.v_dc)
+        for i in range(len(self.offsets)):
+            rows += self.bits[:, i:i + 1] * w[i][None, :]
+        return rows, w
+
+    def residual_rms(self, shift=0):
+        """RMS line voltage, over the window, of symbols not enumerated."""
+        d = self.d
+        osr = d.osr
+        acc = np.zeros(osr)
+        j = d.n_post + 1
+        while True:
+            a = self.tau_idx + shift + j * osr
+            if a >= len(d.pulse):
+                break
+            seg = d.pulse[a:a + osr]
+            acc[:len(seg)] += seg ** 2
+            j += 1
+        return np.sqrt(acc)
+
+
+def _ideal_templates(ev, spec, v_dc):
+    """Expected waveform of each (context, symbol), from the channel itself."""
+    _, w = ev.rows()
+    out = {}
+    for ctx in ([0, 1] if spec.history else [0]):
+        for sym in (0, 1):
+            e = v_dc + (2 * sym - 1) * w[1]
+            if spec.history:
+                e = e + (2 * ctx - 1) * w[2]
+            out[(ctx, sym)] = e
+    return out
+
+
+def _levels(ideal, weights, spec, osr):
+    """Step levels of a template: the weighted mean of each step, quantised."""
+    per = osr // spec.steps
+    lv = []
+    for k in range(spec.steps):
+        seg = slice(k * per, (k + 1) * per)
+        wsum = weights[seg].sum()
+        lv.append(float((ideal[seg] * weights[seg]).sum() / wsum) if wsum > 1e-9
+                  else float(ideal[seg].mean()))
+    lv = np.array(lv)
+    if spec.template_bits:
+        fs = full_scale(spec)
+        lsb = fs / (2 ** spec.template_bits - 1)
+        lv = np.clip(np.round(lv / lsb), 0, 2 ** spec.template_bits - 1) * lsb
+    return lv + 0.0                     # no negative zero
+
+
+def full_scale(spec):
+    """Full-scale voltage of the template levels."""
+    return 1.25 * spec.swing
+
+
+def _used_templates(design, levels, gain=1.0):
+    """Template waveforms as the matchers see them: staircase, skewed."""
+    s, d = design.spec, design
+    sub = d.osr // s.ticks
+    out = {}
+    for (ctx, sym), lv in levels.items():
+        wave = gain * _staircase(lv, s, d.osr, d.t_ctl, d.dt)
+        cls = timing_class(s.history, ctx, sym)
+        if cls == "late":
+            wave = np.roll(wave, s.skew_ticks * sub)
+        elif cls == "early":
+            wave = np.roll(wave, -s.skew_ticks * sub)
+        out[(ctx, sym)] = wave
+    return out
+
+
+def _mismatch(ev, design, used, shift=0):
+    """(D[pattern, sym], rows): integrated squared mismatch for both symbols."""
+    rows, _ = ev.rows(shift)
+    w = design.weights
+    dd = np.zeros((len(rows), 2))
+    for ctx in design.contexts:
+        sel = (ev.prev == ctx) if design.spec.history else slice(None)
+        for sym in (0, 1):
+            diff = rows[sel] - used[(ctx, sym)][None, :]
+            dd[sel, sym] = (w[None, :] * diff ** 2).sum(axis=1) * design.dt
+    return dd, rows
+
+
+def _margins(ev, design, used, shift=0):
+    """Per pattern: margin D_wrong - D_right and its noise sigma."""
+    s, d = design.spec, design
+    dd, rows = _mismatch(ev, d, used, shift)
+    idx = np.arange(len(rows))
+    margin = dd[idx, 1 - ev.cur] - dd[idx, ev.cur]
+    w = d.weights
+    resid = ev.residual_rms(shift)
+    slope = np.gradient(rows, d.dt, axis=1)
+    var = np.zeros(len(rows))
+    for ctx in d.contexts:
+        sel = (ev.prev == ctx) if s.history else np.ones(len(rows), bool)
+        for sym in (0, 1):
+            m = sel & (ev.cur == sym)
+            dif = used[(ctx, sym)] - used[(ctx, 1 - sym)]     # right - wrong
+            wd = w * dif
+            # The decision statistic moves by 2 * integral(w * dif * noise).
+            v_white = 2.0 * s.noise_density ** 2 * (w * w * dif * dif).sum() * d.dt
+            v_slow = 4.0 * s.noise_slow ** 2 * (wd.sum() * d.dt) ** 2
+            v_isi = 4.0 * ((wd * resid).sum() * d.dt) ** 2
+            v_jit = 4.0 * (s.jitter * d.ui) ** 2 * ((slope[m] * wd[None, :]).sum(axis=1) * d.dt) ** 2
+            var[m] = v_white + v_slow + v_isi + v_jit
+    return margin, np.sqrt(var), dd
+
+
+def _figure(ev, design, used, shift=0):
+    margin, sigma, dd = _margins(ev, design, used, shift)
+    q = margin / np.maximum(sigma, 1e-300)
+    return float(q.min()), float(qfunc(q).mean()), margin, sigma, dd
+
+
+def design_link(spec):
+    """Work the specification out into a Design."""
+    s = spec.resolved()
+    ui = 1.0 / s.rate
+    osr = s.ticks * SUB
+    tick = ui / s.ticks
+    t_ctl = tick / 4.0
+    pulse, dt = channel.pulse_response(s, osr, t_ctl)
+    v_dc = s.swing / 2.0
+    d = Design(spec=s, ui=ui, osr=osr, dt=dt, tick=tick, t_ctl=t_ctl, pulse=pulse, v_dc=v_dc)
+    d.weights = _weights(s, osr, t_ctl, dt)
+    d.n_post = int(min(MAX_POST, max(2, len(pulse) // osr)))
+
+    # --- where the window sits: the start that gives the widest margin ------
+    peak = int(np.argmax(np.abs(pulse)))
+    best = None
+    for tau_idx in range(max(0, peak - 2 * osr), peak + osr // 2, SUB // 2):
+        ev = _Eval(d, tau_idx)
+        levels = {k: _levels(v, d.weights, s, osr)
+                  for k, v in _ideal_templates(ev, s, v_dc).items()}
+        qmin, ber, *_ = _figure(ev, d, _used_templates(d, levels))
+        if best is None or qmin > best[0]:
+            best = (qmin, tau_idx, levels)
+    _, tau_idx, levels = best
+    ev = _Eval(d, tau_idx)
+    d.tau = tau_idx * dt
+    d.levels = levels
+    used = _used_templates(d, levels)
+
+    # --- where the alignment loops settle -------------------------------------
+    # The phase detector is the mismatch of the falling-edge matcher (skewed
+    # early) minus that of the rising-edge matcher (skewed late); the gain
+    # detector is the mismatch with the amplitude dithered up minus down.
+    # Each sees the other's dither, so they are solved together.
+    rising = (ev.prev == 0) & (ev.cur == 1)
+    falling = (ev.prev == 1) & (ev.cur == 0)
+    eps = s.gain_dither
+
+    # Mismatch against a template scaled by g is A - 2 g B + g^2 C, so the
+    # three sums are taken once for each window shift.
+    r_key, f_key = ((0, 1), (1, 0)) if s.history else ((0, 1), (0, 0))
+    unit = _used_templates(d, levels)
+    w = d.weights
+    k_lo, k_hi = -osr // 4 - 2, osr // 4 + 2
+    sums = {}
+    for k in range(k_lo, k_hi + 1):
+        rows, _ = ev.rows(k)
+        ent = []
+        for sel, key in ((falling, f_key), (rising, r_key)):
+            r_, u_ = rows[sel], unit[key]
+            ent.append(((w * r_ * r_).sum(axis=1).mean() * dt,
+                        (w * r_ * u_).sum(axis=1).mean() * dt,
+                        (w * u_ * u_).sum() * dt))
+        sums[k] = ent
+
+    def edges(shift, g):
+        """Mean mismatch of (falling, rising) edges at a window shift (s)."""
+        lo = int(math.floor(shift / dt))
+        frac = shift / dt - lo
+        out = []
+        for i in (0, 1):
+            v = [a_ - 2.0 * g * b_ + g * g * c_ for a_, b_, c_ in (sums[lo][i], sums[lo + 1][i])]
+            out.append(v[0] * (1.0 - frac) + v[1] * frac)
+        return out
+
+    def detectors(shift, g):
+        fu, ru = edges(shift, g * (1 + eps))
+        fd, rd = edges(shift, g * (1 - eps))
+        return ((fu - ru) + (fd - rd)) / 2.0, ((fu + ru) - (fd + rd)) / 2.0
+
+    shifts = np.arange(-osr // 4, osr // 4 + 1) * dt
+    gains = np.linspace(0.8, 1.2, 41)
+    z, g_lock = 0.0, 1.0
+    for _ in range(4):
+        e_p = np.array([detectors(sh, g_lock)[0] for sh in shifts])
+        z = _zero_crossing(shifts, e_p)
+        e_g = np.array([detectors(z, g)[1] for g in gains])
+        g_lock = _zero_crossing(gains, e_g)
+    # Positive shift = window late: e_p falls through zero at the lock point.
+    k_pd = (detectors(z + dt, g_lock)[0] - detectors(z - dt, g_lock)[0]) / (2 * dt)
+    k_g = (detectors(z, g_lock + 0.01)[1] - detectors(z, g_lock - 0.01)[1]) / 0.02
+    lock_shift = int(round(z / dt))
+
+    # --- margins where the loops settle, at either end of the dither ---------
+    margin = sigma = dd = None
+    qmin, ber = math.inf, 0.0
+    for sign in (+1, -1):
+        u = _used_templates(d, levels, g_lock * (1 + sign * eps))
+        q1, b1, m1, s1, d1 = _figure(ev, d, u, lock_shift)
+        qmin, ber = min(qmin, q1), max(ber, b1)
+        if margin is None or m1.min() < margin.min():
+            margin, sigma = m1, s1
+        dd = d1 if dd is None else np.maximum(dd, d1)
+
+    # --- block parameters ----------------------------------------------------
+    b = {}
+    v_int = 0.6 * s.vdd                      # largest integrator output
+    k_int = v_int / float(dd.max())          # volts per V^2 s
+    c_int = 20e-15
+    b["dint"] = dict(c=c_int, gm2=k_int * c_int, g_rst=8.0 * c_int / tick, k_int=k_int)
+    v_margin = k_int * float(margin.min())
+    b["cmp"] = dict(v_lin=1e-3)
+    b["qor"] = dict(v_q=0.25 * v_margin)
+    # Voltage-controlled delay: a ramp started by the clock, compared with vph.
+    k_d = ui / (2.0 * s.vdd)                 # seconds per volt
+    c_ramp = 10e-15
+    b["vcdl"] = dict(c=c_ramp, i0=c_ramp / k_d, g_dis=40.0 * c_ramp / ui, k_d=k_d, v_lin=2e-3)
+    x = (d.tau + z - t_ctl / 2.0 - k_d * s.vdd / 2.0) % ui
+    coarse = int(round(x / tick))
+    vph0 = s.vdd / 2.0 + (x - coarse * tick) / k_d
+    b["tgen"] = dict(coarse=coarse % s.ticks, tick=tick)
+    # Alignment loops: sample-and-hold of the matched mismatch, then integrate.
+    tc = s.sync_tc * ui
+    c_h, c_loop = 5e-15, 50e-15
+    e_scale = 2.0 * k_int                    # two holds per side
+    gp = c_loop / (tc * k_d * e_scale * abs(k_pd))
+    vgn0 = s.vdd / 2.0
+    gg = c_loop * vgn0 / (tc * e_scale * abs(k_g))
+    b["sync"] = dict(c_h=c_h, g_s=6.0 * c_h / tick, c_loop=c_loop, gp=gp, gg=gg,
+                     vph0=vph0, vgn0=vgn0 * g_lock, vgn_unit=vgn0,
+                     g_init=20.0 * c_loop / ui)
+    b["pred"] = dict(eps=eps, vgn_unit=vgn0)
+    n_seg, r_seg, l_seg, c_seg = channel.segment_values(s)
+    b["chan"] = dict(n=n_seg, r=r_seg, l=l_seg, c=c_seg)
+    b["drv"] = dict(tau=s.t_edge)
+    d.blocks = b
+
+    d.report = dict(
+        ui=ui, tick=tick, t_ctl=t_ctl, tau=d.tau, n_post=d.n_post,
+        lock_offset=z, gain_lock=g_lock, k_pd=k_pd, k_g=k_g,
+        q_min=qmin, ber=ber, ber_target=s.ber, meets_ber=bool(ber <= s.ber),
+        margin_min=float(margin.min()), margin_typ=float(np.median(margin)),
+        v_margin_min=v_margin, v_int_max=v_int,
+        matchers=2 * len(d.contexts),
+        energy_line=channel.line_energy_per_bit(s),
+        pd_curve=dict(shift=shifts.tolist(), e=e_p.tolist()),
+        gain_curve=dict(gain=gains.tolist(), e=e_g.tolist()),
+    )
+    return d
+
+
+def _zero_crossing(x, y):
+    """The zero crossing of y(x) nearest the middle of x (linear interpolation)."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    mid = x[len(x) // 2]
+    cross = []
+    for i in range(len(x) - 1):
+        if y[i] == 0.0:
+            cross.append(x[i])
+        elif y[i] * y[i + 1] < 0:
+            cross.append(x[i] - y[i] * (x[i + 1] - x[i]) / (y[i + 1] - y[i]))
+    if not cross:
+        raise ValueError("the alignment detector has no lock point in its range; "
+                         "the channel leaves too little of the symbol to match")
+    return float(min(cross, key=lambda c: abs(c - mid)))
+
+
+def max_rate(spec, lo=None, hi=None, steps=24):
+    """Highest rate that still meets the BER target on this channel.
+
+    Returns (rate, [(rate, ber), ...]).  This is the walk up the rate against
+    BER curve that a deterministic link can do ahead of time.  The walk stops
+    at the first rate that fails; `rate` is None if the lowest one does.
+    """
+    s = spec.resolved()
+    lo = lo or s.rate / 4.0
+    hi = hi or s.rate * 8.0
+    table, best = [], None
+    for r in np.geomspace(lo, hi, steps):
+        trial = LinkSpec(**{**s.__dict__, "rate": float(r), "t_edge": spec.t_edge})
+        try:
+            rep = design_link(trial).report
+            ber, ok = rep["ber"], rep["meets_ber"]
+        except ValueError:
+            ber, ok = 1.0, False
+        table.append((float(r), ber))
+        if not ok:
+            break
+        best = float(r)
+    return best, table

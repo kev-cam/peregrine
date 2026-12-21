@@ -1,0 +1,120 @@
+"""End to end: the generated model simulated on vamos (nvc + VACASK).
+
+Skipped when vamos is not found ($VAMOS, or `vamos` on PATH).  Each run takes
+10 to 30 seconds.
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from peregrine import engine
+from peregrine.check import check, find_vamos, format_result
+from peregrine.emit import write_all
+from peregrine.spec import LinkSpec
+
+
+@unittest.skipUnless(find_vamos(), "vamos not found")
+class TestLinkOnVamos(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.ip = os.path.join(cls.tmp, "merlin")
+        cls.design = engine.design_link(LinkSpec(name="merlin"))
+        write_all(cls.design, cls.ip)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_check(self, **kw):
+        res = check(self.ip, **kw)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        return res
+
+    def test_link_recovers_the_data_and_locks_where_designed(self):
+        res = self.run_check()
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual(res["errors"], 0)
+        self.assertEqual(res["bits"], 450)
+        # The line the engine built the templates from is the line simulated.
+        self.assertLess(res["line_rms"], 0.01 * self.design.spec.swing)
+        k_d = self.design.blocks["vcdl"]["k_d"]
+        self.assertLess(abs(res["vph"] - res["vph_expected"]) * k_d, 0.01 * self.design.ui)
+
+    def test_timing_loop_takes_out_a_clock_offset(self):
+        k_d = self.design.blocks["vcdl"]["k_d"]
+        seen = {}
+        for skew in (3e-12, -3e-12):
+            res = self.run_check(skew=skew)
+            self.assertTrue(res["ok"], format_result(res))
+            seen[skew] = res["vph"]
+        # 6 ps between the two offsets, taken out by the delay control.
+        moved = (seen[-3e-12] - seen[3e-12]) * k_d
+        self.assertAlmostEqual(moved / 6e-12, 1.0, delta=0.05)
+
+    def test_gain_loop_follows_the_swing(self):
+        for swing in (0.44, 0.36):
+            res = self.run_check(swing=swing)
+            self.assertTrue(res["ok"], format_result(res))
+            self.assertAlmostEqual(res["vgn"] / res["vgn_expected"], 1.0, delta=0.01)
+
+    def test_offset_beyond_the_delay_range_is_reported(self):
+        res = self.run_check(skew=25e-12, symbols=400, settle=200)
+        self.assertFalse(res["ok"])
+        failed = [what for what, ok, _ in res["checks"] if not ok]
+        self.assertIn("timing", failed)
+
+    def test_a_block_can_be_swapped_for_a_spice_twin(self):
+        # The channel block again, as plain R, L and C elements.
+        ch, s = self.design.blocks["chan"], self.design.spec
+        nodes = ["a"] + ["n%d" % i for i in range(1, ch["n"])] + ["b"]
+        lines = ["* channel twin", ".subckt chan_rlc a b", "ctx a 0 %g" % s.c_tx]
+        for i in range(ch["n"]):
+            p, q = nodes[i], nodes[i + 1]
+            lines += ["ca%d %s 0 %g" % (i, p, ch["c"] / 2), "r%d %s m%d %g" % (i, p, i, ch["r"]),
+                      "l%d m%d %s %g" % (i, i, q, ch["l"]), "cb%d %s 0 %g" % (i, q, ch["c"] / 2)]
+        lines += ["crx b 0 %g" % s.c_rx, ".ends", ""]
+        twin = os.path.join(self.tmp, "chan_rlc.sp")
+        with open(twin, "w") as f:
+            f.write("\n".join(lines))
+        res = self.run_check(twins={"merlin_chan": (twin, "chan_rlc")}, keep=True)
+        self.assertTrue(res["ok"], format_result(res))
+        with open(os.path.join(res["dir"], "vamos", "simv.daidir", "ams", "deck", "vamos.sim")) as f:
+            deck = f.read()
+        self.assertRegex(deck, r"(?m)^xv_u_chan \(.*\) chan_rlc$")
+        self.assertLess(res["line_rms"], 0.01 * s.swing)
+
+    def test_a_missing_twin_fails(self):
+        res = self.run_check(twins={"merlin_chan": (os.path.join(self.tmp, "none.sp"), "nosuch")},
+                             symbols=100, settle=50)
+        self.assertFalse(res["ok"])
+
+
+@unittest.skipUnless(find_vamos(), "vamos not found")
+class TestOtherLinksOnVamos(unittest.TestCase):
+    def check_spec(self, **kw):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        write_all(engine.design_link(LinkSpec(**kw)), tmp)
+        res = check(tmp)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual(res["errors"], 0)
+
+    def test_two_matchers(self):
+        self.check_spec(name="hobby", history=0)
+
+    def test_terminated_organic_channel(self):
+        self.check_spec(name="saker", channel="organic")
+
+    def test_32g(self):
+        self.check_spec(name="lanner", rate=32e9)
+
+
+if __name__ == "__main__":
+    unittest.main()

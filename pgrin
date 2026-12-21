@@ -1,0 +1,3 @@
+#!/bin/sh
+# Run pgrin from this checkout without installing it.
+exec env PYTHONPATH="$(dirname "$(readlink -f "$0")")${PYTHONPATH:+:$PYTHONPATH}" python3 -m peregrine "$@"

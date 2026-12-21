@@ -1,0 +1,176 @@
+"""Command line of pgrin, the Peregrine Smart SERDES IP generator."""
+
+import argparse
+import os
+import sys
+
+from . import __version__
+from .emit.report import ber_text
+from .spec import LinkSpec, CHANNEL_PRESETS, parse_si, eng
+
+# (option, LinkSpec field, unit for parsing, help)
+_NUMBERS = [
+    ("--rate", "rate", "b/s", "bit rate, e.g. 16G (default 16G)"),
+    ("--length", "length", "m", "line length, e.g. 2m for 2 mm (default: the channel's)"),
+    ("--swing", "swing", "V", "driver swing, e.g. 0.4 (default 0.4)"),
+    ("--vdd", "vdd", "V", "logic supply of the control signals (default 0.8)"),
+    ("--r-per-m", "r_per_m", "ohm", "line resistance per metre"),
+    ("--l-per-m", "l_per_m", "H", "line inductance per metre"),
+    ("--c-per-m", "c_per_m", "F", "line capacitance per metre"),
+    ("--c-tx", "c_tx", "F", "transmitter pad capacitance, e.g. 100f"),
+    ("--c-rx", "c_rx", "F", "receiver pad capacitance"),
+    ("--r-tx", "r_tx", "ohm", "driver output resistance"),
+    ("--r-term", "r_term", "ohm", "receiver termination to mid-swing; 0 = none"),
+    ("--t-edge", "t_edge", "s", "driver edge time constant (default UI/10)"),
+    ("--gain-dither", "gain_dither", "", "relative amplitude dither (default 0.04)"),
+    ("--sync-tc", "sync_tc", "UI", "alignment loop time constant in symbols (default 150)"),
+    ("--ber", "ber", "", "target bit error rate (default 1e-15)"),
+    ("--noise-density", "noise_density", "V", "white noise at the receiver, V/sqrt(Hz) (default 4n)"),
+    ("--noise-slow", "noise_slow", "V", "slow noise at the receiver, V rms (default 3m)"),
+    ("--jitter", "jitter", "UI", "jitter, UI rms (default 0.01)"),
+]
+_INTEGERS = [
+    ("--history", "history", "earlier symbols each template knows: 0 or 1 (default 1)"),
+    ("--ticks", "ticks", "timing ticks per symbol (default 16)"),
+    ("--steps", "steps", "template levels per symbol (default 8)"),
+    ("--template-bits", "template_bits", "bits of a template level; 0 = not quantised (default 6)"),
+    ("--skew-ticks", "skew_ticks", "template skew used for timing alignment (default 1)"),
+    ("--word", "word", "parallel word width (default 16)"),
+]
+
+
+def _link_arguments(p):
+    p.add_argument("--name", help="name of the IP: the prefix of every module and file "
+                                  "(default: made from the channel and rate)")
+    p.add_argument("--channel", default="interposer", choices=sorted(CHANNEL_PRESETS),
+                   help="channel preset (default interposer)")
+    for opt, _, _, text in _NUMBERS:
+        p.add_argument(opt, help=text)
+    for opt, _, text in _INTEGERS:
+        p.add_argument(opt, type=int, help=text)
+
+
+def _spec(args):
+    kw = dict(channel=args.channel)
+    for opt, key, unit, _ in _NUMBERS:
+        v = getattr(args, key)
+        if v is not None:
+            kw[key] = parse_si(v, unit)
+    for opt, key, _ in _INTEGERS:
+        v = getattr(args, key)
+        if v is not None:
+            kw[key] = v
+    spec = LinkSpec(**kw)
+    if args.name:
+        spec.name = args.name
+    else:
+        rate = eng(spec.rate, "").replace(" ", "").replace(".", "p").lower()
+        spec.name = "%s_nrz_%s" % (args.channel, rate)
+    return spec
+
+
+def _summary(design):
+    s, r = design.spec, design.report
+    return "\n".join([
+        "%s: %s NRZ over %s of %s" % (s.name, eng(s.rate, "b/s"), eng(s.length, "m"), s.channel),
+        "  matchers          %d (history %d)" % (r["matchers"], s.history),
+        "  window            starts %s after the data edge" % eng(r["tau"], "s"),
+        "  worst margin      %s at the integrators, %.1f sigma" % (eng(r["v_margin_min"], "V"), r["q_min"]),
+        "  estimated BER     %s (target %.3g): %s" % (
+            ber_text(r["ber"]), r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
+        "  timing lock       %+.2f%% of a symbol from the designed window" % (
+            100.0 * r["lock_offset"] / r["ui"]),
+        "  amplitude lock    template gain %.3f" % r["gain_lock"],
+        "  line energy       %s per bit" % eng(r["energy_line"], "J"),
+    ])
+
+
+def cmd_gen(args):
+    from .engine import design_link
+    from .emit import write_all
+    spec = _spec(args)
+    design = design_link(spec)
+    outdir = args.output or spec.name
+    print(_summary(design))
+    for rel in write_all(design, outdir):
+        print("  wrote %s" % os.path.join(outdir, rel))
+    if not design.report["meets_ber"]:
+        print("pgrin: warning: the estimated BER does not meet the target", file=sys.stderr)
+    return 0
+
+
+def cmd_rate(args):
+    from .engine import max_rate
+    spec = _spec(args)
+    best, table = max_rate(spec)
+    print("rate            estimated BER")
+    for rate, ber in table:
+        print("%-15s %-12s %s" % (eng(rate, "b/s"), ber_text(ber), "" if ber <= spec.ber else "over target"))
+    if best is None:
+        print("no rate in this range meets a BER of %.3g" % spec.ber)
+        return 1
+    print("highest rate that meets %.3g: %s" % (spec.ber, eng(best, "b/s")))
+    print("This is what the channel and the stated noise allow with ideal blocks%s."
+          % ("" if spec.t_edge else ", the driver edge kept at a tenth of the symbol"))
+    print("Offsets, mismatch and circuit speed are not in it.")
+    return 0
+
+
+def cmd_check(args):
+    from .check import check, format_result
+    twins = {}
+    for t in args.twin or []:
+        try:
+            block, rest = t.split("=", 1)
+            path, subckt = rest.rsplit(":", 1)
+        except ValueError:
+            print("pgrin: --twin takes BLOCK=FILE:SUBCKT, not %r" % t, file=sys.stderr)
+            return 2
+        twins[block] = (path, subckt)
+    res = check(args.dir, symbols=args.symbols, settle=args.settle,
+                skew=parse_si(args.skew, "s") if args.skew else 0.0,
+                swing=parse_si(args.swing, "V") if args.swing else None,
+                twins=twins, keep=args.keep)
+    print(format_result(res))
+    return 0 if res["ok"] else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="pgrin", description="Peregrine: Smart SERDES IP generator")
+    parser.add_argument("--version", action="version", version="pgrin " + __version__)
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("gen", help="generate an IP: the Verilog-AMS model and how to run it")
+    _link_arguments(p)
+    p.add_argument("--output", "-o", help="output directory (default: the IP name)")
+    p.set_defaults(func=cmd_gen)
+
+    p = sub.add_parser("rate", help="find the highest rate a channel carries at the BER target")
+    _link_arguments(p)
+    p.set_defaults(func=cmd_rate)
+
+    p = sub.add_parser("check", help="simulate a generated IP on vamos and compare it with its design")
+    p.add_argument("dir", help="directory written by `pgrin gen`")
+    p.add_argument("--symbols", type=int, default=900, help="symbols to send (default 900)")
+    p.add_argument("--settle", type=int, default=450, help="symbols before errors count (default 450)")
+    p.add_argument("--skew", help="receiver clock offset, e.g. 3p")
+    p.add_argument("--swing", help="driver swing in the testbench, e.g. 0.44")
+    p.add_argument("--twin", action="append", metavar="BLOCK=FILE:SUBCKT",
+                   help="simulate BLOCK as the SPICE subckt SUBCKT of FILE (may repeat)")
+    p.add_argument("--keep", action="store_true", help="keep the run directory")
+    p.set_defaults(func=cmd_check)
+
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 2
+    try:
+        return args.func(args)
+    except ValueError as e:
+        print("pgrin: error: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
