@@ -1,0 +1,92 @@
+"""Run a twin on ngspice with the PDK's own model library.
+
+This is a second opinion: another simulator, and the PDK's device wrappers
+and model files as the PDK ships them, where the vamos runs use cards that
+pgrin worked out from those files.
+"""
+
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+
+import numpy as np
+
+from ..pdk import sg13g2
+
+
+def available():
+    """ngspice and a Verilog-A compiler are both there."""
+    return bool(shutil.which("ngspice") and shutil.which("openvaf-r"))
+
+
+def compile_models(cache_dir, pdk_root=None):
+    """The PDK's PSP 103 models compiled for ngspice; returns the .osdi paths.
+
+    They are compiled into `cache_dir`, not into the PDK.
+    """
+    src = os.path.dirname(sg13g2.psp_source(pdk_root))
+    os.makedirs(cache_dir, exist_ok=True)
+    out = []
+    for stem in ("psp103", "psp103_nqs"):
+        osdi = os.path.join(cache_dir, stem + ".osdi")
+        if not os.path.isfile(osdi):
+            run = subprocess.run(["openvaf-r", "-D__NGSPICE__", "-o", osdi, os.path.join(src, stem + ".va")],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            if run.returncode != 0 or not os.path.isfile(osdi):
+                raise ValueError("openvaf-r could not compile %s.va:\n%s" % (stem, run.stdout[-800:]))
+        out.append(osdi)
+    return out
+
+
+class Trace:
+    """One node's waveform, with the calls the twin's measurements use."""
+
+    def __init__(self, t, v):
+        self.t, self._v = t, v
+
+    def col(self, suffix):
+        return self._v
+
+    def at(self, suffix, times):
+        return np.interp(times, self.t, self._v)
+
+
+def run(netlist, node, tstep, tstop, cache_dir, pdk_root=None, timeout=600.0):
+    """Simulate `netlist` (SPICE text using the PDK's wrappers; no models, no
+    analysis) and return the Trace of `node`.
+    """
+    models = compile_models(cache_dir, pdk_root)
+    lib = os.path.join(sg13g2.pdk_root(pdk_root), sg13g2.PDK, "libs.tech", "ngspice", "models")
+    work = tempfile.mkdtemp(prefix="pgrin-ngspice-")
+    try:
+        with open(os.path.join(work, ".spiceinit"), "w") as f:
+            f.write("setcs sourcepath = ( $sourcepath %s )\n" % lib)
+        with open(os.path.join(work, "deck.cir"), "w") as f:
+            f.write("* pgrin: a twin on ngspice with the PDK's library\n"
+                    ".lib cornerMOSlv.lib mos_tt\n.temp %g\n%s\n.end\n" % (sg13g2.TEMP, netlist))
+        # The models have to be loaded before the netlist is read.
+        with open(os.path.join(work, "run.sp"), "w") as f:
+            f.write("* run\n.control\n%s\nsource deck.cir\ntran %.6g %.6g\nwrdata out.txt v(%s)\nquit\n.endc\n.end\n"
+                    % ("\n".join("osdi " + m for m in models), tstep, tstop, node))
+        proc = subprocess.Popen(["ngspice", "-b", "run.sp"], cwd=work, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True, start_new_session=True)
+        try:
+            log, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise ValueError("ngspice gave no result after %g s" % timeout)
+        out = os.path.join(work, "out.txt")
+        # ngspice 44 can crash while quitting after the data is written, so
+        # the data, not the exit status, says whether the run worked.
+        if not os.path.isfile(out) or os.path.getsize(out) == 0:
+            tail = "\n".join(l[:200] for l in log.strip().splitlines()[-12:])
+            raise ValueError("ngspice wrote no waveform:\n%s" % tail)
+        data = np.loadtxt(out)
+        if data.ndim != 2 or len(data) < 10 or data[-1, 0] < 0.99 * tstop:
+            raise ValueError("ngspice stopped at %s of %g s" % (data[-1, 0] if data.ndim == 2 else "?", tstop))
+        return Trace(data[:, 0], data[:, 1])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

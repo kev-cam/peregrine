@@ -1,9 +1,12 @@
 """IHP SG13G2: device models for transistor twins.
 
-The PDK is not copied here.  Its model files are read from the user's
-checkout ($PDK_ROOT/ihp-sg13g2, the IHP convention) and written out as plain
-model cards for one corner, in the form vamos reads: the PDK's own PSP 103
-Verilog-A source through `.hdl`, with a `.model` card of numbers.
+The PDK is not copied here.  Its ngspice model files are read from the
+user's checkout ($PDK_ROOT/ihp-sg13g2, the IHP convention) and written out
+as plain model cards for one corner, in the form vamos reads: the PDK's own
+PSP 103 Verilog-A source through `.hdl`, with `.model` cards of numbers
+(class Cards).  With these cards VACASK gives the drain currents and the
+switching charge of the PDK's library on ngspice (tests/test_twin.py checks
+it when ngspice is there).
 """
 
 import os
@@ -63,15 +66,18 @@ def psp_single_file(root=None):
     return text
 
 
+def _params(text):
+    """Numeric .param values of a piece of library text."""
+    return {name.lower(): float(val)
+            for name, val in re.findall(r"^\s*\.param\s+(\w+)\s*=\s*([-+.\deE]+)", text, re.M | re.I)}
+
+
 def _corner_params(text, corner):
     """The .param values of one .LIB section of the corner file."""
     m = re.search(r"^\.LIB\s+%s\s*$(.*?)^\.ENDL" % re.escape(corner), text, re.M | re.S | re.I)
     if not m:
         raise ValueError("corner %r not found in the PDK's cornerMOSlv.lib" % corner)
-    out = {}
-    for name, val in re.findall(r"^\.param\s+(\w+)\s*=\s*([-+.\deE]+)", m.group(1), re.M | re.I):
-        out[name.lower()] = float(val)
-    return out
+    return _params(m.group(1))
 
 
 def _evaluate(expr, env):
@@ -86,50 +92,99 @@ def _evaluate(expr, env):
     return float(eval(e, {"__builtins__": {}}, names))
 
 
-def model_cards(root=None, corner="mos_tt"):
-    """{card name: {parameter: value}} of the low-voltage MOS for one corner.
+class Cards:
+    """The PDK's low-voltage MOS as model cards, one for each geometry used.
 
-    Each card is the PDK's PSP 103 model with every expression worked out for
-    a schematic-level device (pre_layout=1, rfmode=0) without mismatch.
+    In the PDK's library a device is a wrapper subckt around the model, and a
+    few model parameters are worked out from the wrapper's own width, length
+    and finger count (the fringe capacitance is divided by the fingers).  A
+    card is therefore made for each (device, w, l, fingers) that is asked for.
     """
-    base = os.path.join(pdk_root(root), PDK, "libs.tech", "xyce", "models")
-    with open(os.path.join(base, "cornerMOSlv.lib")) as f:
-        env = _corner_params(f.read(), corner)
-    # What the PDK's wrapper passes in; none of it matters once mismatch is off.
-    env.update(pre_layout=1.0, rfmode=0.0, ng=1.0, m=1.0, l=1e-6, w=1e-6)
-    with open(os.path.join(base, "sg13g2_moslv_parm.lib")) as f:
-        lines = [l for l in f.read().splitlines() if not l.startswith("*")]
-    text = "\n".join(lines)
-    cards = {}
-    for card, model in MOS.items():
-        m = re.search(r"^\.model\s+%s\s+\S+((?:.*\n(?:\+.*\n?)*))" % re.escape(model), text, re.M | re.I)
-        if not m:
-            raise ValueError("model %s not found in the PDK's sg13g2_moslv_parm.lib" % model)
-        body = m.group(1).replace("\n+", " ")
-        params = {}
-        for key, quoted, plain in re.findall(r"(\w+)\s*=\s*(?:'([^']*)'|([-+.\deE]+))", body):
-            params[key.lower()] = _evaluate(quoted, env) if quoted else float(plain)
-        if len(params) < 200 or "type" not in params:
-            raise ValueError("model %s: only %d parameters read" % (model, len(params)))
+
+    def __init__(self, root=None, corner="mos_tt"):
+        self.root = pdk_root(root)
+        # The ngspice files are the PDK's reference.  (Its Xyce files give the
+        # same numbers plus the gate and bulk resistances of the RF model.)
+        base = os.path.join(self.root, PDK, "libs.tech", "ngspice", "models")
+        with open(os.path.join(base, "cornerMOSlv.lib")) as f:
+            self._env = _corner_params(f.read(), corner)
+        with open(os.path.join(base, "sg13g2_moslv_mod.lib")) as f:
+            self._env.update(_params(f.read()))     # the library's own switches (SWSOA)
+        # A schematic-level device without mismatch, as the wrapper defaults.
+        self._env.update(pre_layout=1.0, rfmode=0.0, m=1.0, mm_ok=1.0)
+        with open(os.path.join(base, "sg13g2_moslv_parm.lib")) as f:
+            text = "\n".join(l for l in f.read().splitlines() if not l.startswith("*"))
+        self._body = {}
+        for card, model in MOS.items():
+            m = re.search(r"^\.model\s+%s\s+\S+((?:.*\n(?:\+.*\n?)*))" % re.escape(model), text, re.M | re.I)
+            if not m:
+                raise ValueError("model %s not found in the PDK's sg13g2_moslv_parm.lib" % model)
+            self._body[card] = re.findall(r"(\w+)\s*=\s*(?:'([^']*)'|([-+.\deE]+))",
+                                          m.group(1).replace("\n+", " "))
+        self._cards = {}
+
+    def params(self, card, w, l, ng=1):
+        """{parameter: value} of the model of one device of this geometry."""
+        if card not in self._body:
+            raise ValueError("unknown device %r (have: %s)" % (card, ", ".join(sorted(self._body))))
+        env = dict(self._env, w=float(w), l=float(l), ng=float(ng))
+        out = {}
+        for key, quoted, plain in self._body[card]:
+            out[key.lower()] = _evaluate(quoted, env) if quoted else float(plain)
+        if len(out) < 200 or "type" not in out:
+            raise ValueError("model of %s: only %d parameters read" % (card, len(out)))
         # The PDK's cards are quasi-static (swnqs = 0).  The plain PSP 103
         # module does not have the two non-quasi-static parameters at all.
-        if params.pop("swnqs", 0.0) != 0.0:
-            raise ValueError("model %s asks for the non-quasi-static model (swnqs)" % model)
-        params.pop("munqso", None)
-        cards[card] = params
-    return cards
+        if out.pop("swnqs", 0.0) != 0.0:
+            raise ValueError("model of %s asks for the non-quasi-static model (swnqs)" % card)
+        out.pop("munqso", None)
+        out.pop("level", None)                      # ngspice's own key, not the model's
+        return out
+
+    def name(self, card, w, l, ng=1):
+        """The card for this geometry; it is made if it is new."""
+        tag = lambda x: ("%.4g" % (x * 1e6)).replace(".", "p")
+        name = "%s_w%su_l%su_ng%d" % (card, tag(w), tag(l), ng)
+        if name not in self._cards:
+            self._cards[name] = self.params(card, w, l, ng)
+        return name
+
+    def mos(self, name, d, g, s, b, card, w, l, ng=1, mult=1, dialect="vamos"):
+        """One transistor as a netlist line.
+
+        dialect "vamos": an instance of this geometry's card, with the
+        junction areas and perimeters the PDK's wrapper would give it.
+        dialect "ngspice": the PDK's own wrapper subckt, for its own library.
+        """
+        if dialect == "ngspice":
+            return "x%s %s %s %s %s %s w=%.6g l=%.6g ng=%d m=%d" % (name, d, g, s, b, card, w, l, ng, mult)
+        a_s, a_d, p_s, p_d = junctions(w, ng)
+        return ("x%s %s %s %s %s %s w=%.6g l=%.6g nf=%d mult=%d as=%.6g ad=%.6g ps=%.6g pd=%.6g ngcon=2"
+                % (name, d, g, s, b, self.name(card, w, l, ng), w, l, ng, mult, a_s, a_d, p_s, p_d))
+
+    def text(self, va_file=None):
+        """`.hdl` and every card made so far, as the top of a SPICE file."""
+        out = ['.hdl "%s"' % (va_file or "psp103_sg13g2.va")]
+        for name, params in sorted(self._cards.items()):
+            out.append(".model %s psp103va" % name)
+            items = ["%s=%.10g" % kv for kv in sorted(params.items())]
+            for i in range(0, len(items), 6):
+                out.append("+ " + " ".join(items[i:i + 6]))
+        return "\n".join(out) + "\n"
 
 
-def spice_models(root=None, corner="mos_tt", va_file="psp103_sg13g2.va"):
-    """The model section of a twin's SPICE file: `.hdl` and the two cards.
+TEMP = 27.0                     # C, the temperature the PDK's models are used at
+Z1, Z2 = 0.34e-6, 0.38e-6       # m, drain/source extents the PDK's wrapper assumes
 
-    `va_file` is where the caller has written psp_single_file().  Devices are
-    then written `xname d g s b sg13_lv_nmos w=... l=... nf=...`.
-    """
-    out = ['.hdl "%s"' % va_file]
-    for card, params in sorted(model_cards(root, corner).items()):
-        out.append(".model %s psp103va" % card)
-        items = ["%s=%.10g" % kv for kv in sorted(params.items())]
-        for i in range(0, len(items), 6):
-            out.append("+ " + " ".join(items[i:i + 6]))
-    return "\n".join(out) + "\n"
+
+def junctions(w, ng):
+    """(as, ad, ps, pd) of a device of total width w and ng fingers, as the
+    PDK's device wrapper works them out for a schematic."""
+    wf = max(w / ng, W_MIN)
+    if ng % 2:
+        a = wf * (Z1 + (ng - 1) / 2.0 * Z2)
+        p = 2.0 * (wf * ((ng - 1) / 2.0 + 1.0) + Z1 + (ng - 1) / 2.0 * Z2)
+        return a, a, p, p
+    return (wf * (2.0 * Z1 + max(0.0, (ng - 2) / 2.0) * Z2), wf * Z2 / 2.0 * ng,
+            2.0 * (wf * (2.0 + max(ng - 2, 0) / 2.0) + 2.0 * Z1 + max(ng - 2, 0) / 2.0 * Z2),
+            (wf + Z2) * ng)

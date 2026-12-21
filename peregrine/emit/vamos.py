@@ -55,7 +55,7 @@ def emit_harness(design, block_files, texts=None):
                        % (n, "\n".join(shells)), 0o644)
     tstep = design.tick / 8.0
     out["cells.sp"] = ("* SPICE cells of the analog blocks of '%s', for vamos\n%s\n"
-                       ".tran %s 1\n.end\n" % (n, "\n".join(cells), num(tstep)), 0o644)
+                       ".temp 27\n.tran %s 1\n.end\n" % (n, "\n".join(cells), num(tstep)), 0o644)
     out["vcsAD.init"] = (
         "// vamos control file for '%s': every analog block runs as its SPICE cell.\n"
         "// To try a transistor twin of a block, point its line at the twin's subckt.\n"

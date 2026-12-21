@@ -21,7 +21,7 @@ from peregrine.emit.vams import emit_blocks
 from peregrine.pdk import sg13g2
 from peregrine.spec import LinkSpec
 from peregrine import twin
-from peregrine.twin import dint_sg13g2
+from peregrine.twin import bench, dint_sg13g2, ngspice
 
 HAVE_PDK = bool(os.environ.get("PDK_ROOT")) and os.path.isdir(
     os.path.join(os.environ.get("PDK_ROOT", ""), sg13g2.PDK, "libs.tech"))
@@ -71,16 +71,16 @@ class TestTwinNetlist(unittest.TestCase):
         d = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9))
         block = emit_blocks(d)["tk_dint.vams"]
         ports = re.search(r"^module tk_dint \(([^)]*)\);", block, re.M).group(1).replace(",", " ").split()
-        net = dint_sg13g2.netlist("tk_dint_sg13g2", dict(units=1, c_int=10e-15, w_rst=6e-6))
+        net = dint_sg13g2.netlist("tk_dint_sg13g2", dict(units=1, c_int=10e-15, w_rst=6e-6), dialect="ngspice")
         self.assertEqual(re.search(r"^\.subckt (\S+) (.*)$", net, re.M).groups(),
                          ("tk_dint_sg13g2", " ".join(ports)))
 
     def test_what_the_common_level_rejection_rests_on(self):
-        net = dint_sg13g2.netlist("x", dict(units=1, c_int=10e-15, w_rst=6e-6))
+        net = dint_sg13g2.netlist("x", dict(units=1, c_int=10e-15, w_rst=6e-6), dialect="ngspice")
         # the large devices are eight copies of the small ones, wells on the supply
         for big, small in (("xa1 b inp ta", "xa2 s tpl ta"), ("xb1 b tpl tb", "xb2 s inp tb")):
-            self.assertIn(big + " vdd sg13_lv_pmos w=1u l=0.13u nf=1 mult=8", net)
-            self.assertIn(small + " vdd sg13_lv_pmos w=1u l=0.13u nf=1 mult=1", net)
+            self.assertIn(big + " vdd sg13_lv_pmos w=1e-06 l=1.3e-07 ng=1 m=8", net)
+            self.assertIn(small + " vdd sg13_lv_pmos w=1e-06 l=1.3e-07 ng=1 m=1", net)
         # the two loads are in the same ratio
         rs = float(re.search(r"^rs s 0 (\S+)$", net, re.M).group(1))
         rb = float(re.search(r"^rb b 0 (\S+)$", net, re.M).group(1))
@@ -102,8 +102,9 @@ class TestTwinNetlist(unittest.TestCase):
 @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
 class TestPdk(unittest.TestCase):
     def test_cards_carry_the_corner(self):
-        cards = sg13g2.model_cards()
-        n, p = cards["sg13_lv_nmos"], cards["sg13_lv_pmos"]
+        cards = sg13g2.Cards()
+        n = cards.params("sg13_lv_nmos", 2e-6, 0.13e-6)
+        p = cards.params("sg13_lv_pmos", 2e-6, 0.13e-6)
         self.assertEqual((n["type"], p["type"]), (1.0, -1.0))
         # the typical corner scales these in the PDK's files (130 ohm x 0.72 ...)
         self.assertAlmostEqual(n["rsw1"], 130.0 * 0.72, places=6)
@@ -113,8 +114,42 @@ class TestPdk(unittest.TestCase):
         for card in (n, p):
             self.assertNotIn("swnqs", card)
             self.assertNotIn("munqso", card)
+            self.assertNotIn("level", card)
         with self.assertRaises(ValueError):
-            sg13g2.model_cards(corner="mos_xx")
+            sg13g2.Cards(corner="mos_xx")
+        with self.assertRaises(ValueError):
+            cards.params("sg13_hv_nmos", 2e-6, 0.45e-6)
+
+    def test_a_card_belongs_to_one_geometry(self):
+        # The PDK's wrapper divides the fringe capacitance by the fingers and
+        # works a gate-current term out from w and l.  One card per device
+        # type gave every multi-finger switch too much capacitance.
+        cards = sg13g2.Cards()
+        one = cards.params("sg13_lv_nmos", 6e-6, 0.13e-6, 1)
+        three = cards.params("sg13_lv_nmos", 6e-6, 0.13e-6, 3)
+        self.assertAlmostEqual(one["cfrw"], 2e-16)
+        self.assertAlmostEqual(three["cfrw"], 2e-16 / 3)
+        self.assertNotEqual(cards.params("sg13_lv_nmos", 1e-6, 0.13e-6)["iginvlw"], one["iginvlw"])
+        differ = {k for k in one if one[k] != three[k]}
+        self.assertEqual(differ, {"cfrw"})
+        # two instances of one geometry share a card; another geometry gets its own
+        a = cards.mos("a", "d", "g", "s", "b", "sg13_lv_nmos", 6e-6, 0.13e-6, 3)
+        b = cards.mos("b", "d", "g", "s", "b", "sg13_lv_nmos", 6e-6, 0.13e-6, 3)
+        c = cards.mos("c", "d", "g", "s", "b", "sg13_lv_nmos", 6e-6, 0.13e-6, 1)
+        self.assertEqual(a.split()[5], b.split()[5])
+        self.assertNotEqual(a.split()[5], c.split()[5])
+        self.assertEqual(cards.text().count(".model "), 2)
+
+    def test_junctions_are_the_wrapper_s(self):
+        # one finger: both ends z1 long; three fingers share two diffusions
+        for got, want in zip(sg13g2.junctions(1e-6, 1), (0.34e-12, 0.34e-12, 2.68e-6, 2.68e-6)):
+            self.assertAlmostEqual(got / want, 1.0, places=9)
+        a_s, a_d, p_s, p_d = sg13g2.junctions(6e-6, 3)
+        self.assertAlmostEqual(a_s, 2e-6 * 0.72e-6)
+        self.assertAlmostEqual(a_d, a_s)
+        a_s, a_d, _, _ = sg13g2.junctions(4e-6, 2)
+        self.assertAlmostEqual(a_s, 2e-6 * 0.68e-6)
+        self.assertAlmostEqual(a_d, 2e-6 * 0.38e-6)
 
     def test_model_source_is_one_file_with_a_lower_case_module(self):
         text = sg13g2.psp_single_file()
@@ -125,6 +160,43 @@ class TestPdk(unittest.TestCase):
     def test_missing_pdk_is_said_plainly(self):
         with self.assertRaisesRegex(ValueError, "no ihp-sg13g2/libs.tech"):
             sg13g2.pdk_root(tempfile.gettempdir())
+
+
+@unittest.skipUnless(HAVE_PDK and find_vamos() and ngspice.available(), "needs PDK_ROOT, vamos and ngspice")
+class TestModelsAgainstNgspice(unittest.TestCase):
+    """pgrin's cards on VACASK against the PDK's own library on ngspice."""
+
+    def test_a_switch_leaves_the_same_charge(self):
+        # A switch opening onto 26 fF: one finger and several.  With one card
+        # per device type the multi-finger ones were 12 to 30 mV off.
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        va = os.path.join(tmp, "psp103_sg13g2.va")
+        with open(va, "w") as f:
+            f.write(sg13g2.psp_single_file())
+        cases = [(2e-6, 1), (4e-6, 2), (6.73e-6, 3), (8e-6, 4)]
+        cards = sg13g2.Cards()
+
+        def body(dialect):
+            lines = ["vg g0 0 pwl(0 1.2 200p 1.2 203.9p 0)", "rg g0 g 20"]
+            for k, (w, ng) in enumerate(cases):
+                lines += [cards.mos("s%d" % k, "o%d" % k, "g", "0", "0", "sg13_lv_nmos", w, 0.13e-6, ng, 1, dialect),
+                          "c%d o%d 0 26f" % (k, k), "rl%d o%d 0 1e12" % (k, k)]
+            return "\n".join(lines)
+
+        ref = [ngspice.run(body("ngspice"), "o%d" % k, 0.2e-12, 400e-12, os.path.join(tmp, "osdi")).at("", 390e-12)
+               for k in range(len(cases))]
+        vamos_body = body("vamos")
+        cells = ("* switch charge\n%s\n.subckt inj en flag\ne1 flag 0 en 0 1\n%s\n.ends\n"
+                 ".temp 27\n.tran 0.2p 400p\n.end\n" % (cards.text(va), vamos_body))
+        tb = ("`timescale 1fs/1fs\nmodule tb;\n  reg en = 0; wire flag;\n  inj u1 (.en(en), .flag(flag));\n"
+              "  initial #395000 $finish;\nendmodule\n")
+        waves = bench.run({"cells.sp": cells, "tb.v": tb,
+                           "vcsAD.init": "choose xa cells.sp -o blk;\nd2a hiv=1.2 lov=0 node=*;\n"}, "tb", "blk")
+        for k, (w, ng) in enumerate(cases):
+            got = waves.at(":o%d" % k, 390e-12)
+            self.assertLess(ref[k], -0.05, (w, ng))
+            self.assertAlmostEqual(got / ref[k], 1.0, delta=0.02, msg="w=%g ng=%d: %g against %g" % (w, ng, got, ref[k]))
 
 
 @unittest.skipUnless(HAVE_PDK and find_vamos(), "needs PDK_ROOT and vamos")
@@ -141,6 +213,14 @@ class TestTwinOnVamos(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @unittest.skipUnless(ngspice.available(), "ngspice not found")
+    def test_ngspice_with_the_pdk_library_agrees(self):
+        # another simulator and the PDK's own device wrappers
+        n = self.record["measured"]["ngspice"]
+        self.assertIsNotNone(n, self.said)
+        self.assertLess(abs(n["mean"]), 4e-3)
+        self.assertLess(n["rms"], 2e-3)
 
     def test_twin_does_what_the_block_does(self):
         m = self.record["measured"]

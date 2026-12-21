@@ -66,7 +66,8 @@ with nvc, VACASK and OpenVAF-r: put `vamos` on `PATH` or set `VAMOS`, and set
 `VAMOS_NVC`, `VAMOS_IVERILOG` and `VAMOS_VACASK_HOME` if the builds vamos
 should use are not the ones on `PATH`. `pgrin twin` reads the process's
 device models from your own copy of the PDK: set `PDK_ROOT` to the directory
-that holds `ihp-sg13g2`.
+that holds `ihp-sg13g2`. With ngspice and openvaf-r on `PATH` it also runs
+each twin on ngspice with the PDK's own library.
 
 ## The model
 
@@ -130,20 +131,31 @@ block:
 
 | measured | result |
 |---|---|
-| gain, differences up to half the swing | 0.93 of the block's |
-| gain at the full swing | 0.66: the response flattens for large differences |
-| either sign of the same difference | within 0.5 mV |
-| reading against the level of the inputs, ground to the swing | within 0.9 mV, 1.4 mV more in the first symbol after the level changes |
-| both inputs stepping together mid-window, rising against falling | 1.2 mV apart |
-| left at the end of the reset | 5 mV |
-| droop while holding | 0.8 mV per tick |
-| twin minus block over all tested points | 4.8 mV rms, 22 mV at the full swing |
+| gain, differences up to half the swing | 0.97 of the block's |
+| gain at the full swing | 0.68: the response flattens for large differences |
+| either sign of the same difference | within 1.8 mV |
+| reading against the level of the inputs, ground to the swing | within 0.8 mV, 1.0 mV more in the first symbol after the level changes |
+| both inputs stepping together mid-window, rising against falling | 1.5 mV apart |
+| left at the end of the reset | under 0.1 mV |
+| droop while holding | 0.1 mV per tick |
+| twin minus block over all tested points | 8 mV rms, 37 mV at the full swing |
+| the same run on ngspice with the PDK's own library | 2 mV apart on average, 0.8 mV rms about that |
 
 In the link, with all four integrators replaced: 450 bits checked and none
 wrong. The alignment loops stay in range but do not sit where they do with
-ideal blocks: the timing settles 4.5% of a symbol away and moves over 2%,
-and the gain settles 5.5% away. `pgrin check` reports this and each
+ideal blocks: the timing settles 1.6% of a symbol away and moves over 1.2%,
+and the gain settles 3.2% away. `pgrin check` reports this and each
 integrator's output against the integral of the waveforms it was given.
+
+The device models are the PDK's. `pgrin` reads the PDK's ngspice model files
+and writes one model card for each transistor geometry the twin uses, to go
+with the PDK's own PSP 103 source. A card for each geometry, not for each
+device type: the PDK's device wrapper works two model parameters out from
+the instance (the fringe capacitance is divided by the number of fingers).
+When ngspice is installed, `pgrin twin` runs the twin a second time there,
+with the PDK's library and wrappers untouched, and reports the difference;
+that run is what showed that one card per device type gave every
+multi-finger switch too much capacitance.
 
 Not circuits yet inside this twin: the supply and the two bias currents are
 ideal sources, and the resistors and capacitors are ideal elements. The
@@ -205,8 +217,8 @@ The BER estimate has been compared with a Monte Carlo of the decision rule at
 noise levels where errors can be counted; they agree to a few percent.
 
 Run the tests with `python3 -m unittest discover -s tests`. The end-to-end
-tests are skipped when vamos is not found, and the twin tests when
-`PDK_ROOT` is not set.
+tests are skipped when vamos is not found, the twin tests when `PDK_ROOT` is
+not set, and the comparisons with ngspice when ngspice is not installed.
 
 ## Design notes
 
