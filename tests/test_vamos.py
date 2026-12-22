@@ -238,9 +238,12 @@ class TestModuleOnVamos(unittest.TestCase):
         self.assertEqual([x["bits"] for x in res["lanes"]], [450, 450, 450])
         # The codes: among those the engine has each lane wander over (training
         # leaves it on one of them), and of the right sign for each lane's skew.
-        self.assertEqual(res["trim_expected"], mod["trim"])
-        lo, hi = res["trim_range"]
-        self.assertEqual((lo, hi), (mod["trim_lo"], mod["trim_hi"]))
+        # The simulated blocks have no noise of their own: the codes are the
+        # engine's without the receiver's, which wanders them less.
+        best, lo, hi = lanes.trained(d, noiseless=True)
+        self.assertEqual(res["trim_expected"], best)
+        self.assertEqual(res["trim_range"], (lo, hi))
+        self.assertTrue(all(a >= x and b <= y for a, b, x, y in zip(lo, hi, mod["trim_lo"], mod["trim_hi"])))
         self.assertTrue(all(a - 1 <= g <= b + 1 for g, a, b in zip(res["trim"], lo, hi)), res["trim"])
         self.assertTrue(all(g * l > 0 for g, l in zip(res["trim"], mod["late"])), res["trim"])
         k_d = d.blocks["vcdl"]["k_d"]
@@ -267,7 +270,7 @@ class TestModuleOnVamos(unittest.TestCase):
         # Each lane's loop came in from the middle code to the codes the
         # engine has it on, later for data that is late, and stayed there.
         lo, hi = res["trim_range"]
-        self.assertEqual((lo, hi), (mod["trim_lo"], mod["trim_hi"]))
+        self.assertEqual((lo, hi), tuple(lanes.followed(d, noiseless=True)[1:3]))
         for got_lo, got_hi, a, b, late in zip(res["trim_lo"], res["trim_hi"], lo, hi, mod["late"]):
             self.assertTrue(a - 1 <= got_lo <= got_hi <= b + 1, (got_lo, got_hi, a, b))
             self.assertGreater(got_lo * late, 0.0)
@@ -280,7 +283,7 @@ class TestModuleOnVamos(unittest.TestCase):
     def test_lanes_follow_a_clock_that_goes_later_all_the_time(self):
         # 3 fs a symbol is 48 ppm: 4.5 ps, more than four codes, over the run.
         tmp, d = self.tracking()
-        still = d.blocks["module"]["trim"]
+        still = lanes.followed(d, noiseless=True)[0]
         res = self.run_check(tmp, drift=3e-15)
         self.assertEqual([x["errors"] for x in res["lanes"]], [0, 0, 0])
         moved = [g - w for g, w in zip(res["trim"], still)]
@@ -288,7 +291,7 @@ class TestModuleOnVamos(unittest.TestCase):
         # The engine's codes for where the clock had got to at the end: the
         # loops come in over 128 symbols a code, then 450 symbols are counted.
         sent = (max(abs(c) for c in still) + 3) * 4 * 32 + 450
-        self.assertEqual(res["trim_expected"], lanes.followed(d, 3e-15 * (sent + 12))[0])
+        self.assertEqual(res["trim_expected"], lanes.followed(d, 3e-15 * (sent + 12), noiseless=True)[0])
 
     def test_a_module_s_swings_and_neighbours_are_not_the_check_s_to_move(self):
         tmp, _ = self.gen(name="osprey", lanes=2)

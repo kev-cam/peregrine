@@ -41,7 +41,7 @@ import numpy as np
 from scipy.signal import fftconvolve
 
 from . import channel
-from .engine import _Eval, _margins, _used_templates, qfunc
+from .engine import _Eval, _margins, _used_templates, qfunc, receiver_noise
 
 STEP = 2                # samples between tabulated window positions
 KEEP = 16               # patterns kept for each matcher at each position: the least margins
@@ -66,6 +66,10 @@ class Tables:
         else:
             pulse, xpulses, _ = channel.symbol_responses(s, design.osr, design.t_ctl, lane)
             d = dataclasses.replace(design, pulse=pulse, xpulses=xpulses)
+        # The line's part of the noise only: the receiver's own is a voltage
+        # at the integrators and does not grow with the template gain, so
+        # the module adds it where it takes the margins.
+        d = dataclasses.replace(d, v_rx=0.0)
         ev = _Eval(d, tau_idx)
         unit = _used_templates(d, levels)
         w, dt, osr = d.weights, d.dt, d.osr
@@ -116,7 +120,7 @@ class Tables:
         self._line = (d, unit, tau_idx + lock_shift, f_key, r_key)
         self.read = None
 
-    def measure(self, gain, eps):
+    def measure(self, gain, eps, own=0.0):
         """How an edge's matched reading scatters from symbol to symbol.
 
         A lane's trim detector compares readings taken on different symbols,
@@ -130,6 +134,8 @@ class Tables:
         is over the tables' (the other lines' crosstalk and the noise put
         energy in the window that the tables, of this line's own data, do
         not have; where that changes with the position it moves the lock).
+        `own` is the variance the receiver's own circuits give a reading (the
+        matcher's noise and that of the hold that keeps it), in (V^2 s)^2.
         """
         d, unit, start, f_key, r_key = self._line
         s, osr, dt, w = d.spec, d.osr, d.dt, d.weights
@@ -165,7 +171,7 @@ class Tables:
                 var.append(r.var())
             a, b, c, _ = self.det[name]
             table = a - 2.0 * gain * b + gain * gain * (1.0 + eps * eps) * c
-            self.read[name] = (np.array(mean) - table, np.array(var))
+            self.read[name] = (np.array(mean) - table, np.array(var) + own)
 
     def scatter(self, shift):
         """(what the mean of the two edges' readings is over the tables',
@@ -277,7 +283,11 @@ def occupancy(p_up, votes):
 class Module:
     """The lanes of a module: their tables and what any set of errors gives."""
 
-    def __init__(self, design, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0=0.0):
+    def __init__(self, design, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0=0.0,
+                 noiseless=False):
+        """noiseless: the receiver's own circuits add no noise, as the
+        behavioral blocks of the model do not: what a simulation is to be
+        compared with."""
         s = design.spec
         self.spec, self.design = s, design
         self.n = s.lanes
@@ -304,10 +314,14 @@ class Module:
         # Lanes that follow their own timing have no delay control under
         # them: the window sits as designed code0 codes from the middle one.
         self.code0 = code0
+        # The receiver's own noise: volts squared at a decision.
+        self.rx = receiver_noise(s)
+        if noiseless:
+            self.rx = dict.fromkeys(self.rx, 0.0)
         if self.trim_n:
             # What a lane's trim detector has to tell late from early through.
             for t in set(tabs.values()):
-                t.measure(g_lock, s.gain_dither)
+                t.measure(g_lock, s.gain_dither, (self.rx["matcher"] + self.rx["hold"]) / k_int ** 2)
             self.hold_var = hold_variance(s.trim_avg)
         # Where the shared window can be put: the range of the delay control.
         lo, hi = (v / design.dt for v in z_range)
@@ -490,7 +504,7 @@ class Module:
                 d_r = swing ** 2 * a - 2.0 * swing * g * b_r + g * g * tab.c_r
                 d_w = swing ** 2 * a - 2.0 * swing * g * b_w + g * g * tab.c_w
                 m = self.k_int * (k_w * d_w - k_r * d_r - g * xt) + (o_w - o_r)
-                q = m / np.maximum(self.k_int * g * sig, 1e-300)
+                q = m / np.maximum(np.sqrt((self.k_int * g * sig) ** 2 + self.rx["decision"]), 1e-300)
                 q_min[lanes] = np.minimum(q_min[lanes], q.min(axis=1))
                 ber[lanes] = np.maximum(ber[lanes], qfunc(q).sum(axis=1) / tab.npat)
         return q_min, ber
@@ -555,25 +569,33 @@ def settle(design, codes):
     return float((z + err["late"] * design.osr - trim)[0]) * design.dt, float(gain[0]), bool(ok.all())
 
 
-def followed(design, late=0.0):
+def followed(design, late=0.0, noiseless=False):
     """The lanes of the module that was written out keeping their own timing,
     with the receiver's clock `late` seconds late: (first code of each lane
     at which a step earlier is the likelier, the lowest and the highest code
     each is on a two-hundredth of the time or more, template gain)."""
-    mod, err = _written(design)
+    mod, err = _written(design, noiseless)
     codes, best, pi, gain, _ = mod.follow(err, late / design.dt)
     lo, hi = mod.spread(codes, pi)
     return [int(c) for c in best], [int(c) for c in lo], [int(c) for c in hi], float(gain[0])
 
 
-def _written(design):
+def trained(design, noiseless=False):
+    """The trims of the module that was written out as training leaves them:
+    (each lane's likeliest code, the lowest and the highest it may be left on)."""
+    mod, err = _written(design, noiseless)
+    res = mod.run(err, "trim")
+    return [int(c) for c in res["code"]], [int(c) for c in res["lo"]], [int(c) for c in res["hi"]]
+
+
+def _written(design, noiseless=False):
     """(Module, errors) of the module that was written out."""
     s, r, b = design.spec, design.report, design.blocks
     k_d = b["vcdl"]["k_d"]
     z_range = tuple((f * s.vdd - b["sync"]["vph0"]) * k_d for f in (0.12, 0.88))
     mod = Module(design, design.levels, int(round(design.tau / design.dt)),
                  int(round(r["lock_offset"] / design.dt)), r["gain_lock"], b["dint"]["k_int"], z_range,
-                 b["tgen"].get("code0", 0.0))
+                 b["tgen"].get("code0", 0.0), noiseless)
     blk = b["module"]
     return mod, {key: np.array(blk[key], float) for key in ("off", "gam", "swing", "late")}
 

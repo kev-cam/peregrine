@@ -682,15 +682,29 @@ class TestModule(unittest.TestCase):
             self.assertTrue(lo[0] <= best[0] <= hi[0])
         self.assertGreater(spread[1], 1.0)                      # codes
         self.assertLess(spread[4], 0.7 * spread[1])
-        # What scatters a reading is mostly the other lanes' data.
-        tab = mod.groups[0][0]
+        # What scatters a reading from the line's side is mostly the other
+        # lanes' data.
+        cold = self.module(lanes=2, trim_steps=12, temperature=0.0)[1]
+        tab = cold.groups[0][0]
         mid = len(tab.shifts) // 2
-        quiet = self.module(lanes=2, trim_steps=12, xtalk_db=None)[1].groups[0][0]
+        quiet = self.module(lanes=2, trim_steps=12, xtalk_db=None, temperature=0.0)[1].groups[0][0]
         for name in "fr":
             self.assertGreater(tab.read[name][1][mid], 2.0 * quiet.read[name][1][mid])
             # ... and their energy in the window is in every reading, which
             # the tables of the line's own data do not have.
             self.assertGreater(tab.read[name][0][mid], 0.0)
+        # The receiver's own noise is in every reading as well, the matcher's
+        # and that of the hold that keeps it: more than the line's side here.
+        rx = engine.receiver_noise(d.spec)
+        own = (rx["matcher"] + rx["hold"]) / mod.k_int ** 2
+        warm = mod.groups[0][0]
+        for name in "fr":
+            self.assertAlmostEqual((warm.read[name][1][mid] - tab.read[name][1][mid]) / own, 1.0, places=6)
+            self.assertGreater(own, tab.read[name][1][mid])
+        # So a trim wanders further than a simulation of the noiseless blocks shows.
+        codes, _, pi, _, _ = cold._walk(cold.none(), np.full(2, cold.g_lock), np.zeros(2))
+        mean = (pi * codes).sum(axis=1)
+        self.assertLess(float(np.sqrt((pi * codes ** 2).sum(axis=1) - mean ** 2)[0]), 0.85 * spread[4])
 
     def test_training_leaves_a_lane_on_one_of_the_codes_it_wanders_over(self):
         d, mod = self.module(lanes=4, lane_skew=0.12, trim_steps=12, trim_votes=1)
@@ -835,6 +849,84 @@ class TestModule(unittest.TestCase):
                    dict(mm_trials=0)):
             with self.assertRaises(ValueError, msg=kw):
                 LinkSpec(**kw).resolved()
+
+
+class TestReceiverNoise(unittest.TestCase):
+    """The thermal noise of the receiver's own circuits."""
+
+    def test_what_the_circuits_add_to_a_reading(self):
+        s = LinkSpec().resolved()
+        rx = engine.receiver_noise(s)
+        kt = 1.380649e-23 * 300.0
+        # The reset leaves kT/C: 455 uV rms on 20 fF.
+        self.assertAlmostEqual(rx["reset"], kt / 20e-15, delta=1e-18)
+        self.assertAlmostEqual(math.sqrt(rx["reset"]), 455.0e-6, delta=0.5e-6)
+        # The bias currents: 2 rx_gm V of that, whatever the capacitor.
+        self.assertAlmostEqual(rx["bias"] / rx["reset"], 2.0 * 20.0 * s.int_range, places=9)
+        self.assertAlmostEqual(rx["matcher"], rx["reset"] + rx["bias"], delta=1e-18)
+        # A decision compares two readings and has its comparator's noise.
+        self.assertAlmostEqual(rx["decision"], 2.0 * rx["matcher"] + 0.5e-3 ** 2, delta=1e-18)
+        self.assertAlmostEqual(rx["hold"], kt / engine.C_HOLD, delta=1e-18)
+        # Four times the capacitor: half the noise.
+        big = engine.receiver_noise(LinkSpec(c_int=80e-15).resolved())
+        self.assertAlmostEqual(big["matcher"] / rx["matcher"], 0.25, places=9)
+        self.assertEqual(set(engine.receiver_noise(LinkSpec(temperature=0.0).resolved()).values()), {0.0})
+        for kw in (dict(temperature=-1.0), dict(c_int=0.0), dict(rx_gm=-1.0), dict(cmp_noise=-1e-3)):
+            with self.assertRaises(ValueError, msg=kw):
+                LinkSpec(**kw).resolved()
+
+    def test_it_is_in_the_margin_as_a_voltage_at_the_integrators(self):
+        warm, cold = engine.design_link(LinkSpec()), engine.design_link(LinkSpec(temperature=0.0))
+        r, c = warm.report, cold.report
+        x = r["rx_noise"]
+        self.assertEqual(c["rx_noise"]["decision"], 0.0)
+        self.assertIsNone(c["rx_noise"]["q_alone"])
+        # The same window and the same gain: the margin in volts is what it was.
+        k_int = warm.blocks["dint"]["k_int"]
+        self.assertEqual(warm.tau, cold.tau)
+        self.assertAlmostEqual(k_int / cold.blocks["dint"]["k_int"], 1.0, places=9)
+        self.assertAlmostEqual(r["v_margin_min"], c["v_margin_min"], places=9)
+        self.assertAlmostEqual(warm.v_rx, (x["decision"] / k_int) ** 2, delta=1e-12 * warm.v_rx)
+        self.assertAlmostEqual(x["q_alone"], r["v_margin_min"] / x["decision"], places=6)
+        # In sigma it is less, by the receiver's share of the noise.
+        self.assertLess(r["q_min"], c["q_min"])
+        self.assertTrue(0.05 < x["share"] < 0.3, x["share"])
+        self.assertAlmostEqual(r["q_min"], c["q_min"] * math.sqrt(1.0 - x["share"]), delta=0.01 * r["q_min"])
+        # On SG13G2 the integrators have a quarter of the range: less noise
+        # in volts, but more of the margin.  The twin measures 1.0 mV a reading.
+        g = engine.design_link(LinkSpec(rate=4e9, process="sg13g2")).report["rx_noise"]
+        self.assertAlmostEqual(g["matcher"], 1.10e-3, delta=0.02e-3)
+        self.assertGreater(g["share"], 2.0 * x["share"])
+        # A tenth of the capacitor: the same margin in volts (the squarer is
+        # a tenth as well), three times the noise.
+        small = engine.design_link(LinkSpec(c_int=2e-15)).report
+        self.assertAlmostEqual(small["v_margin_min"], r["v_margin_min"], places=9)
+        self.assertAlmostEqual(small["rx_noise"]["matcher"] / x["matcher"], math.sqrt(10.0), places=6)
+        self.assertLess(small["q_min"], 0.75 * r["q_min"])
+        self.assertAlmostEqual(engine.design_link(LinkSpec(c_int=2e-15)).blocks["dint"]["gm2"] /
+                               warm.blocks["dint"]["gm2"], 0.1, places=9)
+
+    def test_a_module_s_lanes_have_it_and_a_simulation_does_not(self):
+        d = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0, lanes=3, lane_skew=0.07,
+                                        mm_offset=3e-3, trim_steps=12, track=True, mm_trials=1))
+        mod, err = lanes._written(d)
+        still, _ = lanes._written(d, noiseless=True)
+        self.assertEqual(set(still.rx.values()), {0.0})
+        z, gain = np.zeros(3), np.full(3, mod.g_lock)
+        q, _ = mod.margins(err, z, gain)
+        q0, _ = still.margins(err, z, gain)
+        self.assertTrue((q < q0).all())
+        # A decision's noise in volts: the line's and the receiver's together.
+        lane = int(mod.groups[0][1][0])
+        self.assertTrue(0.5 < q[lane] / q0[lane] < 0.99)
+        # The trims wander further with it, and never less far.
+        best, lo, hi, _ = lanes.followed(d)
+        best0, lo0, hi0, _ = lanes.followed(d, noiseless=True)
+        self.assertTrue(all(a <= b for a, b in zip(lo, lo0)) and all(a >= b for a, b in zip(hi, hi0)))
+        self.assertGreater(sum(h - l for h, l in zip(hi, lo)), sum(h - l for h, l in zip(hi0, lo0)))
+        self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(best, best0)))
+        b_t, lo_t, hi_t = lanes.trained(d, noiseless=True)
+        self.assertTrue(all(l <= c <= h for c, l, h in zip(b_t, lo_t, hi_t)))
 
 
 class TestDesign(unittest.TestCase):

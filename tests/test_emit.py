@@ -135,6 +135,30 @@ class TestEmit(unittest.TestCase):
         with open(os.path.join(self.tmp, "vamos", "vcsAD.init")) as f:
             self.assertIn("map_by_node r=20 node=*;", f.read())
 
+    def test_the_report_says_what_the_receiver_s_own_noise_takes(self):
+        with open(os.path.join(self.tmp, "kite.md")) as f:
+            text = f.read()
+        self.assertRegex(text, r"\| Receiver noise \| 2\.935 mV rms at a decision, \d+% of the noise for the worst "
+                               r"pattern \(\d+ sigma if it were alone\): a matcher's reading 2\.045 mV "
+                               r"\(455\.\d uV of reset on 20 fF at 300 K, 1\.994 mV from its bias currents\), "
+                               r"the comparator 500 uV \|")
+        self.assertIn("the thermal noise of the receiver's own circuits", text)
+        with open(os.path.join(self.tmp, "kite.json")) as f:
+            rec = json.load(f)
+        self.assertEqual(rec["spec"]["c_int"], 20e-15)
+        self.assertEqual(rec["blocks"]["dint"]["c"], 20e-15)
+        self.assertAlmostEqual(rec["report"]["rx_noise"]["matcher"], 2.045e-3, delta=1e-6)
+        # The capacitor is the block's too; the noise can be left out.
+        for args, want in ((["--c-int", "5f"], "on 5 fF at 300 K"), (["--temperature", "0"], "none (temperature 0)"),
+                           (["--cmp-noise", "1m", "--rx-gm", "30"], "the comparator 1 mV")):
+            out = os.path.join(self.tmp, "rx")
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(main(["gen", "--name", "kite", "--rate", "16G", "-o", out] + args), 0)
+            self.assertIn("receiver noise    ", said.getvalue())
+            self.assertIn(want, said.getvalue())
+        with open(os.path.join(out, "vams", "kite_dint.vams")) as f:
+            self.assertIn("parameter real c     = 2e-14", f.read())
+
     def test_history_zero_has_two_matchers(self):
         texts = emit_blocks(engine.design_link(LinkSpec(name="kite", history=0)))
         self.assertEqual(sorted(f for f in texts if "_pred" in f), ["kite_pred00.vams", "kite_pred01.vams"])

@@ -125,6 +125,69 @@ With `--lanes N`, or with matcher errors (`--mm-offset`, `--mm-gain`,
 `--track` as well there is no `_timing` and no `_vcdl`: the clock goes to
 every lane's `_tdly`, and `_asmp` and `_loop` are of the gain alone.
 
+## The receiver's own noise
+
+The BER estimate has the line's noise (`--noise-density`, `--noise-slow`,
+`--jitter`) and the channel's own interference. It also has the thermal
+noise of the receiver's circuits, which the behavioral blocks do not have. A
+matcher's reading is a charge gathered on its integration capacitor over one
+symbol, and two things in the circuit make it uncertain, both new every
+symbol:
+
+- **The reset.** The capacitor is emptied through a switch, which leaves
+  kT/C on it: 455 uV rms on 20 fF (`--c-int`) at 300 K (`--temperature`).
+- **The bias currents.** The devices that feed the capacitor carry standing
+  current, and its noise is integrated with the signal. They have to be able
+  to charge the capacitor through its range V in one integration time T, a
+  full-scale current of C V / T, and their noise transconductance goes with
+  that current: `--rx-gm` of it for each ampere (20 per volt). Gathered over
+  T that comes to 2 x rx_gm x V times the reset noise, whatever C and T are:
+  19 times for a range of 0.48 V, 5 times for the 0.12 V of SG13G2.
+
+A decision compares two readings and adds its comparator's noise
+(`--cmp-noise`, 0.5 mV rms: assumed, no comparator has been built). The
+whole is a voltage at the integrators' outputs, so it counts against the
+margin there:
+
+| | at a decision | worst margin | of the noise, worst pattern | margin in sigma, without and with |
+|---|---|---|---|---|
+| default link, 16 Gb/s, 0.48 V range | 2.9 mV rms | 395 mV | 13% | 53.1, 49.5 |
+| SG13G2, 4 Gb/s, 0.12 V range | 1.6 mV rms | 101 mV | 45% | 56.6, 41.9 |
+
+**What it rests on.** `pgrin twin` runs a noise analysis of the SG13G2 twin
+(on ngspice, with the PDK's library): the twin integrating, its inputs
+equal, its output held. Its noise current is 2.4 pA/sqrt(Hz), flat from
+100 MHz up: a noise transconductance of 0.36 mS for a full-scale current of
+17 uA, 22 per volt. Gathered over its 187 ps window on its 26 fF that is
+0.91 mV rms, and the reset leaves 0.40 mV: 0.99 mV on a reading, where the
+model gives that design 1.10 mV. `--rx-gm` 20 is this twin's figure; another
+circuit will have another. Below 10 MHz the twin's noise is flicker, 0.17 mV
+more counted from 10 kHz; from one symbol to the next that is an offset, and
+belongs with the matchers' offsets (`--mm-offset`).
+
+**What it shows.**
+
+- The noise goes as one over the square root of the capacitor, and the
+  margin in volts does not change with it (the squarer is scaled with the
+  capacitor). A tenth of the capacitor, and with it of the squarer's size
+  and current, is 3.2 times the noise.
+- At 20 fF it is a small part of the noise on these links. It would take a
+  capacitor near 0.1 fF for it to bring the 16 Gb/s advanced-package lane to
+  1e-15 (0.8 fF for the standard package at 32 Gb/s), far below what
+  offsets, mismatch and the circuit's own capacitance (11 fF in the twin)
+  allow. The thermal noise is not what sets a matcher's size.
+- A reading that is held is noisier than one that is compared: the hold's
+  own 5 fF adds 0.91 mV. On a lane's trim detector that is 2.2 mV rms on
+  every reading, twice its scatter from the data on the advanced package at
+  16 Gb/s, so a trim wanders further than the noiseless simulations show.
+
+**Not in it.** Flicker noise, the noise of the expected-waveform generators
+and of the timing generator's edges, noise that comes in on the receiver's
+own supply, and the noise the alignment loops take from their samplers (they
+average it over their time constant). `pgrin check` compares simulations
+with the engine's figures without this noise, since the simulated blocks
+have none.
+
 ## Transistor twins
 
 A twin is a SPICE subckt with the ports of the block it stands in for, built
@@ -173,6 +236,7 @@ block:
 | droop while holding | 0.1 mV per tick |
 | twin minus block over all tested points | 8 mV rms, 37 mV at the full swing |
 | the same run on ngspice with the PDK's own library | 2 mV apart on average, 0.8 mV rms about that |
+| its own noise on a reading (noise analysis on ngspice) | 1.0 mV rms: 0.4 mV of reset on its 26 fF, 0.9 mV from its bias currents |
 
 In the link, with all four integrators replaced: 450 bits checked and none
 wrong. The alignment loops stay in range but do not sit where they do with
@@ -336,44 +400,46 @@ What the runs below take from it:
 
 ### What it gives
 
-Worst margin in sigma, with ideal blocks. A BER of 1e-15 needs 7.9 and 1e-27
+Worst margin in sigma: blocks without offsets or mismatch, their thermal
+noise as modelled above (it is 4% to 18% of the noise on the advanced
+package, 1% to 7% on the standard one). A BER of 1e-15 needs 7.9 and 1e-27
 needs 10.9.
 
 Advanced package, 2 mm:
 
 | rate | transfer at Nyquist | lane alone | crosstalk at the limit | and the lane skew | off the margin for crosstalk |
 |---|---|---|---|---|---|
-| 4 Gb/s | 0.0 dB | 33.3 | 29.3 | 22.5 | 10% |
-| 8 Gb/s | 0.0 dB | 36.2 | 32.5 | 27.8 | 9% |
-| 12 Gb/s | +0.1 dB | 55.7 | 50.1 | 40.7 | 10% |
-| 16 Gb/s | +0.3 dB | 65.3 | 58.7 | 47.5 | 11% |
-| 24 Gb/s | +0.3 dB | 62.8 | 58.0 | 35.5 | 8% |
-| 32 Gb/s | -2.0 dB | 46.9 | 42.1 | 26.4 | 13% |
+| 4 Gb/s | 0.0 dB | 32.3 | 28.5 | 22.0 | 10% |
+| 8 Gb/s | 0.0 dB | 35.0 | 31.5 | 27.0 | 9% |
+| 12 Gb/s | +0.1 dB | 51.9 | 46.5 | 38.3 | 10% |
+| 16 Gb/s | +0.3 dB | 58.7 | 53.3 | 42.2 | 11% |
+| 24 Gb/s | +0.3 dB | 55.1 | 50.9 | 32.3 | 8% |
+| 32 Gb/s | -2.0 dB | 43.7 | 37.2 | 23.1 | 13% |
 
 With crosstalk 9.8 dB over the limit (the 19 aggressors all at once) and the
-lane skew, 16 Gb/s keeps 33.8 sigma and 32 Gb/s 14.7.
+lane skew, 16 Gb/s keeps 31.2 sigma and 32 Gb/s 13.8.
 
 Standard package, 25 mm, receiver terminated:
 
 | rate | transfer at Nyquist | lane alone | crosstalk at the limit | and the lane skew | off the margin for crosstalk |
 |---|---|---|---|---|---|
-| 4 Gb/s | -4.3 dB | 21.8 | 17.1 | 15.0 | 18% |
-| 8 Gb/s | -4.1 dB | 21.1 | 15.7 | 14.2 | 22% |
-| 12 Gb/s | -4.9 dB | 31.2 | 26.5 | 21.6 | 17% |
-| 16 Gb/s | -4.2 dB | 30.6 | 27.9 | 24.1 | 16% |
-| 24 Gb/s, 125 fF pads | -4.9 dB | 28.3 | 26.0 | 19.0 | 16% |
-| 32 Gb/s, 125 fF pads | -5.7 dB | 11.3 | 10.4 | 8.9 | 18% |
+| 4 Gb/s | -4.3 dB | 21.5 | 17.0 | 14.9 | 18% |
+| 8 Gb/s | -4.1 dB | 20.9 | 15.5 | 14.0 | 22% |
+| 12 Gb/s | -4.9 dB | 30.2 | 25.8 | 21.1 | 17% |
+| 16 Gb/s | -4.2 dB | 29.8 | 27.1 | 23.3 | 16% |
+| 24 Gb/s, 125 fF pads | -4.9 dB | 27.6 | 25.2 | 18.5 | 16% |
+| 32 Gb/s, 125 fF pads | -5.7 dB | 11.3 | 10.4 | 8.7 | 18% |
 
 On the long line crosstalk has nulls in frequency, and one falls at the
 Nyquist frequency of 8 Gb/s: no coupling gives the limit there, so that row
 uses the coupling of the 4 Gb/s row. With 200 fF pads 24 Gb/s still keeps
-16.1 sigma, and 32 Gb/s misses the target (5.2): the pads reflect, and
+14.0 sigma, and 32 Gb/s misses the target (5.0): the pads reflect, and
 reflections that arrive more than nine symbols late are counted as noise.
 
-Beside its neighbours, a lane may be 25% to 37% of a symbol from its timing
+Beside its neighbours, a lane may be 25% to 35% of a symbol from its timing
 lock before the estimate reaches the target on the advanced package, and 16%
 to 28% on the standard package (the least at 32 Gb/s). Its swing may be off
-by 48% or more on the advanced package and by 15% (at 32 Gb/s) to 50% on the
+by 47% or more on the advanced package and by 16% (at 32 Gb/s) to 50% on the
 standard one.
 
 At the low rates the crosstalk limit takes more coupling than lines have: 40%
@@ -476,6 +542,13 @@ fixed trim of each lane's own skew.
   those the other: far from its place that is 4 verdicts, 128 symbols a
   code; near it the code stays for long, on three or four codes in all.
   2048 symbols take it from the middle to either end.
+- **The receiver's own noise makes them noisier still.** The simulated
+  blocks have none. A reading that the detector holds carries 2.2 mV rms of
+  it (see *The receiver's own noise*), twice its 1.0 mV of scatter from the
+  data at 16 Gb/s on the advanced package. With it the engine has a trim's
+  code spread by 0.9 to 1.2 codes rms, for 0.7 to 1.0 without: five to seven
+  codes in all. The yields and margins below have it; the comparisons with
+  simulation do not.
 - **A window is not one clock cycle.** It runs over two cycles of the
   lane's delayed clock, and a new delay is taken up at the next clock edge,
   so the first two windows after the trainer moves the delay are partly at
@@ -512,10 +585,11 @@ and the module has no timing loop.
 - **What it does not suffer.** A matcher's offset is in the late reading and
   in the early one, so the lanes' timing does not move with the offsets. In
   the runs below the errors move it by 0.2% to 0.6% of a symbol rms whatever
-  the offset (that is the swing and gain differences), against 1% to 8% for
-  a module on one alignment.
+  the offset (that is the swing and gain differences), against 0.6% to 8%
+  for a module on one alignment.
 - **What it costs.** The window is never still: a code late and a code early
-  in turn, about a code that itself moves over three or four. One window in
+  in turn, about a code that itself moves over three or four (five to seven
+  with the receiver's own noise). One window in
   four spans a change of delay, part of it at the old place and the tick
   between a half longer or shorter. The engine averages the error rate over
   where the window is and gives as the margin the least it has anywhere it
@@ -551,43 +625,46 @@ of the first kind (two matchers compared) to each lane.
 
 | matcher offset, rms | share of range | 16 Gb/s: one alignment | trimmed | own timing | a loop each | 32 Gb/s: one alignment | trimmed | own timing | a loop each |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 mV | 0.2% | 100% | 100% | 100% | 100% | 100% | 100% | 100% | 100% |
-| 2 mV | 0.4% | 100% | 100% | 100% | 93.6% | 100% | 100% | 100% | 37.5% |
-| 5 mV | 1.0% | 100% | 100% | 100% | 0% | 100% | 100% | 100% | 0% |
-| 10 mV | 2.1% | 100% | 100% | 100% | 0% | 99.8% | 100% | 100% | 0% |
-| 20 mV | 4.2% | 99.5% | 99.6% | 100% | 0% | 77.9% | 96.6% | 100% | 0% |
+| 1 mV | 0.2% | 100% | 100% | 100% | 100% | 100% | 100% | 100% | 99.7% |
+| 2 mV | 0.4% | 100% | 100% | 100% | 98.8% | 100% | 100% | 100% | 27.7% |
+| 5 mV | 1.0% | 100% | 100% | 100% | 0.1% | 100% | 100% | 100% | 0% |
+| 10 mV | 2.1% | 100% | 100% | 100% | 0% | 99.6% | 100% | 100% | 0% |
+| 20 mV | 4.2% | 99.95% | 99.95% | 100% | 0% | 75.8% | 98.2% | 99.8% | 0% |
 
 16 lanes, standard package, 25 mm (125 fF pads at 32 Gb/s):
 
 | matcher offset, rms | share of range | 16 Gb/s: one alignment | trimmed | own timing | a loop each | 32 Gb/s: one alignment | trimmed | own timing | a loop each |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 mV | 0.2% | 100% | 100% | 100% | 99.7% | 43.6% | 99.5% | 99.4% | 100% |
-| 2 mV | 0.4% | 100% | 100% | 100% | 55.5% | 42.6% | 99.5% | 99.3% | 100% |
-| 5 mV | 1.0% | 99.8% | 100% | 100% | 1.0% | 32.8% | 99.1% | 98.9% | 82.4% |
-| 10 mV | 2.1% | 93.2% | 94.8% | 100% | 0% | 13.1% | 95.9% | 97.0% | 2.6% |
-| 20 mV | 4.2% | 71.6% | 79.1% | 100% | 0% | 0.3% | 60.6% | 71.3% | 0% |
+| 1 mV | 0.2% | 100% | 100% | 100% | 99.7% | 40.0% | 99.5% | 99.3% | 100% |
+| 2 mV | 0.4% | 100% | 100% | 100% | 55.5% | 37.8% | 99.5% | 99.3% | 100% |
+| 5 mV | 1.0% | 99.8% | 100% | 100% | 1.0% | 29.5% | 99.0% | 98.5% | 81.3% |
+| 10 mV | 2.1% | 93.2% | 94.9% | 100% | 0% | 10.3% | 95.6% | 96.0% | 2.6% |
+| 20 mV | 4.2% | 71.1% | 78.8% | 100% | 0% | 0.2% | 57.3% | 66.3% | 0% |
 
 The worst lane's margin in the median module, in sigma:
 
 | | 5 mV: one alignment | trimmed | own timing | 20 mV: one alignment | trimmed | own timing |
 |---|---|---|---|---|---|---|
-| advanced, 16 Gb/s | 38.9 | 46.6 | 41.8 | 29.8 | 38.0 | 37.3 |
-| advanced, 32 Gb/s | 20.1 | 31.4 | 26.4 | 11.6 | 22.0 | 21.5 |
-| standard, 16 Gb/s | 21.5 | 24.6 | 22.3 | 13.3 | 17.7 | 20.0 |
-| standard, 32 Gb/s | 7.2 | 9.1 | 8.5 | 5.3 | 7.7 | 7.4 |
+| advanced, 16 Gb/s | 35.7 | 42.1 | 37.4 | 28.5 | 34.9 | 32.7 |
+| advanced, 32 Gb/s | 18.4 | 28.0 | 23.7 | 10.9 | 19.8 | 19.4 |
+| standard, 16 Gb/s | 20.8 | 23.4 | 20.6 | 12.9 | 16.8 | 18.2 |
+| standard, 32 Gb/s | 7.1 | 9.0 | 8.4 | 5.2 | 7.6 | 7.3 |
+
+All of these have the receiver's thermal noise in them, in the decisions and
+in the trim detectors' readings.
 
 What the tables show:
 
 - **A loop to each lane fails on its timing, not on its decisions.** At 5 mV
-  the offsets move a lane's lock by 9% of a symbol rms. At 16 Gb/s on the
-  advanced package 16% of lanes then miss the target, and no module of 64
-  has every lane's delay control inside its range.
+  the offsets move a lane's lock by 8% of a symbol rms. At 16 Gb/s on the
+  advanced package 10% of lanes then miss the target, and one module of 64
+  in a thousand has every lane's delay control inside its range.
 - **One alignment averages the offsets.** Over 64 lanes the same 5 mV move
-  the lock by 1.7% of a symbol rms. The module takes about ten times the
+  the lock by 1.5% of a symbol rms. The module takes about ten times the
   matcher offset.
 - **One alignment alone leaves the lane skew in**, and where the margin is
   thin that costs more than the offsets do. On 25 mm at 32 Gb/s a lane at
-  0.12 UI of skew is nearly at the target already (8.9 sigma in the table
+  0.12 UI of skew is nearly at the target already (8.7 sigma in the table
   further up), and with the swing differences less than half the modules
   pass at any offset.
 - **The trim gives both.** On 25 mm at 32 Gb/s it takes the modules that
@@ -600,9 +677,9 @@ What the tables show:
   16 Gb/s and 20 mV every module passes, for four in five trimmed. What is
   left at 32 Gb/s on 25 mm is the offsets in the decision itself, which no
   timing takes out.
-- **It pays for that with a moving window**: against the trim, 5 sigma of
-  the worst lane's margin on the advanced package at 5 mV (a tenth to a
-  sixth of it) and 0.6 to 2.3 on the standard one; at 20 mV next to nothing.
+- **It pays for that with a moving window**: against the trim, 4 to 5 sigma
+  of the worst lane's margin on the advanced package at 5 mV (a ninth to a
+  sixth of it) and 0.6 to 2.8 on the standard one; at 20 mV 2 sigma or less.
 - **The cost in circuits** of a trim is a tick generator, a trim delay, a
   trainer and its detector in every lane, and 2048 symbols of training.
   Trimmed, what stays shared is the part that mismatch hurts: the timing
@@ -626,7 +703,7 @@ Lanes keeping their own timing: three lanes on the advanced package with
 codes, at 16 Gb/s; 0.12 UI, 7.7 codes, at 32 Gb/s). The codes are those each
 lane was on while its bits were counted:
 
-| run | codes, the engine's | codes, simulated |
+| run | codes, the engine's without the receiver's own noise | codes, simulated |
 |---|---|---|
 | 16 Gb/s, 4 votes, 450 symbols counted | +3 to +5, +3 to +6, -6 to -3 | +3 to +4, +3 to +4, -6 to -5 |
 | the same, 3200 symbols counted | the same | +3 to +4, +3 to +5, -6 to -4 |
@@ -690,11 +767,12 @@ Not in this:
   out its own skew, and follows a drifting clock; the module then needs no
   timing loop. Its verdicts are noisy and have to be counted, and its window
   moves, which costs a few sigma.
-- **Ideal blocks.** Every figure here leaves out the offsets and mismatch of
-  the matchers, which differ from lane to lane, and the noise of the
-  receiver's own circuits. The margins say what the line leaves for them.
+- **Blocks without offsets.** The margin tables leave out the offsets and
+  mismatch of the matchers, which differ from lane to lane (the yield tables
+  have them as a parameter). The receiver's thermal noise is in every figure
+  as a model with one measured constant, from one circuit in 130 nm.
 - **Ticks.** A symbol is divided into 16 ticks: 3.9 ps at 16 Gb/s and 2 ps
-  at 32 Gb/s. With 8 ticks the margins are about the same (27 sigma for 26
+  at 32 Gb/s. With 8 ticks the margins are about the same (25 sigma for 23
   at 32 Gb/s on the advanced package), and a tick is still 3.9 ps there.
   Making and distributing those phases to 64 lanes is not designed.
 - **Power and area** of the receiver in a process UCIe is built in are not
@@ -755,9 +833,11 @@ which `pgrin twin` puts in the `twins` directory).
   lanes' bits come out on
   each lane's own clock and are not brought to one. Nothing of a UCIe link
   layer, training, sideband or lane repair exists.
-- The BER estimate covers the noise given in the specification and the
-  channel's own interference. It leaves out offsets, mismatch and the noise
-  of the receiver's own circuits, which the behavioral blocks do not have.
+- The BER estimate covers the noise given in the specification, the
+  channel's own interference and the thermal noise of the matchers and
+  comparators as modelled. It leaves out offsets and mismatch unless they
+  are given, and flicker noise, the noise of the expected-waveform and
+  timing generators, and what comes in on the receiver's supply.
 - The model has been simulated on vamos only, not on a commercial Verilog-AMS
   simulator.
 - Twins of the other blocks, corners and mismatch for the one that exists,

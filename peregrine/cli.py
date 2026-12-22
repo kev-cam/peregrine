@@ -8,7 +8,7 @@ import os
 import sys
 
 from . import __version__
-from .emit.report import ber_text, channel_text, module_lines, tolerance_text, xtalk_text
+from .emit.report import ber_text, channel_text, module_lines, rx_noise_text, tolerance_text, xtalk_text
 from .spec import LinkSpec, CHANNEL_PRESETS, PROCESS_PROFILES, parse_si, eng
 
 # (option, LinkSpec field, unit for parsing, help)
@@ -43,6 +43,13 @@ _NUMBERS = [
     ("--noise-density", "noise_density", "V", "white noise at the receiver, V/sqrt(Hz) (default 4n)"),
     ("--noise-slow", "noise_slow", "V", "slow noise at the receiver, V rms (default 3m)"),
     ("--jitter", "jitter", "UI", "jitter, UI rms (default 0.01)"),
+    ("--temperature", "temperature", "", "temperature of the receiver's circuits in kelvin, for their "
+                                         "thermal noise; 0 leaves it out (default 300)"),
+    ("--c-int", "c_int", "F", "a matcher's integration capacitor, e.g. 20f: its reset noise is "
+                              "kT/C (default 20f)"),
+    ("--rx-gm", "rx_gm", "", "a matcher's noise transconductance for each ampere of full-scale "
+                             "integrator current, 1/V (default 20; the SG13G2 twin has 21)"),
+    ("--cmp-noise", "cmp_noise", "V", "a comparator's noise at its input, V rms (default 0.5m)"),
     ("--mm-offset", "mm_offset", "V", "rms offset of a matcher's reading at the decision, e.g. 5m: "
                                       "the integrator's and its comparator's together (default 0)"),
     ("--mm-gain", "mm_gain", "", "rms relative error of a matcher's gain, e.g. 0.02 (default 0)"),
@@ -129,6 +136,7 @@ def _summary(design):
         "  timing lock       %+.2f%% of a symbol from the designed window" % (
             100.0 * r["lock_offset"] / r["ui"]),
         "  amplitude lock    template gain %.3f" % r["gain_lock"],
+        "  receiver noise    " + rx_noise_text(design),
     ] + (["  neighbours        " + xtalk_text(r)] if r["xtalk"] else []) + [
         "  a lane may be off " + tolerance_text(r),
         "  line energy       %s per bit" % eng(r["energy_line"], "J"),

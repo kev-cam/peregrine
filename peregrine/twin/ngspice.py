@@ -30,6 +30,9 @@ def compile_models(cache_dir, pdk_root=None):
     They are compiled into `cache_dir`, not into the PDK.
     """
     src = os.path.dirname(sg13g2.psp_source(pdk_root))
+    # ngspice is run in a directory of its own: the paths it is given must
+    # not depend on where pgrin was started.
+    cache_dir = os.path.abspath(cache_dir)
     os.makedirs(cache_dir, exist_ok=True)
     out = []
     for stem in ("psp103", "psp103_nqs"):
@@ -91,5 +94,52 @@ def run(netlist, node, tstep, tstop, cache_dir, pdk_root=None, timeout=600.0):
         if data.ndim != 2 or len(data) < 10 or data[-1, 0] < 0.99 * tstop:
             raise ValueError("ngspice stopped at %s of %g s" % (data[-1, 0] if data.ndim == 2 else "?", tstop))
         return Trace(data[:, 0], data[:, 1])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def noise_current(netlist, sense, source, cache_dir=None, pdk_root=None, f_lo=1e4, f_hi=1e11,
+                  models=True, timeout=300.0):
+    """Noise current through the voltage source `sense` of `netlist` (SPICE
+    text with its sources, at a DC operating point), by ngspice's noise
+    analysis with `source` as the input: (frequencies in Hz, A/sqrt(Hz)).
+
+    models: load the PDK's library and compiled models (a netlist of plain
+    elements needs neither).
+    """
+    work = tempfile.mkdtemp(prefix="pgrin-ngspice-")
+    try:
+        load, lib = "", ""
+        if models:
+            osdi = compile_models(cache_dir, pdk_root)
+            path = os.path.join(sg13g2.pdk_root(pdk_root), sg13g2.PDK, "libs.tech", "ngspice", "models")
+            with open(os.path.join(work, ".spiceinit"), "w") as f:
+                f.write("setcs sourcepath = ( $sourcepath %s )\n" % path)
+            load, lib = "\n".join("osdi " + m for m in osdi), ".lib cornerMOSlv.lib mos_tt\n"
+        with open(os.path.join(work, "deck.cir"), "w") as f:
+            # A current-controlled source turns the current into a voltage
+            # the analysis can take as its output, and adds no noise.
+            f.write("* pgrin: noise of a twin\n%s.temp %g\n%s\nhnz nz 0 %s 1\n.end\n"
+                    % (lib, sg13g2.TEMP, netlist, sense))
+        with open(os.path.join(work, "run.sp"), "w") as f:
+            f.write("* run\n.control\n%s\nsource deck.cir\nnoise v(nz) %s dec 10 %.6g %.6g\n"
+                    "setplot noise1\nwrdata out.txt onoise_spectrum\nquit\n.endc\n.end\n"
+                    % (load, source, f_lo, f_hi))
+        proc = subprocess.Popen(["ngspice", "-b", "run.sp"], cwd=work, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True, start_new_session=True)
+        try:
+            log, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise ValueError("ngspice gave no result after %g s" % timeout)
+        out = os.path.join(work, "out.txt")
+        if not os.path.isfile(out) or os.path.getsize(out) == 0:
+            tail = "\n".join(l[:200] for l in log.strip().splitlines()[-12:])
+            raise ValueError("ngspice wrote no noise spectrum:\n%s" % tail)
+        data = np.loadtxt(out)
+        if data.ndim != 2 or len(data) < 10 or not np.all(np.isfinite(data)):
+            raise ValueError("ngspice's noise spectrum cannot be read")
+        return data[:, 0], data[:, 1]
     finally:
         shutil.rmtree(work, ignore_errors=True)

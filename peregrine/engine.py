@@ -27,10 +27,42 @@ from .spec import LinkSpec, PROCESS_LIMITS, eng
 
 SUB = 8                 # waveform samples per timing tick
 MAX_POST = 9            # earlier symbols enumerated exactly
+K_B = 1.380649e-23      # J/K
+C_HOLD = 5e-15          # F, a hold of the alignment samplers and of a trim detector
 
 
 def qfunc(x):
     return 0.5 * erfc(np.asarray(x) / math.sqrt(2.0))
+
+
+def receiver_noise(spec):
+    """Noise of the receiver's own circuits, as variances in V^2 where they
+    are read: {reset, bias, matcher, hold, comparator, decision}.
+
+    A matcher's reading is a charge gathered on its integration capacitor
+    over one symbol.  Two things in the circuit make it uncertain, both new
+    every symbol:
+
+    reset   the capacitor is emptied through a switch, which leaves kT/C.
+    bias    the devices that feed the capacitor carry standing current, and
+            its thermal noise is integrated with the signal.  They have to
+            be able to charge the capacitor through its range in one
+            integration time, the full-scale current C V / T, and their
+            noise transconductance goes with that current: rx_gm of it for
+            each ampere.  Integrated over T that comes to
+            2 rx_gm V kT/C, whatever C and T are.
+
+    A decision compares two readings and adds its comparator's own noise.
+    A hold of the alignment samplers adds kT/C of its own capacitor to what
+    it keeps.  Slow (flicker) noise is not here: from one symbol to the next
+    it is an offset, and belongs with the matchers' offsets.
+    """
+    kt = K_B * spec.temperature
+    reset = kt / spec.c_int
+    bias = reset * 2.0 * spec.rx_gm * spec.int_range
+    comparator = spec.cmp_noise ** 2 if spec.temperature > 0 else 0.0
+    return dict(reset=reset, bias=bias, matcher=reset + bias, hold=kt / C_HOLD,
+                comparator=comparator, decision=2.0 * (reset + bias) + comparator)
 
 
 def timing_class(history, ctx, sym):
@@ -64,6 +96,7 @@ class Design:
     n_post: int = 0
     levels: dict = field(default_factory=dict)     # (ctx, sym) -> template levels
     weights: np.ndarray = None      # integration weight over the window
+    v_rx: float = 0.0               # variance the receiver's own noise gives a decision, (V^2 s)^2
     report: dict = field(default_factory=dict)
     blocks: dict = field(default_factory=dict)
 
@@ -244,7 +277,9 @@ def _mismatch(ev, design, used, shift=0):
 
 def _margins(ev, design, used, shift=0):
     """Per pattern: margin D_wrong - D_right, its noise sigma, the mismatches
-    and the most the neighbours' crosstalk can take from the margin."""
+    and the most the neighbours' crosstalk can take from the margin.  The
+    sigma has the receiver's own noise in it once the design has its
+    integrator gain (design.v_rx)."""
     s, d = design.spec, design
     dd, rows = _mismatch(ev, d, used, shift)
     idx = np.arange(len(rows))
@@ -265,7 +300,7 @@ def _margins(ev, design, used, shift=0):
             v_slow = 4.0 * s.noise_slow ** 2 * (wd.sum() * d.dt) ** 2
             v_isi = 4.0 * ((wd * resid).sum() * d.dt) ** 2
             v_jit = 4.0 * (s.jitter * d.ui) ** 2 * ((slope[m] * wd[None, :]).sum(axis=1) * d.dt) ** 2
-            var[m] = v_white + v_slow + v_isi + v_jit
+            var[m] = v_white + v_slow + v_isi + v_jit + d.v_rx
             if d.xpulses:
                 xt[m] = ev.xtalk(wd[None, :], shift)[0]
     return margin, np.sqrt(var), dd, xt
@@ -298,13 +333,19 @@ def design_link(spec):
     d.n_post = int(min(MAX_POST, max(2, len(pulse) // osr)))
 
     # --- where the window sits: the start that gives the widest margin ------
+    # The receiver's own noise is a voltage at the integrators' outputs, so
+    # it counts by the integrator gain a window would be given: its range
+    # over the largest mismatch there.
+    rx = receiver_noise(s)
     peak = int(np.argmax(np.abs(pulse)))
     best = None
     for tau_idx in range(max(0, peak - 2 * osr), peak + osr // 2, SUB // 2):
         ev = _Eval(d, tau_idx)
         levels = {k: _levels(v, d.weights, s, osr)
                   for k, v in _ideal_templates(ev, s, v_dc).items()}
-        qmin, ber, *_ = _figure(ev, d, _used_templates(d, levels))
+        _, _, left, sig, dd0, _ = _figure(ev, d, _used_templates(d, levels))
+        v_rx = rx["decision"] * (float(dd0.max()) / s.int_range) ** 2
+        qmin = float((left / np.sqrt(sig ** 2 + v_rx)).min())
         if best is None or qmin > best[0]:
             best = (qmin, tau_idx, levels)
     _, tau_idx, levels = best
@@ -383,6 +424,13 @@ def design_link(spec):
     # loops put it, off by its own skew: then the worst of both ends of
     # lane_skew counts as well.
     k_skew = int(round(s.skew_left * osr))
+    # The integrator gain first: volts per V^2 s, the range over the largest
+    # mismatch any matcher reads.  With it the receiver's noise has its size.
+    v_int = s.int_range                      # largest integrator output
+    k_int = v_int / max(float(_mismatch(ev, d, _used_templates(d, levels, g_lock * (1 + sign * eps)),
+                                        lock_shift + k)[0].max())
+                        for sign in (+1, -1) for k in sorted({0, -k_skew, k_skew}))
+    d.v_rx = rx["decision"] / k_int ** 2
     margin = sigma = dd = None
     qmin, ber, q_quiet, xt_max = math.inf, 0.0, math.inf, 0.0
     for sign in (+1, -1):
@@ -421,9 +469,7 @@ def design_link(spec):
 
     # --- block parameters ----------------------------------------------------
     b = {}
-    v_int = s.int_range                      # largest integrator output
-    k_int = v_int / float(dd.max())          # volts per V^2 s
-    c_int = 20e-15
+    c_int = s.c_int
     b["dint"] = dict(c=c_int, gm2=k_int * c_int, g_rst=8.0 * c_int / tick, k_int=k_int)
     v_margin = k_int * float(margin.min())
     b["cmp"] = dict(v_lin=1e-3)
@@ -452,7 +498,7 @@ def design_link(spec):
     b["tgen"] = dict(coarse=coarse % s.ticks, tick=tick, code0=code0)
     # Alignment loops: sample-and-hold of the matched mismatch, then integrate.
     tc = s.sync_tc * ui
-    c_h, c_loop = 5e-15, 50e-15
+    c_h, c_loop = C_HOLD, 50e-15
     e_scale = 2.0 * k_int                    # two holds per side
     gp = c_loop / (tc * k_d * e_scale * abs(k_pd))
     vgn0 = s.vdd / 2.0
@@ -496,6 +542,13 @@ def design_link(spec):
         timing_tolerance=dict(early=t_tol[0], late=t_tol[1]),
         gain_tolerance=dict(low=g_tol[0], high=g_tol[1]),
         module=module,
+        # The receiver's own noise, in volts where it is read, and what share
+        # of the noise it is for the pattern that comes out worst.
+        rx_noise=dict(matcher=math.sqrt(rx["matcher"]), reset=math.sqrt(rx["reset"]),
+                      bias=math.sqrt(rx["bias"]), comparator=math.sqrt(rx["comparator"]),
+                      decision=math.sqrt(rx["decision"]), hold=math.sqrt(rx["hold"]),
+                      share=float(d.v_rx / sigma[int(np.argmin(margin / sigma))] ** 2),
+                      q_alone=(v_margin / math.sqrt(rx["decision"]) if rx["decision"] > 0 else None)),
         margin_min=float(margin.min()), margin_typ=float(np.median(margin)),
         v_margin_min=v_margin, v_int_max=v_int,
         matchers=2 * len(d.contexts),

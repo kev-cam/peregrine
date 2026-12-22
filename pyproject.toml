@@ -3,7 +3,7 @@
 # Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
 [project]
 name = "peregrine"
-version = "0.6.0"
+version = "0.7.0"
 description = "Smart SERDES IP generator (the tool is pgrin)"
 requires-python = ">=3.10"
 license = {text = "PolyForm-Noncommercial-1.0.0"}

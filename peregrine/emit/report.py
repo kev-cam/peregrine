@@ -41,6 +41,19 @@ def xtalk_text(r):
             % (eng(x["v_worst"], "V"), x["q_quiet"]))
 
 
+def rx_noise_text(design):
+    """The receiver's own noise and what it takes of the margin."""
+    s, x = design.spec, design.report["rx_noise"]
+    if not x["decision"]:
+        return "none (temperature 0)"
+    return ("%s rms at a decision, %.0f%% of the noise for the worst pattern (%.0f sigma if it were alone): "
+            "a matcher's reading %s (%s of reset on %s at %g K, %s from its bias currents), "
+            "the comparator %s" % (
+                eng(x["decision"], "V"), 100.0 * x["share"], x["q_alone"], eng(x["matcher"], "V"),
+                eng(x["reset"], "V"), eng(s.c_int, "F"), s.temperature, eng(x["bias"], "V"),
+                eng(x["comparator"], "V")))
+
+
 def tolerance_text(r):
     """How far a lane may be from where the alignment sits."""
     t, g, ui = r["timing_tolerance"], r["gain_tolerance"], r["ui"]
@@ -159,6 +172,7 @@ def report_text(design):
             eng(r["v_margin_min"], "V"), r["q_min"]),
         "| Estimated BER | %s (target %.3g): %s |" % (
             ber_text(r["ber"]), r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
+        "| Receiver noise | %s |" % rx_noise_text(design),
         "| Timing lock | %+.2f%% of a symbol from the designed window |" % (
             100.0 * r["lock_offset"] / r["ui"]),
         "| Amplitude lock | template gain %.3f |" % r["gain_lock"],
@@ -177,11 +191,13 @@ def report_text(design):
         "| Line energy | %s per bit |" % eng(r["energy_line"], "J"),
         "",
         "The BER is an estimate from the listed noise (%s/sqrt(Hz) white, %s slow, "
-        "%g UI jitter) and the" % (eng(s.noise_density, "V"), eng(s.noise_slow, "V"), s.jitter),
-        "channel's own interference.  It leaves out what the behavioral blocks do not have:",
-        "offsets, mismatch and the noise of the receiver's own circuits.  How far a lane may",
-        "be off is where that estimate reaches the target, each of timing and swing taken",
-        "alone: lanes that share one alignment each sit off it by their own skew and swing.",
+        "%g UI jitter), the" % (eng(s.noise_density, "V"), eng(s.noise_slow, "V"), s.jitter),
+        "channel's own interference and the thermal noise of the receiver's own circuits as",
+        "modelled above.  The behavioral blocks have none of that noise, nor offsets or",
+        "mismatch, which the estimate leaves out unless they are given (--mm-offset ...).",
+        "How far a lane may be off is where the estimate reaches the target, each of timing",
+        "and swing taken alone: lanes that share one alignment each sit off it by their own",
+        "skew and swing.",
         "",
         "## Templates (V)",
         "",

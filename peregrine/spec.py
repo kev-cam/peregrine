@@ -151,6 +151,11 @@ class LinkSpec:
     noise_density: float = 4e-9      # V/sqrt(Hz), white, at the receiver input
     noise_slow: float = 3e-3         # V rms, slow (constant over a UI): supply, crosstalk
     jitter: float = 0.01             # UI rms, transmit + timing jitter
+    temperature: float = 300.0       # K, of the receiver's circuits; 0 = they add no noise
+    c_int: float = 20e-15            # F, a matcher's integration capacitor
+    rx_gm: float = 20.0              # 1/V, a matcher's noise transconductance for each ampere of
+                                     # full-scale integrator current (the SG13G2 twin has 21)
+    cmp_noise: float = 0.5e-3        # V rms, a comparator's noise at its input
     word: int = 16                   # parallel word width
 
     @property
@@ -254,6 +259,10 @@ class LinkSpec:
             raise ValueError("rate, length and swing must be positive")
         if self.word < 2:
             raise ValueError("word must be at least 2")
+        if self.temperature < 0 or self.rx_gm < 0 or self.cmp_noise < 0:
+            raise ValueError("temperature, rx_gm and cmp_noise must not be negative")
+        if self.c_int <= 0:
+            raise ValueError("c_int must be positive")
         if self.xtalk_c < 0 or self.xtalk_l < 0:
             raise ValueError("xtalk_c and xtalk_l must not be negative")
         if 2.0 * self.xtalk_c >= self.c_per_m or 2.0 * self.xtalk_l >= self.l_per_m:

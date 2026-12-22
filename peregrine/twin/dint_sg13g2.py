@@ -34,11 +34,13 @@ several symbols.
 """
 
 import json
+import math
 import os
 import shutil
 
 import numpy as np
 
+from ..engine import K_B, receiver_noise
 from ..pdk import sg13g2
 from ..spec import eng
 from . import bench, ngspice, twin_paths
@@ -321,6 +323,45 @@ def size_twin(design, twins_dir, sub, log=print, pdk_root=None):
     return size, float(gm2), float(c_par)
 
 
+def noise(design, twins_dir, sub, size, c_par, pdk_root=None):
+    """What the twin's own circuits add to a reading, from a noise analysis
+    on ngspice with the PDK's library.
+
+    The twin integrates, with its inputs equal and its output held: the
+    noise current it would put on the capacitor is taken over frequency.
+    Gathered for one integration time, each frequency counts by the window's
+    response.  The flat part is thermal and new every symbol; what rises
+    below it (flicker) is from one symbol to the next an offset, and is
+    given apart.  The reset leaves kT/C on the capacitor, the twin's own
+    capacitance included.
+    """
+    s = design.spec
+    t_int = (s.ticks - s.reset_ticks - s.hold_ticks) * design.tick
+    c = size["c_int"] + c_par
+    kt = K_B * (sg13g2.TEMP + 273.15)
+    cm = 0.5 * s.swing
+    deck = [netlist(sub, size, dialect="ngspice"),
+            "vinp inp 0 dc %.6g ac 1" % cm, "vtpl tpl 0 dc %.6g" % cm,
+            "ven en 0 dc %.6g" % s.vdd, "vrst rst 0 dc 0",
+            "xt inp tpl en rst out %s" % sub,
+            "vhold hold 0 dc 0", "vsense out hold dc 0"]
+    f, dens = ngspice.noise_current("\n".join(deck), "vsense", "vinp",
+                                    os.path.join(twins_dir, "ngspice-osdi"), pdk_root)
+    s_i = dens ** 2
+    flat = (f > 0.02 / t_int) & (f < 0.5 / t_int)
+    white = float(np.median(s_i[flat]))
+    window = (t_int * np.sinc(f * t_int)) ** 2
+    below = f < 0.02 / t_int
+    slow = float(np.trapezoid((np.maximum(s_i - white, 0.0) * window)[below], f[below]))
+    corner = float(f[below][np.argmin(np.abs(s_i[below] - 2.0 * white))]) if below.any() else None
+    gm = white / (4.0 * kt)
+    bias, reset = white * t_int / 2.0 / c ** 2, kt / c
+    return dict(density=math.sqrt(white), gm=gm, rx_gm=gm / (c * s.int_range / t_int), capacitance=c,
+                bias=math.sqrt(bias), reset=math.sqrt(reset), reading=math.sqrt(bias + reset),
+                slow=math.sqrt(slow) / c, slow_from=float(f[0]), corner=corner,
+                model=math.sqrt(receiver_noise(s)["matcher"]))
+
+
 def characterize(design, twins_dir, sub, behavioral, size=None, pdk_root=None, log=print):
     """Measure the twin beside the behavioral block on the same inputs.
 
@@ -438,6 +479,12 @@ def build(ip_dir, name, design, pdk_root=None, log=print):
     size, gm2, c_par = size_twin(design, twins_dir, sub, log, pdk_root)
     behavioral = os.path.join(ip_dir, "vams", name + "_dint.vams")
     meas = characterize(design, twins_dir, sub, behavioral, size, pdk_root, log)
+    meas["noise"] = None
+    if ngspice.available():
+        try:
+            meas["noise"] = noise(design, twins_dir, sub, size, c_par, pdk_root)
+        except ValueError as e:
+            log("  noise analysis failed: %s" % str(e).splitlines()[0])
     note = ("* Sized for '%s': %d unit%s (squarer tails %s each), capacitor %s, reset switch %s.\n"
             "* Measured: %s/V^2 from the inputs to the capacitor, own capacitance %s.\n"
             % (name, size["units"], "" if size["units"] == 1 else "s",
@@ -483,6 +530,18 @@ def summary(record, design):
     if m.get("supply_current") is not None:
         lines.append("  supply            %s, %s" % (eng(m["supply_current"], "A"),
                                                    eng(m["supply_current"] * sg13g2.VDD, "W")))
+    if m.get("noise"):
+        n = m["noise"]
+        lines.append("  own noise         %s rms on a reading: %s of reset on its %s, %s from its bias"
+                     % (eng(n["reading"], "V"), eng(n["reset"], "V"), eng(n["capacitance"], "F"),
+                        eng(n["bias"], "V")))
+        lines.append("                    currents (%s/sqrt(Hz), %.0f/V for each ampere of full scale); the"
+                     % (eng(n["density"], "A"), n["rx_gm"]))
+        lines.append("                    design's model has %s.  Flicker adds %s, from symbol to symbol"
+                     % (eng(n["model"], "V"), eng(n["slow"], "V")))
+        lines.append("                    an offset (counted from %s up)" % eng(n["slow_from"], "Hz"))
+    else:
+        lines.append("  own noise         not found (the noise analysis needs ngspice and openvaf-r)")
     if m.get("ngspice"):
         n = m["ngspice"]
         lines.append("  ngspice           with the PDK's own library the readings differ by %s on average,"

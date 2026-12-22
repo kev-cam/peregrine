@@ -8,6 +8,7 @@ simulations also need vamos.  Sizing and characterizing a twin takes about
 half a minute, the link with four twins about two.
 """
 
+import math
 import os
 import re
 import shutil
@@ -252,6 +253,46 @@ class TestTwinOnVamos(unittest.TestCase):
         self.assertIsNotNone(n, self.said)
         self.assertLess(abs(n["mean"]), 4e-3)
         self.assertLess(n["rms"], 2e-3)
+
+    @unittest.skipUnless(ngspice.available(), "ngspice not found")
+    def test_the_twin_s_own_noise_is_about_what_the_design_takes(self):
+        # A noise analysis of the twin while it integrates: its bias currents'
+        # noise gathered over the window, and kT/C from the reset.
+        n = self.record["measured"]["noise"]
+        self.assertIsNotNone(n, self.said)
+        self.assertTrue(0.7e-3 < n["reading"] < 1.4e-3, n)
+        self.assertAlmostEqual(n["reading"], math.hypot(n["bias"], n["reset"]), places=9)
+        self.assertAlmostEqual(n["reset"], math.sqrt(1.380649e-23 * 300.15 / n["capacitance"]), places=9)
+        self.assertGreater(n["bias"], n["reset"])
+        # The engine's figure for this design, from two numbers (the capacitor
+        # and rx_gm), is within a quarter of it; rx_gm's default is this twin's.
+        self.assertAlmostEqual(n["model"] / n["reading"], 1.0, delta=0.25)
+        self.assertAlmostEqual(n["rx_gm"], 20.0, delta=5.0)
+        # Flicker is less, and slow: an offset from one symbol to the next.
+        self.assertLess(n["slow"], 0.5 * n["reading"])
+        text = dint_sg13g2.summary(self.record, self.design)
+        self.assertIn("own noise", text)
+        self.assertIn("for each ampere of full scale", text)
+
+    @unittest.skipUnless(shutil.which("ngspice"), "ngspice not found")
+    def test_the_noise_analysis_gives_amperes_per_root_hertz(self):
+        # A resistor's own noise current through a short: sqrt(4kT/R).
+        f, dens = ngspice.noise_current("vin a 0 dc 0 ac 1\nr1 a b 1k\nvsense b 0 dc 0", "vsense", "vin",
+                                        models=False)
+        want = math.sqrt(4.0 * 1.380649e-23 * 300.15 / 1e3)
+        self.assertAlmostEqual(dens[len(dens) // 2] / want, 1.0, places=3)
+        self.assertGreater(f[-1] / f[0], 1e6)
+
+    @unittest.skipUnless(ngspice.available(), "ngspice not found")
+    def test_ngspice_is_given_paths_that_do_not_depend_on_where_it_runs(self):
+        # pgrin twin DIR with a relative DIR once left ngspice without its models.
+        here = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            paths = ngspice.compile_models(os.path.join("rel", "osdi"))
+        finally:
+            os.chdir(here)
+        self.assertTrue(all(os.path.isabs(p) and os.path.isfile(p) for p in paths), paths)
 
     def test_the_pdk_library_as_shipped_gives_the_same(self):
         # The twin carries model cards that pgrin worked out from the PDK's

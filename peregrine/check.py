@@ -144,7 +144,7 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         from . import lanes
         # Each lane's loop comes in from the middle code, trim_votes verdicts
         # a code while it is far off.
-        far = max(abs(c) for c in lanes.followed(design, skew)[0]) + 3
+        far = max(abs(c) for c in lanes.followed(design, skew, noiseless=True)[0]) + 3
         if settle is None:
             settle = far * s.trim_votes * s.trim_avg
     settle = 450 if settle is None else settle
@@ -213,12 +213,14 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         if track:
             # The codes the lanes' loops were on while their bits counted,
             # against those the engine has them wander over: at the start of
-            # the count and at its end, if the clock drifts between.
+            # the count and at its end, if the clock drifts between.  The
+            # simulated blocks have no noise of their own, so the engine's
+            # codes are taken without the receiver's.
             found = dict((int(g[0]), [int(x) - s.trim_steps for x in g[1:]]) for g in
                          re.findall(r"^PGRIN lane=(\d+) trim=(\d+) lo=(\d+) hi=(\d+)$", out, re.M))
             got = [found.get(i) for i in range(nl)]
-            _, f_lo, f_hi, _ = lanes.followed(design, skew + drift * (settle + 12))
-            last, l_lo, l_hi, gain_lock = lanes.followed(design, skew + drift * (symbols + 12))
+            _, f_lo, f_hi, _ = lanes.followed(design, skew + drift * (settle + 12), noiseless=True)
+            last, l_lo, l_hi, gain_lock = lanes.followed(design, skew + drift * (symbols + 12), noiseless=True)
             lo, hi = [min(x) for x in zip(f_lo, l_lo)], [max(x) for x in zip(f_hi, l_hi)]
             res.update(trim_expected=last, trim_range=(lo, hi))
             if None in got:
@@ -243,8 +245,9 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
             found = dict((int(a), int(c) - s.trim_steps) for a, c in
                          re.findall(r"^PGRIN lane=(\d+) trim=(\d+)$", out, re.M))
             got = [found.get(i) for i in range(nl)]
-            lo, hi = module["trim_lo"], module["trim_hi"]
-            res.update(trim=got, trim_expected=list(module["trim"]), trim_range=(lo, hi))
+            # As for lanes that follow: without the receiver's own noise.
+            best, lo, hi = lanes.trained(design, noiseless=True)
+            res.update(trim=got, trim_expected=best, trim_range=(lo, hi))
             if None in got:
                 verdict("trims", False, "the run did not give every lane's code")
             else:
