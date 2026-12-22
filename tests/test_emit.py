@@ -54,7 +54,15 @@ class TestEmit(unittest.TestCase):
         self.assertTrue(text.startswith("Required Notice: Copyright (c) 2026 D. Kevin Cameron\n"))
         self.assertIn("# PolyForm Noncommercial License 1.0.0\n\n"
                       "<https://polyformproject.org/licenses/noncommercial/1.0.0>", text)
-        self.assertTrue(os.path.isfile(os.path.join(root, "COMMERCIAL.md")))
+        # the default terms, said the same in the notice and in COMMERCIAL.md
+        with open(os.path.join(root, "COMMERCIAL.md")) as f:
+            terms = f.read()
+        notice = " ".join(l[len("Required Notice: "):] for l in text.splitlines() if l.startswith("Required Notice: "))
+        self.assertIn("a royalty of 0.5% of Silicon Revenue if paid within one year after that revenue is "
+                      "received, 2.5% if paid later.", notice)
+        self.assertIn("- **0.5%** of that amount, if paid within one year", terms)
+        self.assertIn("- **2.5%** of that amount, if paid later.", terms)
+        self.assertNotIn("no default terms", terms)
         missing = []
         for d, _, files in os.walk(root):
             if ".git" in d.split(os.sep) or "__pycache__" in d:

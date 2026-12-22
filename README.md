@@ -248,8 +248,11 @@ not set, and the comparisons with ngspice when ngspice is not installed.
 Peregrine is dual-licensed. Noncommercial use is free under the
 [PolyForm Noncommercial License 1.0.0](LICENSE); commercial use, and
 commercial use of the patented method (US 12,206,442 B2), needs a separate
-license: see [COMMERCIAL.md](COMMERCIAL.md). The same holds for what `pgrin`
-generates; every model and twin file it writes carries the license tag.
+license: a negotiated one, or the default terms of
+[COMMERCIAL.md](COMMERCIAL.md), a royalty of 0.5% of the revenue from the
+integrated circuits that contain generated IP (2.5% if paid more than a year
+after the revenue). The same holds for what `pgrin` generates; every model
+and twin file it writes carries the license tag.
 
 A transistor twin also holds device model parameters from the process's
 design kit, and a copy of the kit's compact-model source is written beside
