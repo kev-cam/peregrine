@@ -238,23 +238,35 @@ class Module:
         return z, gain, ok
 
     def train(self, err):
-        """Each lane's trim code, as a training would set it.
+        """Each lane's trim code, as its training loop leaves it.
 
-        With the shared loops held where they start, a lane's trim is stepped
-        through its codes, and the code at which the lane's matched mismatch
-        is least is kept.  The readings compared are of the same matchers at
-        each code, so their offsets, which are what misleads a timing loop,
-        add the same to every one and drop out.  Held loops leave each lane's
-        whole skew to its trim, so that the loops, once let go, have only the
-        lanes' averaged errors to take.
+        With the shared loops held where they start, a lane moves its own
+        window a little late and a little early on alternate pairs of symbols
+        (trim_dither codes each way) and compares the matched mismatch it
+        reads at the two.  More mismatch late means the window is late, and
+        the code is stepped earlier; it settles where the two read alike.  The
+        readings compared are of the same matchers at each position, so their
+        offsets, which are what misleads a timing loop, add the same to both
+        and drop out.  Held loops leave each lane's whole skew to its trim,
+        so that the loops, once let go, have only the lanes' averaged errors
+        to take.
+
+        The code returned is the first at which late no longer reads less
+        than early; the loop hunts a code either side of it.
         """
-        codes = np.arange(-self.trim_n, self.trim_n + 1)
+        s = self.spec
+        top = self.trim_n - s.trim_dither
+        codes = np.arange(-top, top + 1)
         own = -err["late"] * self.design.osr
         best = np.zeros(self.n, int)
         for tab, lanes in self.groups:
-            pos = own[lanes][:, None] + codes[None, :] * self.trim_step
-            both = self._detect(tab, lanes, err, pos, np.full((len(lanes), 1), self.g_lock))[3]
-            best[lanes] = codes[np.argmin(both, axis=1)]
+            gain = np.full((len(lanes), 1), self.g_lock)
+            read = [self._detect(tab, lanes, err,
+                                 own[lanes][:, None] + (codes[None, :] + sign * s.trim_dither) * self.trim_step,
+                                 gain)[3] for sign in (+1, -1)]
+            late_is_worse = read[0] >= read[1]
+            first = np.argmax(late_is_worse, axis=1)
+            best[lanes] = np.where(late_is_worse.any(axis=1), codes[first], top)
         return best
 
     # -- decisions ---------------------------------------------------------
@@ -296,6 +308,21 @@ class Module:
         ber = np.where(ok, ber, 1.0)
         z_ref, _, _ = self.lock(clean, shared, ref_code * self.trim_step)
         return dict(z=z, gain=gain, locked=ok, q=q, ber=ber, moved=z - z_ref, code=code)
+
+
+def settle(design, codes):
+    """Where the loops of the module that was written out settle with its
+    lanes' trims at `codes`: (lock shift in seconds, template gain, locked)."""
+    s, r, b = design.spec, design.report, design.blocks
+    k_d = b["vcdl"]["k_d"]
+    z_range = tuple((f * s.vdd - b["sync"]["vph0"]) * k_d for f in (0.12, 0.88))
+    mod = Module(design, design.levels, int(round(design.tau / design.dt)),
+                 int(round(r["lock_offset"] / design.dt)), r["gain_lock"], b["dint"]["k_int"], z_range)
+    blk = b["module"]
+    err = {key: np.array(blk[key], float) for key in ("off", "gam", "swing", "late")}
+    trim = np.asarray(codes, float) * mod.trim_step
+    z, gain, ok = mod.lock(err, True, trim)
+    return float((z + err["late"] * design.osr - trim)[0]) * design.dt, float(gain[0]), bool(ok.all())
 
 
 def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
@@ -345,7 +372,7 @@ def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
             if name == "trim":
                 # Lanes whose best code is the last one: the trim has run out.
                 trials[name]["at_end"] = float(np.mean(
-                    [(np.abs(r["code"]) == mod.trim_n).mean() for r in res]))
+                    [(np.abs(r["code"]) >= mod.trim_n - s.trim_dither).mean() for r in res]))
 
     # --- the module that is written out ---------------------------------------
     inst = mod.draw(np.random.RandomState(s.mm_seed)) if (s.mismatch or s.lane_skew > 0) else mod.none()

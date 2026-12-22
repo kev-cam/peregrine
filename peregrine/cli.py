@@ -65,6 +65,10 @@ _INTEGERS = [
     ("--mm-seed", "mm_seed", "draws the module that is written out (default 1)"),
     ("--trim-steps", "trim_steps", "codes either side of a lane's own skew trim under the shared "
                                    "loops, e.g. 12; 0 = no trim (default 0)"),
+    ("--trim-dither", "trim_dither", "codes a lane's window is moved either way while its trim is "
+                                     "trained (default 1)"),
+    ("--trim-avg", "trim_avg", "symbols a training step looks at before it moves the code "
+                               "(default 32)"),
 ]
 
 

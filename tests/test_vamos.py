@@ -220,10 +220,11 @@ class TestModuleOnVamos(unittest.TestCase):
         k_d = d.blocks["vcdl"]["k_d"]
         self.assertLess(abs(res["vph"] - res["vph_expected"]) * k_d, 0.015 * ui)
 
-    def test_trimmed_lanes_settle_together(self):
-        # Lanes at both ends of the lane skew, each with its trim: the shared
-        # lock is then what their offsets alone make it.  Left untrimmed the
-        # same module would lock elsewhere, so the check is of the trims too.
+    def test_lanes_find_their_trims_and_settle_together(self):
+        # Lanes at both ends of the lane skew.  Each finds its own trim, from
+        # the middle code, with matcher offsets that would mislead a timing
+        # loop; the shared lock is then what the offsets alone make it.  Left
+        # untrimmed the same module would lock elsewhere.
         kw = dict(name="merlin", lanes=3, lane_skew=0.12, mm_offset=3e-3, mm_gain=0.02, mm_seed=8)
         tmp, d = self.gen(trim_steps=12, **kw)
         mod, ui = d.blocks["module"], d.ui
@@ -233,6 +234,10 @@ class TestModuleOnVamos(unittest.TestCase):
         res = self.run_check(tmp)
         self.assertEqual([x["errors"] for x in res["lanes"]], [0, 0, 0])
         self.assertEqual([x["bits"] for x in res["lanes"]], [450, 450, 450])
+        # The codes: within two of the engine's, and of the right sign for each lane's skew.
+        self.assertEqual(res["trim_expected"], mod["trim"])
+        self.assertLessEqual(max(abs(g - w) for g, w in zip(res["trim"], mod["trim"])), 2)
+        self.assertTrue(all(g * l > 0 for g, l in zip(res["trim"], mod["late"])), res["trim"])
         k_d = d.blocks["vcdl"]["k_d"]
         self.assertLess(abs(res["vph"] - res["vph_expected"]) * k_d, 0.015 * ui)
         self.assertLess(res["line_rms"], 0.25 * res["xtalk_rms"])

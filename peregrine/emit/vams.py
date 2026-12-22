@@ -357,6 +357,9 @@ endmodule
            smp=s.ticks - s.hold_ticks + 1)
 
     hist = s.history
+    # A lane with a skew trim also tells its trim detector which mismatch to
+    # keep: by direction of the edge and by where the training put the window.
+    trn = s.trim_steps > 0
     out[n + "_des.v"] = _header(design, (n + "_des", "decision, deserializer and alignment strobes"),
                                 "Digital") + """`timescale 1fs/1fs
 
@@ -366,13 +369,13 @@ endmodule
 // the one before) the alignment block is told to keep the winner's mismatch,
 // by direction of the edge and by the half of the amplitude dither (gd)
 // the symbol was matched with.  rdata fills from bit 0; rvalid is high for
-// one symbol when a word is complete.
+// one symbol when a word is complete.{trnnote}
 module {n}_des (smp, rst, c, ql, qh, sync_en, bitv, dub, rdata, rdub, rvalid,
-               s1p, s1m, s0p, s0m, gd);
+               s1p, s1m, s0p, s0m, gd{trnports});
   input smp, rst, sync_en;
   input [{cm1}:0] c, ql, qh;
   output bitv, dub, rvalid, s1p, s1m, s0p, s0m, gd;
-  output [{wm1}:0] rdata, rdub;
+  output [{wm1}:0] rdata, rdub;{trndecl}
   reg bitv = 1'b0, dub = 1'b0, rvalid = 1'b0;
   reg r1p = 1'b0, r1m = 1'b0, r0p = 1'b0, r0m = 1'b0, gd_r = 1'b0;
   reg [{wm1}:0] rdata = 0, rdub = 0, sr = 0, sd = 0;
@@ -402,16 +405,33 @@ module {n}_des (smp, rst, c, ql, qh, sync_en, bitv, dub, rdata, rdub, rvalid,
       end else begin
         if (gd_r) r0p = 1'b1; else r0m = 1'b1;
       end
-    end
+    end{trnstrobe}
     prev = b;
     #(TSTB);
-    r1p = 1'b0; r1m = 1'b0; r0p = 1'b0; r0m = 1'b0;
+    r1p = 1'b0; r1m = 1'b0; r0p = 1'b0; r0m = 1'b0;{trnclear}
   end
   // The amplitude dither changes sign while the integrators are being reset.
   // Written so that an unknown value cannot persist.
   always @(posedge rst) gd_r <= (gd_r === 1'b1) ? 1'b0 : 1'b1;
 endmodule
 """.format(n=n, cm1=len(design.contexts) - 1, wm1=s.word - 1, tstb=_fs(0.75 * design.tick),
+           trnnote=("\n// While the lane's trim is trained (train), an edge's winning mismatch is also\n"
+                    "// kept by where the training had put the window: late (td) or early."
+                    if trn else ""),
+           trnports=", train, td, t1p, t1m, t0p, t0m" if trn else "",
+           trndecl=("\n  input train, td;\n  output t1p, t1m, t0p, t0m;\n"
+                    "  reg q1p = 1'b0, q1m = 1'b0, q0p = 1'b0, q0m = 1'b0;\n"
+                    "  assign t1p = q1p;\n  assign t1m = q1m;\n  assign t0p = q0p;\n  assign t0m = q0m;"
+                    if trn else ""),
+           trnstrobe=("""
+    if (train === 1'b1 && b != prev) begin
+      if (b) begin
+        if (td) q1p = 1'b1; else q1m = 1'b1;
+      end else begin
+        if (td) q0p = 1'b1; else q0m = 1'b1;
+      end
+    end""" if trn else ""),
+           trnclear="\n    q1p = 1'b0; q1m = 1'b0; q0p = 1'b0; q0m = 1'b0;" if trn else "",
            histnote=(" (the comparator of the context the previous bit selects)" if hist else ""),
            bsel=("prev ? c[1] : c[0]" if hist else "c[0]"),
            qsel=("prev ? (ql[1] & ~qh[1]) : (ql[0] & ~qh[0])" if hist else "ql[0] & ~qh[0]"))

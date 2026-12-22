@@ -69,6 +69,24 @@ class TestRawFile(unittest.TestCase):
         self.assertEqual(rawfile.RawFile(self.write(long, table)).column("time").tolist(),
                          table[:, 0].tolist())
 
+    def test_runs_go_to_disk_where_the_temporary_directory_is_in_memory(self):
+        import tempfile
+        from unittest import mock
+        from peregrine import check
+        if os.path.isdir("/dev/shm") and os.path.exists("/proc/self/mountinfo"):
+            self.assertTrue(check.in_memory("/dev/shm"))
+        self.assertFalse(check.in_memory(os.path.dirname(os.path.abspath(__file__))))
+        home = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(__import__("shutil").rmtree, home, True)
+        with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": home}):
+            with mock.patch.object(check, "in_memory", return_value=True):
+                d = check.run_directory("pgrin-check-")
+            self.assertEqual(os.path.dirname(d), os.path.join(home, "pgrin"))
+            with mock.patch.object(check, "in_memory", return_value=False):
+                d2 = check.run_directory("pgrin-check-")
+            self.addCleanup(__import__("shutil").rmtree, d2, True)
+            self.assertEqual(os.path.dirname(d2), tempfile.gettempdir())
+
     def test_another_kind_of_file_goes_to_the_reader_that_reads_all(self):
         from peregrine import rawfile
         ascii_file = self.write(self.HEAD.replace("Binary:", "Values:") % 1, [])
@@ -574,9 +592,10 @@ class TestModule(unittest.TestCase):
         d, mod = self.module(lanes=2, lane_skew=0.12, trim_steps=2)
         err = mod.none()
         err["late"] = np.array([0.12, -0.12])
-        self.assertEqual(list(mod.train(err)), [2, -2])
+        # The last code but the dither's: the window has to go a code beyond.
+        self.assertEqual(list(mod.train(err)), [1, -1])
         s = d.spec
-        self.assertAlmostEqual(s.skew_left, 0.12 - 2 / 64.0, places=12)
+        self.assertAlmostEqual(s.skew_left, 0.12 - 1 / 64.0, places=12)
         self.assertAlmostEqual(LinkSpec(lane_skew=0.12, trim_steps=12).resolved().skew_left, 0.5 / 64, places=12)
         self.assertEqual(LinkSpec(lane_skew=0.12).resolved().skew_left, 0.12)
         self.assertEqual(LinkSpec(trim_steps=12).resolved().skew_left, 0.0)
@@ -613,9 +632,32 @@ class TestModule(unittest.TestCase):
         self.assertEqual(trim.blocks["module"]["trim"], [0, 0])
         self.assertNotIn("trim", plain.report["module"]["trials"])
         self.assertTrue(LinkSpec(trim_steps=4).resolved().is_module)
-        for kw in (dict(trim_steps=-1), dict(trim_steps=30), dict(trim_step=0.0)):
+        for kw in (dict(trim_steps=-1), dict(trim_steps=30), dict(trim_step=0.0),
+                   dict(trim_steps=12, trim_dither=0), dict(trim_steps=12, trim_dither=12),
+                   dict(trim_steps=12, trim_dither=2),          # five codes at once: over a tick
+                   dict(trim_steps=12, trim_avg=20), dict(trim_steps=12, trim_avg=4)):
             with self.assertRaises(ValueError, msg=kw):
                 LinkSpec(**kw).resolved()
+        self.assertEqual(s.trim_train, 32 * (12 + 4))
+
+    def test_the_trim_settles_where_late_and_early_read_alike(self):
+        # The rule the lane's trainer follows: the window a code late against
+        # a code early, the same matchers read at both.
+        d, mod = self.module(lanes=2, lane_skew=0.12, trim_steps=12)
+        err = mod.none()
+        err["late"] = np.array([0.12, -0.12])
+        code = mod.train(err)
+        tab, lanes_ = mod.groups[0]
+        own = -err["late"] * d.osr
+        gain = np.full((2, 1), d.report["gain_lock"])
+
+        def read(c, sign):
+            pos = own[:, None] + (np.array([c]).T + sign) * mod.trim_step
+            return mod._detect(tab, lanes_, err, pos, gain)[3][:, 0]
+
+        # At the code late reads no less than early; a code before, it read less.
+        self.assertTrue((read(code, +1) >= read(code, -1)).all())
+        self.assertTrue((read(code - 1, +1) < read(code - 1, -1)).all())
 
     def test_a_lane_alone_is_not_a_module(self):
         r = engine.design_link(LinkSpec(**self.spec))

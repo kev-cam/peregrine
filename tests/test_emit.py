@@ -351,36 +351,69 @@ class TestEmitTrim(unittest.TestCase):
         t = self.texts
         lane, timing, rx = t["merlin_lane.vams"], t["merlin_timing.vams"], t["merlin_rx.vams"]
         self.assertIn("merlin_tdly.v", t)
-        self.assertIn("merlin_tdly u_tdly (.clk(clk_dl), .trim(trim), .out(clk_t));", lane)
+        self.assertIn("merlin_tdly u_tdly (.clk(clk_dl), .trim(trim_now), .out(clk_t));", lane)
         self.assertIn("merlin_tgen u_tgen (.clk_d(clk_t),", lane)
         # What is shared is the delayed clock and the loops, not the ticks.
         self.assertNotIn("merlin_tgen", timing)
         self.assertEqual(timing.count("merlin_vcdl u_vcdl"), 1)
         self.assertEqual(timing.count("merlin_loop u_loop"), 1)
         self.assertIn("module merlin_timing (clk, init, clk_dl, vph, vgn);", timing)
-        self.assertIn("input [14:0] trim;", rx)
-        for i in range(3):
-            self.assertIn(".trim(trim[%d:%d]), .bclk(bclk[%d])," % (5 * i + 4, 5 * i, i), rx)
         tdly = t["merlin_tdly.v"]
         self.assertIn("parameter integer STEP = %d;" % round(self.design.spec.trim_delay * 1e15), tdly)
         self.assertIn("#(STEP * trim) out_r = 1'b1;", tdly)
 
-    def test_the_testbench_sets_the_trims_that_training_would(self):
-        mod = self.design.blocks["module"]
+    def test_each_lane_trains_its_own_trim(self):
+        t, s = self.texts, self.design.spec
+        lane, rx, trn, tsmp, des = (t["merlin_" + f] for f in (
+            "lane.vams", "rx.vams", "trn.v", "tsmp.vams", "des.v"))
+        # The trainer steps the code, the detector tells it which way.
+        self.assertIn("merlin_trn  u_trn  (.smp(smp), .train(train), .up(tup), .trim(trim_now), .code(trim),", lane)
+        self.assertIn("merlin_tsmp u_tsmp (.m1(r01), .m0(r10), .t1p(t1p), .t1m(t1m), .t0p(t0p), .t0m(t0m),", lane)
+        self.assertIn(".train(tv), .td(td), .t1p(t1p), .t1m(t1m), .t0p(t0p), .t0m(t0m)", lane)
+        for want in ("parameter integer MID  = 12;", "parameter integer LO   = 1;",
+                     "parameter integer HI   = 23;", "parameter integer D    = 1;",
+                     "parameter integer NAVG = 32;", "tv_r <= (n % 4 >= 2);",
+                     "if (n % 4 == 0) td_r <= ~td_r;",
+                     "assign trim = (train === 1'b1) ? (td_r ? code_r + D : code_r - D) : code_r;"):
+            self.assertIn(want, trn)
+        # Late more than early steps the code earlier.
+        self.assertRegex(trn, r"if \(up === 1'b1\) begin\s+if \(code_r > LO\) code_r <= code_r - 1;")
+        # Late minus early of the same matcher, gathered; offsets are in both.
+        self.assertIn("- g_acc * ((V(h1p) + V(h0p)) - (V(h1m) + V(h0m)))", tsmp)
+        self.assertIn("V(up) <+ 0.5 * vdd * (1.0 + tanh(V(acc) / v_lin));", tsmp)
+        self.assertIn("if (train === 1'b1 && b != prev) begin", des)
+        self.assertIn("if (td) q1p = 1'b1; else q1m = 1'b1;", des)
+        # The module is told when to train and shows the codes.
+        self.assertIn("input train;", rx)
+        self.assertIn("output [14:0] trim;", rx)
+        for i in range(3):
+            self.assertIn(".train(train), .trim(trim[%d:%d])," % (5 * i + 4, 5 * i), rx)
+            self.assertIn(".bclk(bclk[%d])," % i, rx)
+        # A lane alone, or lanes without a trim, have a decision block without all this.
+        plain = emit_blocks(engine.design_link(LinkSpec(name="merlin", lanes=2, mm_trials=5)))
+        self.assertNotIn("train", plain["merlin_des.v"])
+        self.assertNotIn("merlin_trn.v", plain)
+
+    def test_the_testbench_trains_before_the_loops_run(self):
+        mod, s = self.design.blocks["module"], self.design.spec
         self.assertEqual(sorted(set(mod["late"])), [-0.12, 0.12])       # lanes at both ends
         self.assertTrue(all(abs(c - 7.68 * (1 if l > 0 else -1)) <= 1 for c, l in zip(mod["trim"], mod["late"])))
         tb = self.texts["merlin_tb.vams"]
-        want = ", ".join("5'd%d" % (12 + c) for c in reversed(mod["trim"]))
-        self.assertIn("wire [14:0] trim = {%s};" % want, tb)
-        self.assertIn(".coarse(coarse), .trim(trim),", tb)
-        # Each lane's bits are taken on its own clock.
+        ui = int(round(self.design.ui * 1e15))
+        self.assertIn("`define PGRIN_TRAIN %d" % s.trim_train, tb)
+        self.assertEqual(s.trim_train, 512)
+        # Training first, with the loops held; then the lanes' codes stay.
+        self.assertRegex(tb, r"#\(6 \* %d\) train_r = 1'b1;\s+#\(`PGRIN_TRAIN \* %d\) train_r = 1'b0;\s+"
+                             r"#\(6 \* %d\) init_r = 1'b0;" % (ui, ui, ui))
+        self.assertIn(".coarse(coarse), .train(train), .trim(trim),", tb)
         for i in range(3):
+            self.assertIn('$display("PGRIN lane=%%0d trim=%%0d", %d, trim[%d:%d]);' % (i, 5 * i + 4, 5 * i), tb)
             self.assertIn("always @(negedge bclk[%d])" % i, tb)
         self.assertIn("wire all_done = done0 & done1 & done2;", tb)
         with open(os.path.join(self.tmp, "merlin.md")) as f:
             text = f.read()
         for want in ("| Skew trim | a tick generator to each lane", "each lane's skew trimmed",
-                     "| trim code |"):
+                     "| trim code |", "Each lane finds its code with the loops held"):
             self.assertIn(want, text)
 
     def test_without_a_trim_the_ticks_are_shared(self):

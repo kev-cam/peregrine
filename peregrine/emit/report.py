@@ -142,8 +142,10 @@ def report_text(design):
     ] + (["| Lanes | %d on one %s and one alignment |" % (
         s.lanes, "delayed clock" if s.trim_steps else "timing generator")] if s.lanes > 1 else []) + (
         ["| Skew trim | a tick generator to each lane, later by its trim: %d codes of %s either way "
-         "(%.1f%% of a symbol), set with the loops held |" % (
-             s.trim_steps, eng(s.trim_delay, "s"), 100.0 * s.trim_steps * s.trim_delay / r["ui"])]
+         "(%.1f%% of a symbol).  Each lane finds its code with the loops held: the window %d code%s "
+         "late and early in turn, a step every %d symbols, %d symbols in all |" % (
+             s.trim_steps, eng(s.trim_delay, "s"), 100.0 * s.trim_steps * s.trim_delay / r["ui"],
+             s.trim_dither, "" if s.trim_dither == 1 else "s", s.trim_avg, s.trim_train)]
         if s.trim_steps else []) + [
         "| %s | %s |" % ("Module" if i == 0 else "", x[0].upper() + x[1:])
         for i, x in enumerate(module_lines(design))] + [

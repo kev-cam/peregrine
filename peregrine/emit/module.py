@@ -58,8 +58,9 @@ def module_blocks(design, out):
 // Delays the module's clock by this lane's trim code: {step} fs a code, codes 0
 // to {top}.  Code {mid} is the middle, which the module's timing allows for, so a
 // lane can be moved {mid} codes ({range} of a symbol) either way against the
-// others.  The code is fixed: it is set once, by training, to take the lane's
-// skew out, and the module's one timing loop then moves every lane together.
+// others.  The code comes from the lane's trainer ({n}_trn): it is found once,
+// to take the lane's skew out, and then held, and the module's one timing loop
+// moves every lane together.
 module {n}_tdly (clk, trim, out);
   input clk;
   input [{bm1}:0] trim;
@@ -75,6 +76,103 @@ module {n}_tdly (clk, trim, out);
 endmodule
 """.format(n=n, step=_fs(s.trim_delay), top=2 * s.trim_steps, mid=s.trim_steps, bm1=tbits - 1,
            range="%.1f%%" % (100.0 * s.trim_steps * s.trim_delay / design.ui), high=_fs(design.ui) // 4)
+
+        dth, navg = s.trim_dither, s.trim_avg
+        out[n + "_trn.v"] = _header(design, (n + "_trn", "a lane's trim trainer"), "Digital") + """`timescale 1fs/1fs
+
+// Finds this lane's trim code.  While train is high the window is put {dth}
+// code{pl} late (td high) for four symbols and {dth} early for four, and the lane's
+// trim detector ({n}_tsmp) compares the matched mismatch it reads at the two.
+// Every {navg} symbols the code moves one step: earlier when late read more
+// (up), later when it read less; then the detector is emptied (clr).  The code
+// settles where the two read alike and hunts a code either side.  When train
+// falls the code stays and the dither stops.
+//
+// A window runs over two cycles of the lane's delayed clock, and a new delay
+// is taken up at the clock edge after it is set.  So the first two windows
+// after a change may be partly at the old place: tv is low for them and the
+// detector does not take them.  Four symbols at a place, of which two count:
+// one of each half of the amplitude dither, which alternates symbol by symbol.
+module {n}_trn (smp, train, up, trim, code, td, tv, clr);
+  input smp, train, up;
+  output [{bm1}:0] trim, code;
+  output td, tv, clr;
+  parameter integer MID  = {mid};
+  parameter integer LO   = {lo};
+  parameter integer HI   = {hi};
+  parameter integer D    = {dth};
+  parameter integer NAVG = {navg};
+  parameter integer TCLR = {tclr};            // fs the detector is emptied for
+  reg [{bm1}:0] code_r = MID;
+  reg td_r = 1'b0, tv_r = 1'b0, clr_r = 1'b0;
+  integer n = 0;
+  assign code = code_r;
+  assign td = td_r;
+  assign tv = tv_r;
+  assign clr = clr_r;
+  assign trim = (train === 1'b1) ? (td_r ? code_r + D : code_r - D) : code_r;
+  always @(posedge smp) begin
+    if (train === 1'b1) begin
+      n = n + 1;
+      tv_r <= (n % 4 >= 2);
+      if (n % 4 == 0) td_r <= ~td_r;
+      if (n >= NAVG) begin
+        n = 0;
+        if (up === 1'b1) begin
+          if (code_r > LO) code_r <= code_r - 1;
+        end else begin
+          if (code_r < HI) code_r <= code_r + 1;
+        end
+        clr_r = 1'b1;
+        #(TCLR) clr_r = 1'b0;
+      end
+    end else begin
+      n = 0;
+      td_r <= 1'b0;
+      tv_r <= 1'b0;
+    end
+  end
+endmodule
+""".format(n=n, dth=dth, pl="" if dth == 1 else "s", navg=navg, bm1=tbits - 1, mid=s.trim_steps,
+           lo=dth, hi=2 * s.trim_steps - dth, tclr=_fs(design.tick))
+
+        # The detector's gain: a millivolt of difference held for a step gives
+        # some tens of millivolts, well over the comparator's own range.
+        c_acc = 50e-15
+        g_acc = 40.0 * c_acc / (navg * design.ui)
+        out[n + "_tsmp.vams"] = _header(design, (n + "_tsmp", "a lane's trim detector"), "Analog") + _ANALOG_TOP + """\
+// Holds the mismatch of this lane's matcher that won, separately for rising
+// edges (m1) and falling edges (m0), and for the window put late (p) and
+// early (m) by the trainer, and gathers late minus early on a capacitor.  up
+// says which was more.  The two readings of an edge are of one matcher, so
+// its offset is in both and is not in the difference.  clr empties the
+// capacitor.
+module {n}_tsmp (m1, m0, t1p, t1m, t0p, t0m, clr, up);
+  input m1, m0, t1p, t1m, t0p, t0m, clr;
+  output up;
+  electrical m1, m0, t1p, t1m, t0p, t0m, clr, up;
+  electrical h1p, h1m, h0p, h0m, acc;
+  parameter real vdd   = {vdd};
+  parameter real c_h   = {ch} from (0:inf);
+  parameter real g_s   = {gs} from (0:inf);
+  parameter real c_acc = {cacc} from (0:inf);
+  parameter real g_acc = {gacc} from (0:inf); // A/V
+  parameter real g_clr = {gclr} from (0:inf);
+  parameter real v_lin = 1.0e-3 from (0:inf);
+  parameter real g_lk  = 1.0e-9 from (0:inf); // leak: defines every node at DC
+  analog begin
+    I(h1p) <+ ddt(c_h * V(h1p)) + g_s * `PGRIN_S(t1p) * (V(h1p) - V(m1)) + g_lk * V(h1p);
+    I(h1m) <+ ddt(c_h * V(h1m)) + g_s * `PGRIN_S(t1m) * (V(h1m) - V(m1)) + g_lk * V(h1m);
+    I(h0p) <+ ddt(c_h * V(h0p)) + g_s * `PGRIN_S(t0p) * (V(h0p) - V(m0)) + g_lk * V(h0p);
+    I(h0m) <+ ddt(c_h * V(h0m)) + g_s * `PGRIN_S(t0m) * (V(h0m) - V(m0)) + g_lk * V(h0m);
+    I(acc) <+ ddt(c_acc * V(acc)) - g_acc * ((V(h1p) + V(h0p)) - (V(h1m) + V(h0m)))
+              + (g_clr * `PGRIN_S(clr) + g_lk) * V(acc);
+    I(acc) <+ g_clr * (max(0.0, V(acc) - 0.5 * vdd) + min(0.0, V(acc) + 0.5 * vdd));
+    V(up) <+ 0.5 * vdd * (1.0 + tanh(V(acc) / v_lin));
+  end
+endmodule
+""".format(n=n, vdd=num(s.vdd), ch=num(b["sync"]["c_h"]), gs=num(b["sync"]["g_s"]), cacc=num(c_acc),
+           gacc=num(g_acc), gclr=num(8.0 * c_acc / design.tick))
 
     # ------------------------------------------------- alignment, in two parts
     sy = b["sync"]
@@ -216,18 +314,23 @@ endmodule
     extra_decl = ("  output %s;\n  input %s;\n" % (", ".join(dnets), ", ".join(rnets))) if errors else ""
     inner = ["e" + x[2] for x in m] + ([] if errors else dnets)
     if trim:
-        timing_ports = "clk_dl, coarse, trim"
-        timing_decl = ("  input clk_dl;\n  input [7:0] coarse;\n  input [%d:0] trim;\n  output bclk;\n"
-                       "  wire rst, en, smp, clk_t;\n  wire [%d:0] ph_e, ph_n, ph_l;\n  assign bclk = smp;\n"
-                       % (tbits - 1, k - 1))
-        timing_inst = ("  %s_tdly u_tdly (.clk(clk_dl), .trim(trim), .out(clk_t));\n"
+        timing_ports = "clk_dl, coarse, train"
+        timing_decl = ("  input clk_dl, train;\n  input [7:0] coarse;\n  output bclk;\n"
+                       "  output [%d:0] trim;                         // the lane's code, to watch\n"
+                       "  wire rst, en, smp, clk_t, td, tv, tclr, tup, t1p, t1m, t0p, t0m;\n"
+                       "  wire [%d:0] trim_now;\n  wire [%d:0] ph_e, ph_n, ph_l;\n  assign bclk = smp;\n"
+                       % (tbits - 1, tbits - 1, k - 1))
+        timing_inst = ("  %s_tdly u_tdly (.clk(clk_dl), .trim(trim_now), .out(clk_t));\n"
                        "  %s_tgen u_tgen (.clk_d(clk_t), .coarse(coarse), .rst(rst), .en(en), .smp(smp),\n"
-                       "      .ph_e(ph_e), .ph_n(ph_n), .ph_l(ph_l));\n" % (n, n))
+                       "      .ph_e(ph_e), .ph_n(ph_n), .ph_l(ph_l));\n"
+                       "  %s_trn  u_trn  (.smp(smp), .train(train), .up(tup), .trim(trim_now), .code(trim),\n"
+                       "      .td(td), .tv(tv), .clr(tclr));\n" % (n, n, n))
         timing_note = ("// The lane makes its own ticks and template phases from the module's delayed\n"
-                       "// clock, later by its skew trim ({n}_tdly); the alignment controls vph and\n"
-                       "// vgn are the module's: this lane reads vgn and adds its share of both\n"
-                       "// loops' currents ({n}_asmp).").format(n=n)
-        bclk_port = "bclk, "
+                       "// clock, later by its skew trim ({n}_tdly), whose code its trainer ({n}_trn,\n"
+                       "// with the detector {n}_tsmp) finds while train is high.  The alignment\n"
+                       "// controls vph and vgn are the module's: this lane reads vgn and adds its\n"
+                       "// share of both loops' currents ({n}_asmp).").format(n=n)
+        bclk_port = "bclk, trim, "
     else:
         timing_ports = "rst, en, smp, ph_e, ph_n, ph_l"
         timing_decl = "  input rst, en, smp;\n  input [%d:0] ph_e, ph_n, ph_l;\n" % (k - 1)
@@ -260,11 +363,15 @@ module {n}_lane (pad, {timing_ports}, init, sync_en, vph, vgn,
 {timing_inst}{inst}
   {n}_des u_des (.smp(smp), .rst(rst), .c(c), .ql(ql), .qh(qh), .sync_en(sync_en),
       .bitv(bitv), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),
-      .s1p(s1p), .s1m(s1m), .s0p(s0p), .s0m(s0m), .gd(gd));
+      .s1p(s1p), .s1m(s1m), .s0p(s0p), .s0m(s0m), .gd(gd){des_trn});
   {n}_asmp u_asmp (.m1({rise}), .m0({fall}), .s1p(s1p), .s1m(s1m), .s0p(s0p), .s0m(s0m),
-      .init(init), .vph(vph), .vgn(vgn));
+      .init(init), .vph(vph), .vgn(vgn));{tsmp_inst}
 endmodule
 """.format(n=n, nm=len(m), wm1=s.word - 1, cm1=len(design.contexts) - 1,
+           des_trn=(",\n      .train(tv), .td(td), .t1p(t1p), .t1m(t1m), .t0p(t0p), .t0m(t0m)"
+                    if trim else ""),
+           tsmp_inst=("\n  %s_tsmp u_tsmp (.m1(%s), .m0(%s), .t1p(t1p), .t1m(t1m), .t0p(t0p), .t0m(t0m),\n"
+                      "      .clr(tclr), .up(tup));" % (n, rise, fall)) if trim else "",
            histnote=(" after each previous symbol" if hist else ""),
            errnote=("\n// The integrators' outputs (d) leave the lane and come back as what is read\n"
                     "// (r): the module puts the lane's matcher errors between them." if errors else ""),
@@ -331,8 +438,8 @@ endmodule
             lanes_inst.append("  %s_mis%d u_mis%d (%s);" % (n, i, i, ", ".join(
                 ".%s(%s)" % (p, q) for p, q in zip(["i" + x[2] for x in m] + ["r" + x[2] for x in m], dn + rn))))
         if trim:
-            timing = (".clk_dl(clk_dl), .coarse(coarse), .trim(trim[%d:%d]), .bclk(bclk[%d]),"
-                      % ((i + 1) * tbits - 1, i * tbits, i))
+            timing = (".clk_dl(clk_dl), .coarse(coarse), .train(train), .trim(trim[%d:%d]),\n"
+                      "      .bclk(bclk[%d])," % ((i + 1) * tbits - 1, i * tbits, i))
         else:
             timing = ".rst(rst), .en(en), .smp(smp), .ph_e(ph_e), .ph_n(ph_n), .ph_l(ph_l),"
         lanes_inst.append(
@@ -344,11 +451,14 @@ endmodule
         shared_decl = ("`ifdef __VAMS_ENABLE__\n  electrical clk_dl;\n`else\n  wire clk_dl;\n`endif\n")
         shared_inst = ("  {n}_timing u_timing (.clk(clk), .init(init), .clk_dl(clk_dl), .vph(vph), .vgn(vgn));"
                        .format(n=n))
-        trim_port, trim_decl = "trim, ", "  input [%d:0] trim;                         // %d bits a lane\n" % (
-            nl * tbits - 1, tbits)
+        trim_port = "train, trim, "
+        trim_decl = ("  input train;                                // high: the lanes find their trims\n"
+                     "  output [%d:0] trim;                        // their codes, %d bits a lane\n"
+                     % (nl * tbits - 1, tbits))
         about = ("// {nl} lane{pl} on one delayed clock and one pair of alignment loops; each lane\n"
-                 "// makes its ticks from that clock, later by its own skew trim (trim, {tb} bits a\n"
-                 "// lane, lane 0 lowest).")
+                 "// makes its ticks from that clock, later by its own skew trim, which it finds\n"
+                 "// while train is high (with init high: the loops held) and then keeps.  The\n"
+                 "// codes can be watched on trim ({tb} bits a lane, lane 0 lowest).")
     else:
         shared_decl = ("  wire rst, en, smp;\n  wire [%d:0] ph_e, ph_n, ph_l;\n  assign bclk = {%d{smp}};\n"
                        % (k - 1, nl))
@@ -509,10 +619,13 @@ def _testbench(design, own_drv):
     trim = s.trim_steps > 0
     tbits = max(1, (2 * s.trim_steps).bit_length())
     if trim:
-        codes = [s.trim_steps + c for c in mod["trim"]]
-        decl.append("  // Each lane's skew trim, as training set it: lane 0 lowest; %d is the middle.\n"
-                    "  wire [%d:0] trim = {%s};" % (s.trim_steps, nl * tbits - 1, ", ".join(
-                        "%d'd%d" % (tbits, c) for c in reversed(codes))))
+        decl.append("  // The lanes find their own skew trims first (train), with the loops held.\n"
+                    "  reg train_r = 1'b0;\n  wire train;\n  assign train = train_r;\n"
+                    "  wire [%d:0] trim;                           // their codes: %d is the middle"
+                    % (nl * tbits - 1, s.trim_steps))
+        for lane in range(nl):
+            tally.append('    $display("PGRIN lane=%%0d trim=%%0d", %d, trim[%d:%d]);'
+                         % (lane, (lane + 1) * tbits - 1, lane * tbits))
     tpads = ", ".join("pad_t%d" % i for i in range(lines))
     rpads = ", ".join("pad_r%d" % i for i in range(lines))
     chan_ports = ", ".join([".a%d(pad_t%d)" % (i, i) for i in range(lines)]
@@ -527,7 +640,7 @@ def _testbench(design, own_drv):
 //   PGRIN_NSYM      symbols to send
 //   PGRIN_SETTLE    symbols before errors count
 //   PGRIN_HOLD      defined: the alignment loops stay where they start
-// Each lane's bits are taken on its own clock (bclk[i]) and the run ends
+{trainhelp}// Each lane's bits are taken on its own clock (bclk[i]) and the run ends
 // when every lane has given PGRIN_NSYM of them.
 `ifndef PGRIN_SKEW_FS
  `define PGRIN_SKEW_FS 0
@@ -541,7 +654,7 @@ def _testbench(design, own_drv):
 `ifndef PGRIN_SETTLE
  `define PGRIN_SETTLE 100
 `endif
-
+{traindef}
 module {n}_tb;
   reg clk_rx = 1'b0, init_r = 1'b1, sync_en = 1'b0;
   wire init;
@@ -571,14 +684,14 @@ module {n}_tb;
     forever begin clk_rx = 1'b1; #({half}) clk_rx = 1'b0; #({ui} - {half}) ; end
   end
   initial begin
-    #(6 * {ui}) init_r = 1'b0;
+{trainseq}    #(6 * {ui}) init_r = 1'b0;
 `ifndef PGRIN_HOLD
     #(6 * {ui}) sync_en = 1'b1;
 `endif
   end
   // A receiver that has stopped producing bits must not hold the run open.
   initial begin
-    #((`PGRIN_NSYM + 40) * {ui}) ;
+    #((`PGRIN_NSYM + {trainsym} + 40) * {ui}) ;
     $display("PGRIN TIMEOUT after %0d of %0d symbols", seen0, `PGRIN_NSYM);
     $display("PGRIN FAIL");
     $finish;
@@ -601,4 +714,10 @@ endmodule
            tx="\n".join(tx), chan_ports=chan_ports, rx_pads=rx_pads, gen="\n".join(gen),
            half=half, ui=ui, chk="\n".join(chk), tally="\n".join(tally),
            all_done=" & ".join("done%d" % i for i in range(nl)),
-           trim_conn=" .trim(trim)," if trim else "")
+           trim_conn=" .train(train), .trim(trim)," if trim else "",
+           trainhelp=("//   PGRIN_TRAIN     symbols the lanes train their trims for before the loops run\n"
+                      if trim else ""),
+           traindef=("`ifndef PGRIN_TRAIN\n `define PGRIN_TRAIN %d\n`endif\n" % s.trim_train) if trim else "",
+           trainseq=("    #(6 * %d) train_r = 1'b1;\n    #(`PGRIN_TRAIN * %d) train_r = 1'b0;\n" % (ui, ui))
+           if trim else "",
+           trainsym="`PGRIN_TRAIN" if trim else "0")

@@ -33,6 +33,37 @@ def find_vamos():
     return shutil.which("vamos")
 
 
+def in_memory(path):
+    """True when `path` is on a file system that is kept in memory (tmpfs)."""
+    try:
+        path = os.path.realpath(path)
+        best, kind = "", ""
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                left, _, right = line.partition(" - ")
+                point = left.split()[4].replace("\\040", " ")
+                if (path == point or path.startswith(point.rstrip("/") + "/")) and len(point) >= len(best):
+                    best, kind = point, right.split()[0]
+        return kind in ("tmpfs", "ramfs")
+    except (OSError, IndexError):
+        return False
+
+
+def run_directory(prefix):
+    """A new directory for a run, on disk.
+
+    A run's raw file is large: about 1 GB for a lane and 6 GB for a
+    three-lane module that trains its trims.  Where the temporary directory
+    is kept in memory (/tmp often is) that much memory would go with it, so
+    the run goes under the user's cache directory there.
+    """
+    base = tempfile.gettempdir()
+    if in_memory(base):
+        base = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "pgrin")
+        os.makedirs(base, exist_ok=True)
+    return tempfile.mkdtemp(prefix=prefix, dir=base)
+
+
 def _rawfile_reader(vamos):
     """vamos's own rawfile reader (its package sits beside its launcher)."""
     root = os.path.dirname(os.path.dirname(os.path.realpath(vamos)))
@@ -101,7 +132,7 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
     vamos = find_vamos()
     if not vamos:
         raise ValueError("vamos not found: put it on PATH or set VAMOS")
-    work = tempfile.mkdtemp(prefix="pgrin-check-")
+    work = run_directory("pgrin-check-")
     res = dict(name=name, dir=work, ok=False, checks=[])
 
     def verdict(what, ok, detail):
@@ -127,7 +158,11 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
             cmd.append("+define+PGRIN_XSKEW_FS=%d" % int(round(xskew * 1e15)))
         if hold:
             cmd.append("+define+PGRIN_HOLD=1")
-        env = dict(os.environ, VAMOS=vamos)
+        # The simulator's plain raw file, in the run directory: the checks
+        # read columns of it where it lies (see rawfile.py).  Its other form,
+        # a store read through a file system of its own, is made whole in
+        # memory when it is read.
+        env = dict(os.environ, VAMOS=vamos, SVCD_RAW="binary")
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 universal_newlines=True, start_new_session=True)
         try:
@@ -150,6 +185,24 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
                                         out, re.M)]
         if module:
             res.update(lanes=per_lane)
+        lock_shift, gain_lock = (module["lock_shift"], module["gain_lock"]) if module else (0.0, 1.0)
+        if module and s.trim_steps:
+            # The codes the lanes' trainers found, against the engine's; the
+            # loops then settle where those codes, not the engine's, put them.
+            from . import lanes
+            found = dict((int(a), int(c) - s.trim_steps) for a, c in
+                         re.findall(r"^PGRIN lane=(\d+) trim=(\d+)$", out, re.M))
+            got = [found.get(i) for i in range(nl)]
+            res.update(trim=got, trim_expected=list(module["trim"]))
+            if None in got:
+                verdict("trims", False, "the run did not give every lane's code")
+            else:
+                off = [g - w for g, w in zip(got, module["trim"])]
+                verdict("trims", max(abs(x) for x in off) <= 2,
+                        "codes %s, the engine's %s (%s of a symbol a code)" % (
+                            " ".join("%+d" % x for x in got), " ".join("%+d" % x for x in module["trim"]),
+                            "%.1f%%" % (100.0 * s.trim_delay * s.rate)))
+                lock_shift, gain_lock, _ = lanes.settle(design, got)
         verdict("bits", bits == nl * (symbols - settle) and errors == 0 and "PGRIN PASS" in out
                 and len(per_lane) == (nl if module else 0),
                 "%d checked, %d wrong, %d tagged dubious, %d ones" % (bits, errors, dubious, ones)
@@ -193,7 +246,7 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
         vph_want = b["sync"]["vph0"] - (0.0 if hold else skew / k_d)
         if module and not hold:
             # Where this module's own errors and skews put the shared lock.
-            vph_want += module["lock_shift"] / k_d
+            vph_want += lock_shift / k_d
         wander = float(np.ptp(vph_all[last])) * k_d / ui
         res.update(vph=vph, vph_expected=vph_want, vph_wander=wander)
         at_limit = not (0.12 * s.vdd < vph < 0.88 * s.vdd)
@@ -204,7 +257,7 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
         vgn = mean(col(vgn_node))
         vgn_want = b["sync"]["vgn0"] * (swing / s.swing if swing and not hold else 1.0)
         if module and not hold:
-            vgn_want = b["sync"]["vgn_unit"] * module["gain_lock"]
+            vgn_want = b["sync"]["vgn_unit"] * gain_lock
         res.update(vgn=vgn, vgn_expected=vgn_want)
         verdict("amplitude", abs(vgn - vgn_want) <= tol_a * vgn_want,
                 "vgn %.4f V, design %.4f V (%+.2f%%)" % (vgn, vgn_want, 100.0 * (vgn / vgn_want - 1.0)))

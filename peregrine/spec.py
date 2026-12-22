@@ -129,6 +129,8 @@ class LinkSpec:
     mm_seed: int = 1                 # draws the module that is written out
     trim_steps: int = 0              # codes either side of a lane's skew trim; 0 = no trim
     trim_step: float = 1.0 / 64.0    # UI, delay of one trim code
+    trim_dither: int = 1             # codes the window is moved either way while a trim is trained
+    trim_avg: int = 32               # symbols a training step looks at before it moves the code
     process: str = None              # process the twins are built on; None = none yet
     vdd: float = None                # V, logic supply of the control signals
     swing: float = 0.4               # V, driver swing (0 .. swing at the driver)
@@ -168,7 +170,14 @@ class LinkSpec:
             return self.lane_skew
         if not self.lane_skew:
             return 0.0
-        return max(0.5 * self.trim_step, self.lane_skew - self.trim_steps * self.trim_step)
+        reach = (self.trim_steps - self.trim_dither) * self.trim_step
+        return max(0.5 * self.trim_step, self.lane_skew - reach)
+
+    @property
+    def trim_train(self):
+        """Symbols of training that take a trim from the middle to either end
+        of its codes, with some over."""
+        return self.trim_avg * (self.trim_steps + 4)
 
     @property
     def trim_delay(self):
@@ -259,3 +268,14 @@ class LinkSpec:
         if 2 * self.trim_steps * self.trim_step > 0.6:
             raise ValueError("the trim's range (2 * trim_steps * trim_step) must be at most 0.6 UI: "
                              "a lane's delayed clock has to fit in the symbol")
+        if self.trim_steps:
+            if not 1 <= self.trim_dither < self.trim_steps:
+                raise ValueError("trim_dither must be at least 1 and less than trim_steps")
+            # Training moves a lane's ticks by a code and the dither both ways at
+            # once; a tick generator has a tick to spare between symbols.
+            if (2 * self.trim_dither + 1) * self.trim_step >= 1.0 / self.ticks:
+                raise ValueError("a training step moves the ticks by (2 * trim_dither + 1) codes, "
+                                 "which must be less than a tick (1 / ticks UI)")
+            # The window goes late for four symbols and early for four.
+            if self.trim_avg < 8 or self.trim_avg % 8:
+                raise ValueError("trim_avg must be a multiple of 8, at least 8")

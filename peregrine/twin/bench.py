@@ -8,12 +8,11 @@ import os
 import shutil
 import signal
 import subprocess
-import tempfile
 
 import numpy as np
 
 from .. import rawfile
-from ..check import find_vamos, _rawfile_reader
+from ..check import find_vamos, run_directory, _rawfile_reader
 
 
 class Waves:
@@ -50,7 +49,7 @@ def run(files, top, prefix, timeout=600.0, keep=False):
     vamos = find_vamos()
     if not vamos:
         raise ValueError("vamos not found: put it on PATH or set VAMOS")
-    work = tempfile.mkdtemp(prefix="pgrin-bench-")
+    work = run_directory("pgrin-bench-")
     try:
         for name, text in files.items():
             path = os.path.join(work, name)
@@ -59,7 +58,8 @@ def run(files, top, prefix, timeout=600.0, keep=False):
                 f.write(text)
         out = ""
         for cmd in ([vamos, "-vcs-ams", "-sverilog", "tb.v", "-top", top], ["./simv"]):
-            proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(cmd, cwd=work, env=dict(os.environ, SVCD_RAW="binary"),
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     universal_newlines=True, start_new_session=True)
             try:
                 text, _ = proc.communicate(timeout=timeout)
