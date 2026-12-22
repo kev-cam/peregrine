@@ -243,6 +243,19 @@ not set, and the comparisons with ngspice when ngspice is not installed.
   the alignment samples; the rest integrate. Two integrators per matcher,
   used in turn, would get the whole symbol.
 
+## License
+
+Peregrine is dual-licensed. Noncommercial use is free under the
+[PolyForm Noncommercial License 1.0.0](LICENSE); commercial use, and
+commercial use of the patented method (US 12,206,442 B2), needs a separate
+license: see [COMMERCIAL.md](COMMERCIAL.md). The same holds for what `pgrin`
+generates; every model and twin file it writes carries the license tag.
+
+A transistor twin also holds device model parameters from the process's
+design kit, and a copy of the kit's compact-model source is written beside
+it. Those keep their owners' terms (IHP Open PDK: Apache-2.0, a copy of
+which `pgrin twin` puts in the `twins` directory).
+
 ## Not done yet
 
 - Signalling other than NRZ (the engine and the model are NRZ only), and more

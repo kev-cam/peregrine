@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
 """Run a block on its own: a small Verilog top for the control signals, the
 block and its stimulus in SPICE, simulated on vamos like the link is."""
 

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
 """Emit the harness that runs the Verilog-AMS model on vamos.
 
 vamos (github.com/kev-cam/sv2ghdl) simulates the digital blocks on nvc and

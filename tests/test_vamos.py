@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
 """End to end: the generated model simulated on vamos (nvc + VACASK).
 
 Skipped when vamos is not found ($VAMOS, or `vamos` on PATH).  Each run takes

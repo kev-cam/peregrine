@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
 """The emitted model: the files, and that other tools accept them."""
 
 import contextlib
@@ -35,6 +38,34 @@ class TestEmit(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_every_model_file_carries_the_license_tag(self):
+        # as the sources of pgrin do; the tag sits in the comment at the top
+        for fname, text in self.texts.items():
+            top = text.split("\n`", 1)[0].split("\nmodule", 1)[0]
+            self.assertIn("// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n", top, fname)
+            self.assertIn("// SPDX-FileCopyrightText: 2026 D. Kevin Cameron\n", top, fname)
+            self.assertIn("COMMERCIAL.md", top, fname)
+
+    def test_the_repository_is_tagged_as_its_license_says(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "LICENSE")) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("Required Notice: Copyright (c) 2026 D. Kevin Cameron\n"))
+        self.assertIn("# PolyForm Noncommercial License 1.0.0\n\n"
+                      "<https://polyformproject.org/licenses/noncommercial/1.0.0>", text)
+        self.assertTrue(os.path.isfile(os.path.join(root, "COMMERCIAL.md")))
+        missing = []
+        for d, _, files in os.walk(root):
+            if ".git" in d.split(os.sep) or "__pycache__" in d:
+                continue
+            for name in files:
+                if name.endswith(".py") or name in ("pgrin", "pyproject.toml"):
+                    with open(os.path.join(d, name)) as f:
+                        head = f.read(400)
+                    if "SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0" not in head:
+                        missing.append(os.path.relpath(os.path.join(d, name), root))
+        self.assertEqual(missing, [])
 
     def test_every_name_carries_the_ip_name(self):
         for f in self.files:

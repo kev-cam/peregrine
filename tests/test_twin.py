@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
 """Transistor twins: the PDK reader, the twin's netlist, and the twin in the link.
 
 The PDK tests need $PDK_ROOT (the directory that holds ihp-sg13g2); the
@@ -94,6 +97,14 @@ class TestTwinNetlist(unittest.TestCase):
         body = lambda t: [l for l in t.splitlines() if l.startswith("x")]
         self.assertEqual(body(net), body(dint_sg13g2.netlist("x", size, dialect="ngspice")))
         self.assertTrue(net.index(".lib ") < net.index(".subckt x "))
+
+    def test_license_tags(self):
+        size = dict(units=1, c_int=10e-15, w_rst=6e-6)
+        own = dint_sg13g2.netlist("x", size, dialect="ngspice")
+        self.assertIn("\n* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n", own)
+        self.assertNotIn("Apache", own)
+        # the first line stays the SPICE title
+        self.assertTrue(own.startswith("* x -- transistor twin"))
 
     def test_what_the_common_level_rejection_rests_on(self):
         net = dint_sg13g2.netlist("x", dict(units=1, c_int=10e-15, w_rst=6e-6), dialect="ngspice")
@@ -266,6 +277,19 @@ class TestTwinOnVamos(unittest.TestCase):
                 raise
             got[dialect] = dint_sg13g2._readings(d, waves, starts, tick, ":ot")[1]
         self.assertLess(float(np.max(np.abs(got["pdk"] - got["vamos"]))), 50e-6)
+
+    def test_the_twin_names_whose_work_it_holds(self):
+        # the circuit is pgrin's, the parameter values the PDK's; the PDK's
+        # license and the model source with its own notice lie beside it
+        twins = os.path.join(self.ip, "twins")
+        with open(os.path.join(twins, "gyr_dint_sg13g2.sp")) as f:
+            text = f.read()
+        self.assertIn("* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND Apache-2.0\n", text)
+        self.assertIn("Copyright 2023 IHP PDK Authors", text)
+        with open(os.path.join(twins, dint_sg13g2.PDK_LICENSE_FILE)) as f:
+            self.assertIn("Apache License", f.read(400))
+        with open(os.path.join(twins, dint_sg13g2.VA_FILE)) as f:
+            self.assertIn("(c) Copyright notice", f.read(600))
 
     def test_twin_does_what_the_block_does(self):
         m = self.record["measured"]
