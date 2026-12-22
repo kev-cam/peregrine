@@ -58,7 +58,7 @@ class Design:
     tick: float
     t_ctl: float                    # ramp time of every control edge
     pulse: np.ndarray               # response to a +1 symbol, from the data edge
-    xpulse: np.ndarray              # what a neighbour's +1 symbol adds; None without neighbours
+    xpulses: list                   # what a +1 symbol on each other line adds (empty: none)
     v_dc: float                     # resting level of the receiver pad
     tau: float = 0.0                # window start, after the data edge
     n_post: int = 0
@@ -151,32 +151,31 @@ class _Eval:
         return np.sqrt(acc)
 
     def xtalk(self, weighted, shift=0):
-        """Most the neighbours can move a decision statistic, per row of
+        """Most the other lines can move a decision statistic, per row of
         `weighted` (each row a w * (right - wrong template) over the window).
 
-        A neighbour's symbols each add their crosstalk response, with either
+        A line's symbols each add their crosstalk response, with either
         sign.  The worst data has every one of them pushing the same way; the
-        neighbour's edges may sit up to xtalk_skew either side of this
-        lane's, and the worst place counts.  Both neighbours are taken at
-        their worst together.
+        line's edges may sit up to xtalk_skew either side of this lane's, and
+        the worst place counts.  All the lines are taken at their worst
+        together.
         """
         d = self.d
-        x, osr = d.xpulse, d.osr
-        worst = np.zeros(len(weighted))
-        if x is None:
-            return worst
+        osr = d.osr
+        total = np.zeros(len(weighted))
         late = int(round(d.spec.xtalk_skew * osr))
-        step = max(1, SUB // 2)
-        for ph in sorted(set(list(range(0, late + 1, step)) + [late])
-                         | set(-v for v in list(range(0, late + 1, step)) + [late])):
-            first = self.tau_idx + shift - ph
-            j = np.arange(-(first + osr) // osr, (len(x) - first) // osr + 1)
-            idx = first + j[:, None] * osr + np.arange(osr)[None, :]
-            ok = (idx >= 0) & (idx < len(x))
-            seg = np.where(ok, x[np.clip(idx, 0, len(x) - 1)], 0.0)
-            moved = 2.0 * d.dt * np.abs(weighted @ seg.T).sum(axis=1)
-            worst = np.maximum(worst, moved)
-        return 2.0 * worst
+        steps = list(range(0, late + 1, max(1, SUB // 2))) + [late]
+        for x in d.xpulses:
+            worst = np.zeros(len(weighted))
+            for ph in sorted(set(steps) | set(-v for v in steps)):
+                first = self.tau_idx + shift - ph
+                j = np.arange(-(first + osr) // osr, (len(x) - first) // osr + 1)
+                idx = first + j[:, None] * osr + np.arange(osr)[None, :]
+                ok = (idx >= 0) & (idx < len(x))
+                seg = np.where(ok, x[np.clip(idx, 0, len(x) - 1)], 0.0)
+                worst = np.maximum(worst, 2.0 * d.dt * np.abs(weighted @ seg.T).sum(axis=1))
+            total += worst
+        return total
 
 
 def _ideal_templates(ev, spec, v_dc):
@@ -267,7 +266,7 @@ def _margins(ev, design, used, shift=0):
             v_isi = 4.0 * ((wd * resid).sum() * d.dt) ** 2
             v_jit = 4.0 * (s.jitter * d.ui) ** 2 * ((slope[m] * wd[None, :]).sum(axis=1) * d.dt) ** 2
             var[m] = v_white + v_slow + v_isi + v_jit
-            if d.xpulse is not None:
+            if d.xpulses:
                 xt[m] = ev.xtalk(wd[None, :], shift)[0]
     return margin, np.sqrt(var), dd, xt
 
@@ -291,9 +290,9 @@ def design_link(spec):
     osr = s.ticks * SUB
     tick = ui / s.ticks
     t_ctl = tick / 4.0
-    pulse, xpulse, dt = channel.symbol_responses(s, osr, t_ctl)
+    pulse, xpulses, dt = channel.symbol_responses(s, osr, t_ctl)
     v_dc = channel.rest_level(s)
-    d = Design(spec=s, ui=ui, osr=osr, dt=dt, tick=tick, t_ctl=t_ctl, pulse=pulse, xpulse=xpulse,
+    d = Design(spec=s, ui=ui, osr=osr, dt=dt, tick=tick, t_ctl=t_ctl, pulse=pulse, xpulses=xpulses,
                v_dc=v_dc)
     d.weights = _weights(s, osr, t_ctl, dt)
     d.n_post = int(min(MAX_POST, max(2, len(pulse) // osr)))
@@ -441,6 +440,17 @@ def design_link(spec):
     b["chan"] = dict(n=n_seg, r=r_seg, l=l_seg, c=c_seg,
                      cm=s.xtalk_c * s.length / n_seg, lm=s.xtalk_l * s.length / n_seg)
     b["drv"] = dict(tau=s.t_edge)
+
+    # --- a module of lanes, and matchers with errors of their own -------------
+    module = None
+    if s.lanes > 1 or s.mismatch:
+        from . import lanes
+        # The delay control is kept between 0.12 and 0.88 of the supply.
+        z_range = tuple((f * s.vdd - vph0) * k_d for f in (0.12, 0.88))
+        module, b["module"] = lanes.analyse(d, levels, tau_idx, lock_shift, g_lock, k_int, z_range)
+        # Every lane has to meet the target, not only the one designed on.
+        qmin = min([qmin] + module["nominal_q"])
+        ber = max([ber] + module["nominal_ber"])
     d.blocks = b
 
     notes = []
@@ -456,10 +466,11 @@ def design_link(spec):
         q_min=qmin, ber=ber, ber_target=s.ber, meets_ber=bool(ber <= s.ber),
         vtf=channel.vtf(s),
         xtalk=(dict(k_c=s.xtalk_c / s.c_per_m, k_l=s.xtalk_l / s.l_per_m, q_quiet=q_quiet,
-                    v_worst=k_int * xt_max, peak=float(np.abs(xpulse).max()))
-               if xpulse is not None else None),
+                    v_worst=k_int * xt_max, peak=float(max(np.abs(x).max() for x in xpulses)))
+               if xpulses else None),
         timing_tolerance=dict(early=t_tol[0], late=t_tol[1]),
         gain_tolerance=dict(low=g_tol[0], high=g_tol[1]),
+        module=module,
         margin_min=float(margin.min()), margin_typ=float(np.median(margin)),
         v_margin_min=v_margin, v_int_max=v_int,
         matchers=2 * len(d.contexts),

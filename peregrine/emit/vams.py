@@ -90,7 +90,7 @@ endmodule
 
     # ----------------------------------------------------------------- channel
     ch = b["chan"]
-    coupled = channel.lanes(s) > 1
+    coupled = channel.coupled(s)
     # Lane 0 is the link's own; 1 and 2 are the neighbour on each side.
     nodes = [["a"] + ["n%d" % i for i in range(1, ch["n"])] + ["b"]]
     if coupled:
@@ -510,6 +510,11 @@ endmodule
            anets=", ".join(analog_nets), inst="\n".join(inst), rise=rise, fall=fall)
 
     out[n + "_tb.vams"] = _testbench(design)
+    if s.lanes > 1 or s.mismatch:
+        # A module of lanes, or matchers with errors of their own: the
+        # receiver comes apart into lanes and what they share.
+        from .module import module_blocks
+        module_blocks(design, out)
     return out
 
 
@@ -518,7 +523,7 @@ def _testbench(design):
     n = s.name
     ui_fs = _fs(design.ui)
     half = ui_fs // 2
-    coupled = channel.lanes(s) > 1
+    coupled = channel.coupled(s)
     # The neighbouring lanes: two more transmitters on one PRBS9 stream, so
     # that both push the lane the same way at once.
     xtext = dict(xhelp="", xdef="", xdecl="", xnets="", xports="", xinst="", xgen="")

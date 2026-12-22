@@ -189,6 +189,148 @@ def elaborate(case, tmp, texts, top):
     case.assertEqual(run.returncode, 0, run.stdout)
 
 
+class TestEmitModule(unittest.TestCase):
+    """Three lanes on one alignment, their matchers with errors of their own."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.design = engine.design_link(LinkSpec(
+            name="osprey", channel="ucie-a", lanes=3, xtalk_db=-23.0, lane_skew=0.07,
+            mm_offset=3e-3, mm_gain=0.02, mm_trials=20))
+        cls.files = write_all(cls.design, cls.tmp)
+        cls.texts = emit_blocks(cls.design)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_the_receiver_is_lanes_and_what_they_share(self):
+        t = self.texts
+        for f in ("osprey_lane.vams", "osprey_timing.vams", "osprey_loop.vams", "osprey_asmp.vams",
+                  "osprey_mis0.vams", "osprey_mis1.vams", "osprey_mis2.vams"):
+            self.assertIn(f, t)
+        self.assertNotIn("osprey_sync.vams", t)
+        self.assertNotIn("osprey_mis3.vams", t)
+        rx, lane, timing = t["osprey_rx.vams"], t["osprey_lane.vams"], t["osprey_timing.vams"]
+        # One delay line, one timing generator and one pair of loops...
+        for block in ("osprey_vcdl", "osprey_tgen", "osprey_loop"):
+            self.assertEqual(timing.count(block + " u_"), 1, block)
+            self.assertNotIn(block + " u_", lane)
+            self.assertNotIn(block + " u_", rx)
+        self.assertEqual(rx.count("osprey_timing u_timing"), 1)
+        # ...and in every lane the matchers, the decision and a sampler.
+        self.assertEqual(len(re.findall(r"osprey_lane u_lane\d ", rx)), 3)
+        self.assertEqual(len(re.findall(r"osprey_dint u_dint", lane)), 4)
+        self.assertEqual(lane.count("osprey_des u_des"), 1)
+        self.assertEqual(lane.count("osprey_asmp u_asmp"), 1)
+        # A lane's share of the loop currents is a third of a lone lane's.
+        sy = self.design.blocks["sync"]
+        self.assertIn("gp     = %.9g " % (sy["gp"] / 3), t["osprey_asmp.vams"])
+        self.assertIn("gg     = %.9g " % (sy["gg"] / 3), t["osprey_asmp.vams"])
+
+    def test_each_lane_s_matcher_errors_are_the_ones_drawn(self):
+        mod = self.design.blocks["module"]
+        for lane in range(3):
+            text = self.texts["osprey_mis%d.vams" % lane]
+            for j, sfx in enumerate(("00", "01", "10", "11")):
+                self.assertIn("parameter real o%s = %.9g;" % (sfx, mod["off"][lane][j]), text)
+                self.assertIn("parameter real g%s = %.9g;" % (sfx, mod["gam"][lane][j]), text)
+                self.assertIn("V(r%s) <+ (1.0 + g%s) * V(i%s) + o%s;" % ((sfx,) * 4), text)
+        # The comparators and the sampler read through the errors.
+        lane = self.texts["osprey_lane.vams"]
+        self.assertIn("u_cmp0 (.p(r00), .n(r01)", lane)
+        self.assertIn(".m1(r01), .m0(r10)", lane)
+        self.assertIn("osprey_mis1 u_mis1 (.i00(d00_1)", self.texts["osprey_rx.vams"])
+        # Without errors there is nothing between the integrators and the comparators.
+        plain = emit_blocks(engine.design_link(LinkSpec(name="osprey", lanes=2, mm_trials=5)))
+        self.assertNotIn("osprey_mis0.vams", plain)
+        self.assertIn("u_cmp0 (.p(d00), .n(d01)", plain["osprey_lane.vams"])
+        self.assertIn("module osprey_chan (a0, a1, b0, b1);", plain["osprey_chan.vams"])
+        self.assertNotIn("cmseg", plain["osprey_chan.vams"])
+
+    def test_the_channel_is_a_row_of_lines(self):
+        chan = self.texts["osprey_chan.vams"]
+        self.assertIn("module osprey_chan (a0, a1, a2, b0, b1, b2);", chan)
+        n = self.design.blocks["chan"]["n"]
+        # Two couplings in a row of three, at both ends of every section.
+        self.assertEqual(len(re.findall(r"I\(\w+, \w+\) <\+ ddt\(0\.5 \* cmseg", chan)), 2 * 2 * n)
+        # The middle line gives up twice what an end line does.
+        self.assertEqual(chan.count("(cseg - 2.0 * cmseg)"), 2 * n)
+        self.assertEqual(chan.count("(cseg - 1.0 * cmseg)"), 4 * n)
+
+    def test_the_testbench_sends_each_lane_its_own_stream(self):
+        from peregrine.emit.module import streams
+        tb = self.texts["osprey_tb.vams"]
+        st = streams(self.design.spec)
+        self.assertEqual(len(st), 3)
+        self.assertEqual(len(set(st)), 3)
+        self.assertEqual([o for o, _, _ in st], [7, 9, 7])
+        mod = self.design.blocks["module"]
+        ui_fs = int(round(self.design.ui * 1e15))
+        for i, (order, tap, seed) in enumerate(st):
+            self.assertIn("reg [%d:0] lfsr%d = %d'h%x;" % (order - 1, i, order, seed), tb)
+            self.assertIn("osprey_tx   u_tx%d " % i, tb)
+            self.assertIn("#(%d + (%d)) ;" % (ui_fs // 2, int(round(mod["late"][i] * ui_fs))), tb)
+            self.assertIn('PGRIN lane=%%0d bits=%%0d errors=%%0d dubious=%%0d ones=%%0d", %d,' % i, tb)
+        self.assertIn(".pad0(pad_r0), .pad1(pad_r1), .pad2(pad_r2)", tb)
+
+    def test_lanes_of_unlike_swing_have_drivers_of_their_own(self):
+        d = engine.design_link(LinkSpec(name="osprey", lanes=2, mm_swing=0.05, mm_trials=5))
+        t = emit_blocks(d)
+        for i, swing in enumerate(d.blocks["module"]["swing"]):
+            self.assertIn("module osprey_drv%d (d, pad);" % i, t["osprey_drv%d.vams" % i])
+            self.assertIn("parameter real swing = %.9g from" % (0.4 * swing), t["osprey_drv%d.vams" % i])
+            self.assertIn("osprey_drv%d u_drv%d " % (i, i), t["osprey_tb.vams"])
+        self.assertNotEqual(*d.blocks["module"]["swing"])
+
+    def test_a_lane_alone_with_errors_keeps_its_neighbours(self):
+        d = engine.design_link(LinkSpec(name="osprey", channel="ucie-a", xtalk_db=-23.0,
+                                        mm_offset=3e-3, mm_trials=5))
+        t = emit_blocks(d)
+        self.assertIn("module osprey_chan (a0, a1, a2, b0, b1, b2);", t["osprey_chan.vams"])
+        self.assertIn(".pad0(pad_r1)", t["osprey_tb.vams"])
+        self.assertEqual(len(re.findall(r"osprey_lane u_lane\d ", t["osprey_rx.vams"])), 1)
+        self.assertIn("osprey_mis0.vams", t)
+
+    def test_record_report_and_cli(self):
+        from peregrine.check import load
+        name, rec, again = load(self.tmp)
+        self.assertEqual(again.blocks["module"]["off"], self.design.blocks["module"]["off"])
+        self.assertEqual(rec["spec"]["lanes"], 3)
+        with open(os.path.join(self.tmp, "osprey.md")) as f:
+            text = f.read()
+        for want in ("| Lanes | 3 on one timing generator", "3-lane modules on one alignment",
+                     "with a loop to each lane", "## The module written out", "| 2 | "):
+            self.assertIn(want, text)
+        # Another draw in the record is another module: the files are not its.
+        rec["blocks"]["module"]["off"][0][0] += 1e-3
+        other = os.path.join(self.tmp, "other")
+        shutil.copytree(self.tmp, other, ignore=shutil.ignore_patterns("other", "cli*", "*.osdi", "*.vvp", "*_link.v"))
+        with open(os.path.join(other, "osprey.json"), "w") as f:
+            json.dump(rec, f)
+        with self.assertRaises(ValueError):
+            load(other)
+        out = os.path.join(self.tmp, "cli")
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(main(["gen", "--name", "osprey", "--channel", "ucie-a", "--lanes", "3",
+                                   "--xtalk-db", "-23", "--lane-skew", "0.07", "--mm-offset", "3m",
+                                   "--mm-gain", "0.02", "--mm-trials", "20", "-o", out]), 0)
+        self.assertIn("osprey: 3 lanes of 16 Gb/s", said.getvalue())
+        self.assertIn("3-lane modules on one alignment", said.getvalue())
+        for f in self.files:
+            with open(os.path.join(out, f)) as a, open(os.path.join(self.tmp, f)) as b:
+                self.assertEqual(a.read(), b.read(), f)
+
+    @unittest.skipUnless(shutil.which("openvaf-r"), "openvaf-r not on PATH")
+    def test_analog_blocks_compile_with_openvaf(self):
+        compile_analog(self, self.tmp, self.texts)
+
+    @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
+    def test_digital_and_structural_modules_elaborate(self):
+        elaborate(self, self.tmp, self.texts, "osprey_tb")
+
+
 class TestEmitWithNeighbours(unittest.TestCase):
     """A lane generated with crosstalk: its channel holds the neighbouring
     lanes and its testbench drives them."""

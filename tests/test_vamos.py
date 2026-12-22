@@ -175,5 +175,57 @@ class TestNeighbouringLanesOnVamos(unittest.TestCase):
             check(tmp, xskew=1e-12)
 
 
+@unittest.skipUnless(find_vamos(), "vamos not found")
+class TestModuleOnVamos(unittest.TestCase):
+    """Lanes on one timing generator and one alignment, their matchers with
+    errors drawn for each.  The engine says where that module's loops settle;
+    the simulation must settle there.  A run takes about a minute."""
+
+    def gen(self, **kw):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        design = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0, mm_trials=5, **kw))
+        write_all(design, tmp)
+        return tmp, design
+
+    def run_check(self, tmp, **kw):
+        res = check(tmp, **kw)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual(res["errors"], 0)
+        return res
+
+    def test_three_lanes_settle_where_their_errors_put_them(self):
+        tmp, d = self.gen(name="osprey", lanes=3, lane_skew=0.07, mm_offset=3e-3, mm_gain=0.02)
+        mod, ui = d.blocks["module"], d.ui
+        # The draw moves the lock well away from the design's: the check is of
+        # the prediction, not of the design.
+        self.assertGreater(abs(mod["lock_shift"]), 0.08 * ui)
+        res = self.run_check(tmp)
+        self.assertEqual([x["errors"] for x in res["lanes"]], [0, 0, 0])
+        self.assertEqual([x["bits"] for x in res["lanes"]], [450, 450, 450])
+        k_d = d.blocks["vcdl"]["k_d"]
+        self.assertLess(abs(res["vph"] - res["vph_expected"]) * k_d, 0.015 * ui)
+        self.assertAlmostEqual(res["vph_expected"], d.blocks["sync"]["vph0"] + mod["lock_shift"] / k_d, places=9)
+        self.assertLess(abs(res["vgn"] / res["vgn_expected"] - 1.0), 0.01)
+        # Every lane's line, with the other lanes' crosstalk in it.
+        self.assertGreater(res["xtalk_rms"], 0.01 * d.spec.swing)
+        self.assertLess(res["line_rms"], 0.25 * res["xtalk_rms"])
+
+    def test_a_lane_alone_takes_the_whole_of_its_own_offset(self):
+        tmp, d = self.gen(name="hobby", mm_offset=1.5e-3, mm_seed=5)
+        mod, ui = d.blocks["module"], d.ui
+        self.assertGreater(abs(mod["lock_shift"]), 0.03 * ui)
+        res = self.run_check(tmp)
+        k_d = d.blocks["vcdl"]["k_d"]
+        self.assertLess(abs(res["vph"] - res["vph_expected"]) * k_d, 0.015 * ui)
+
+    def test_a_module_s_swings_and_neighbours_are_not_the_check_s_to_move(self):
+        tmp, _ = self.gen(name="osprey", lanes=2)
+        for kw in (dict(swing=0.44), dict(xskew=1e-12)):
+            with self.assertRaises(ValueError):
+                check(tmp, **kw)
+
+
 if __name__ == "__main__":
     unittest.main()

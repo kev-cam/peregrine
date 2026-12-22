@@ -8,7 +8,7 @@ import os
 import sys
 
 from . import __version__
-from .emit.report import ber_text, channel_text, tolerance_text, xtalk_text
+from .emit.report import ber_text, channel_text, module_lines, tolerance_text, xtalk_text
 from .spec import LinkSpec, CHANNEL_PRESETS, PROCESS_PROFILES, parse_si, eng
 
 # (option, LinkSpec field, unit for parsing, help)
@@ -43,6 +43,11 @@ _NUMBERS = [
     ("--noise-density", "noise_density", "V", "white noise at the receiver, V/sqrt(Hz) (default 4n)"),
     ("--noise-slow", "noise_slow", "V", "slow noise at the receiver, V rms (default 3m)"),
     ("--jitter", "jitter", "UI", "jitter, UI rms (default 0.01)"),
+    ("--mm-offset", "mm_offset", "V", "rms offset of a matcher's reading at the decision, e.g. 5m: "
+                                      "the integrator's and its comparator's together (default 0)"),
+    ("--mm-gain", "mm_gain", "", "rms relative error of a matcher's gain, e.g. 0.02 (default 0)"),
+    ("--mm-swing", "mm_swing", "", "rms relative difference of a lane's swing from the others' "
+                                   "(default 0)"),
 ]
 _INTEGERS = [
     ("--history", "history", "earlier symbols each template knows: 0 or 1 (default 1)"),
@@ -53,6 +58,10 @@ _INTEGERS = [
     ("--template-bits", "template_bits", "bits of a template level; 0 = not quantised (default 6)"),
     ("--skew-ticks", "skew_ticks", "template skew used for timing alignment (default 1)"),
     ("--word", "word", "parallel word width (default 16)"),
+    ("--lanes", "lanes", "lanes of a module on one timing generator and one alignment (default 1: "
+                         "a lane with its own)"),
+    ("--mm-trials", "mm_trials", "modules drawn to estimate how many work (default 300)"),
+    ("--mm-seed", "mm_seed", "draws the module that is written out (default 1)"),
 ]
 
 
@@ -95,7 +104,8 @@ def _spec(args):
 def _summary(design):
     s, r = design.spec, design.report
     return "\n".join([
-        "%s: %s NRZ over %s of %s" % (s.name, eng(s.rate, "b/s"), eng(s.length, "m"), s.channel),
+        "%s: %s%s NRZ over %s of %s" % (s.name, "%d lanes of " % s.lanes if s.lanes > 1 else "",
+                                        eng(s.rate, "b/s"), eng(s.length, "m"), s.channel),
         "  channel           " + channel_text(r),
         "  matchers          %d (history %d)" % (r["matchers"], s.history),
         "  window            starts %s after the data edge" % eng(r["tau"], "s"),
@@ -108,7 +118,8 @@ def _summary(design):
     ] + (["  neighbours        " + xtalk_text(r)] if r["xtalk"] else []) + [
         "  a lane may be off " + tolerance_text(r),
         "  line energy       %s per bit" % eng(r["energy_line"], "J"),
-    ] + ["  note: " + n for n in r["notes"]])
+    ] + ["  %-17s %s" % ("module" if i == 0 else "", x) for i, x in enumerate(module_lines(design))]
+      + ["  note: " + n for n in r["notes"]])
 
 
 def cmd_gen(args):

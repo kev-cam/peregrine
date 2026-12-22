@@ -121,6 +121,12 @@ class LinkSpec:
     xtalk_db: float = None           # dB, or: the crosstalk the two neighbours give at Nyquist
     xtalk_skew: float = 0.1          # UI, how far a neighbour's data edges may sit from this lane's
     lane_skew: float = 0.0           # UI, how far the lane may sit from where its alignment puts it
+    lanes: int = 1                   # lanes of a module on one timing generator and one alignment
+    mm_offset: float = 0.0           # V rms, offset of a matcher's reading (its comparator's included)
+    mm_gain: float = 0.0             # rms, relative error of a matcher's gain
+    mm_swing: float = 0.0            # rms, relative difference of a lane's swing from the others'
+    mm_trials: int = 300             # modules drawn for the yield estimate
+    mm_seed: int = 1                 # draws the module that is written out
     process: str = None              # process the twins are built on; None = none yet
     vdd: float = None                # V, logic supply of the control signals
     swing: float = 0.4               # V, driver swing (0 .. swing at the driver)
@@ -140,6 +146,11 @@ class LinkSpec:
     noise_slow: float = 3e-3         # V rms, slow (constant over a UI): supply, crosstalk
     jitter: float = 0.01             # UI rms, transmit + timing jitter
     word: int = 16                   # parallel word width
+
+    @property
+    def mismatch(self):
+        """True when matchers or lanes are given errors of their own."""
+        return self.mm_offset > 0 or self.mm_gain > 0 or self.mm_swing > 0
 
     def resolved(self):
         """Return a copy with every None filled from the channel preset."""
@@ -211,3 +222,11 @@ class LinkSpec:
             raise ValueError("xtalk_skew must be between 0 and 0.5 UI")
         if not 0.0 <= self.lane_skew <= 0.25:
             raise ValueError("lane_skew must be between 0 and 0.25 UI")
+        if not 1 <= self.lanes <= 128:
+            raise ValueError("lanes must be between 1 and 128")
+        if self.mm_offset < 0 or self.mm_gain < 0 or self.mm_swing < 0:
+            raise ValueError("mm_offset, mm_gain and mm_swing must not be negative")
+        if self.mm_gain >= 0.25 or self.mm_swing >= 0.25:
+            raise ValueError("mm_gain and mm_swing are rms fractions and must be under 0.25")
+        if self.mm_trials < 1:
+            raise ValueError("mm_trials must be at least 1")

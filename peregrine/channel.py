@@ -26,9 +26,35 @@ def segment_values(spec):
             spec.c_per_m * spec.length / n)
 
 
-def lanes(spec):
-    """Lines in the model: the lane alone, or with a neighbour on each side."""
-    return 3 if (spec.xtalk_c > 0 or spec.xtalk_l > 0) else 1
+XT_REACH = 3            # lanes either side whose crosstalk is counted
+
+
+def coupled(spec):
+    return spec.xtalk_c > 0 or spec.xtalk_l > 0
+
+
+def lines(spec):
+    """Lines in the channel model: every lane of a module; for a lane on its
+    own, the lane, and with crosstalk a neighbour on each side as well."""
+    if spec.lanes > 1:
+        return spec.lanes
+    return 3 if coupled(spec) else 1
+
+
+def design_lane(spec):
+    """The line the IP is designed on: the middle one."""
+    return (lines(spec) - 1) // 2
+
+
+def aggressors(spec, lane):
+    """The other lines whose crosstalk into `lane` is counted, nearest first."""
+    if not coupled(spec):
+        return []
+    n = lines(spec)
+    out = []
+    for d in range(1, XT_REACH + 1):
+        out += [j for j in (lane - d, lane + d) if 0 <= j < n]
+    return out
 
 
 def _chain(spec, s, n, r, l, c):
@@ -62,30 +88,35 @@ def _chain(spec, s, n, r, l, c):
     return 1.0 / a
 
 
-def responses(spec, f):
-    """(through, crosstalk) at the frequencies f (Hz), without the driver's edge.
+def responses(spec, f, lane=None):
+    """(through, [crosstalk, ...]) at the frequencies f (Hz), without the driver's edge.
 
-    through: V(receiver pad) / V(driver's internal level) of the lane, its
-    neighbours quiet.  Chain: the driver's output resistance, the transmit
-    pad, the line, the receive pad and termination.
-    crosstalk: V(the lane's receiver pad) / V(one neighbour's driver level).
-    The neighbours are two more lanes of the same kind, one on each side,
-    coupled to it along the line by xtalk_c and xtalk_l.
+    through: V(receiver pad) / V(driver's internal level) of line `lane`
+    (default: the one the IP is designed on), the other lines quiet.  Chain:
+    the driver's output resistance, the transmit pad, the line, the receive
+    pad and termination.
+    crosstalk: V(the lane's receiver pad) / V(another line's driver level),
+    for each of aggressors(spec, lane).  The lines are alike, in a row, each
+    coupled to the next along its length by xtalk_c and xtalk_l.
     """
     f = np.asarray(f, dtype=float)
     s = 2j * np.pi * f
     n, r, l, c = segment_values(spec)
-    if lanes(spec) == 1:
-        return _chain(spec, s, n, r, l, c), np.zeros_like(s)
-    # Three like lines with like ends come apart into three modes, each a
-    # line on its own.  With the lanes numbered 0, 1 (this one), 2 the modes
-    # are (1, 0, -1), which this lane takes no part in, and (1, +-sqrt 2, 1),
-    # in which a line has c -+ sqrt 2 xtalk_c and l +- sqrt 2 xtalk_l.
+    if not coupled(spec):
+        return _chain(spec, s, n, r, l, c), []
+    # Like lines with like ends come apart into modes, each a line on its
+    # own.  For a row of m lines the modes are those of a chain of m masses:
+    # line i has sin(i k pi / (m + 1)) of mode k, in which a line has
+    # c - lam xtalk_c and l + lam xtalk_l with lam = 2 cos(k pi / (m + 1)).
+    m = lines(spec)
+    lane = design_lane(spec) if lane is None else lane
     cm, lm = spec.xtalk_c * spec.length / n, spec.xtalk_l * spec.length / n
-    rt2 = math.sqrt(2.0)
-    even = _chain(spec, s, n, r, l + rt2 * lm, c - rt2 * cm)
-    odd = _chain(spec, s, n, r, l - rt2 * lm, c + rt2 * cm)
-    return 0.5 * (even + odd), (even - odd) / (2.0 * rt2)
+    k = np.arange(1, m + 1)
+    lam = 2.0 * np.cos(k * np.pi / (m + 1))
+    share = lambda i: math.sqrt(2.0 / (m + 1)) * np.sin((i + 1) * k * np.pi / (m + 1))
+    chains = [_chain(spec, s, n, r, l + lam_k * lm, c - lam_k * cm) for lam_k in lam]
+    mix = lambda j: sum(w * ch for w, ch in zip(share(lane) * share(j), chains))
+    return mix(lane), [mix(j) for j in aggressors(spec, lane)]
 
 
 def transfer(spec, f):
@@ -100,16 +131,16 @@ def vtf(spec):
     """The channel as UCIe grades one: voltage transfer function, in dB.
 
     loss_dc and loss_nyq: the through response near DC and at the Nyquist
-    frequency (half the bit rate); xtalk_nyq: the power sum of the two
-    neighbours' crosstalk there, None without neighbours.  Each is a ratio to
+    frequency (half the bit rate); xtalk_nyq: the power sum of the other
+    lines' crosstalk there, None when there are none.  Each is a ratio to
     the driver's level behind its output resistance, so a terminated line
     shows its divider as loss.
     """
     f = np.array([1e-6 * spec.rate, 0.5 * spec.rate])
-    thru, xt = responses(spec, f)
+    thru, xts = responses(spec, f)
     db = lambda v: float(20.0 * np.log10(max(abs(v), 1e-30)))
     return dict(loss_dc=db(thru[0]), loss_nyq=db(thru[1]),
-                xtalk_nyq=db(math.sqrt(2.0) * xt[1]) if lanes(spec) > 1 else None)
+                xtalk_nyq=db(math.sqrt(sum(abs(x[1]) ** 2 for x in xts))) if xts else None)
 
 
 def coupling_for(spec, xtalk_db):
@@ -150,19 +181,18 @@ def rest_level(spec):
     return spec.v_term + (spec.swing / 2.0 - spec.v_term) * dc_gain(spec)
 
 
-def symbol_responses(spec, osr, t_ctl):
-    """Responses at the receiver pad to one isolated symbol: (p, x, dt).
+def symbol_responses(spec, osr, t_ctl, lane=None):
+    """Responses at a line's receiver pad to one isolated symbol: (p, xs, dt).
 
     p[i] is the pad voltage, about its resting level, at time i*dt after the
     transmitter's data edge, for a symbol of +1 (the driver level goes from
-    mid-swing up by swing/2 for one UI).  A symbol of -1 gives -p.  x is what
-    a symbol of +1 on a neighbouring lane adds at this lane's pad, from that
-    neighbour's data edge; None when the lane has no neighbours.  `t_ctl` is
-    the ramp time of the control edge that tells a driver to switch.
+    mid-swing up by swing/2 for one UI).  A symbol of -1 gives -p.  xs holds,
+    for each of aggressors(spec, lane), what a symbol of +1 on that line adds
+    at this pad, from that line's data edge.  `t_ctl` is the ramp time of the
+    control edge that tells a driver to switch.
     """
     ui = 1.0 / spec.rate
     dt = ui / osr
-    coupled = lanes(spec) > 1
     span = 64
     while True:
         n = span * osr
@@ -170,14 +200,14 @@ def symbol_responses(spec, osr, t_ctl):
         # One UI-wide trapezoid with t_ctl edges, starting at t = 0.
         g = ui * np.sinc(f * ui) * np.sinc(f * t_ctl) * np.exp(-1j * np.pi * f * (ui + t_ctl))
         g = g / (1.0 + 2j * np.pi * f * spec.t_edge) / dt * (spec.swing / 2.0)
-        thru, xt = responses(spec, f)
+        thru, xts = responses(spec, f, lane)
         p = np.fft.irfft(g * thru, n)
-        x = np.fft.irfft(g * xt, n) if coupled else None
+        xs = [np.fft.irfft(g * xt, n) for xt in xts]
         peak = np.max(np.abs(p))
         tail = np.max(np.abs(p[-(n // 8):]))
         # Crosstalk rings on after the symbol has settled; what is still
         # there is measured against the symbol, not against itself.
-        xtail = np.max(np.abs(x[-(n // 8):])) if coupled else 0.0
+        xtail = max([np.max(np.abs(x[-(n // 8):])) for x in xs] + [0.0])
         if (tail < 1e-7 * peak and xtail < 1e-5 * peak) or span >= 4096:
             break
         span *= 2
@@ -188,11 +218,11 @@ def symbol_responses(spec, osr, t_ctl):
         keep = int(math.ceil((last[-1] + 1) / osr) + 1) * osr if len(last) else osr
         return v[:keep].copy()
 
-    return trim(p), (trim(x) if coupled else None), dt
+    return trim(p), [trim(x) for x in xs], dt
 
 
 def pulse_response(spec, osr, t_ctl):
-    """(p, dt) of symbol_responses: the lane's own symbol."""
+    """(p, dt) of symbol_responses: the line's own symbol."""
     p, _, dt = symbol_responses(spec, osr, t_ctl)
     return p, dt
 

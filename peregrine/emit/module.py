@@ -1,0 +1,506 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
+"""Emit a module of lanes on one timing generator and one alignment.
+
+A lane alone has its own delay line, timing generator and alignment loops
+(`<name>_rx` of vams.py).  In a module those are shared: `<name>_timing` makes
+the ticks and holds the two loop capacitors, and each `<name>_lane` has the
+matchers, the decision and an alignment sampler that adds the lane's share of
+the loop currents.  A lane's matchers can be given errors of their own: then
+`<name>_mis<k>` stands between lane k's integrators and what reads them.
+"""
+
+from .. import channel
+from ..engine import timing_class
+from ..spec import eng
+from .vams import _ANALOG_TOP, _fs, _header, matcher_names, num
+
+
+def streams(spec):
+    """[(order, tap, seed)] of the PRBS each line of the channel carries.
+
+    A lane alone sends PRBS7 and has, with crosstalk, a PRBS9 neighbour on
+    each side (both the same, so that they push together).  In a module the
+    lanes alternate between the two polynomials, each from its own seed, so
+    that no two lanes next to one another carry the same stream.
+    """
+    n = channel.lines(spec)
+    if spec.lanes == 1:
+        return [(7, 6, 0x5A)] if n == 1 else [(9, 5, 0x1B5), (7, 6, 0x5A), (9, 5, 0x1B5)]
+    return [((7, 6, 1 + (0x59 + 13 * k) % 127) if k % 2 == 0 else (9, 5, 1 + (0x1B4 + 29 * k) % 511))
+            for k in range(n)]
+
+
+def lane_lines(spec):
+    """The channel line each lane of the module receives."""
+    return list(range(spec.lanes)) if spec.lanes > 1 else [channel.design_lane(spec)]
+
+
+def module_blocks(design, out):
+    """Replace the single lane's receiver, channel and testbench in `out`
+    ({file name: text}) by those of the module."""
+    s, b = design.spec, design.blocks
+    n, mod, nl = s.name, b["module"], s.lanes
+    k = s.steps
+    hist = s.history
+    m = matcher_names(design)
+    errors = s.mm_offset > 0 or s.mm_gain > 0
+    for sfx in ("_sync.vams", "_rx.vams", "_chan.vams", "_tb.vams"):
+        del out[n + sfx]
+
+    # ------------------------------------------------- alignment, in two parts
+    sy = b["sync"]
+    out[n + "_asmp.vams"] = _header(design, (n + "_asmp", "a lane's alignment sampler"), "Analog") + _ANALOG_TOP + """\
+// Holds the mismatch of this lane's matcher that won, separately for rising
+// edges (m1, whose expected waveform arrives late) and falling edges (m0,
+// early), and for the two halves of the amplitude dither (p, m).
+//   falling minus rising  = which way the timing is off
+//   dither up minus down  = which way the amplitude is off
+// Each becomes a current into a control the lanes share: vph (the delay) and
+// vgn (the gain), whose capacitors are in {n}_loop.  The {nl} lanes' currents
+// add there, so the controls settle where the lanes' detectors sum to zero.
+module {n}_asmp (m1, m0, s1p, s1m, s0p, s0m, init, vph, vgn);
+  input m1, m0, s1p, s1m, s0p, s0m, init;
+  inout vph, vgn;
+  electrical m1, m0, s1p, s1m, s0p, s0m, init, vph, vgn;
+  electrical h1p, h1m, h0p, h0m;              // the four held mismatches
+  parameter real vdd    = {vdd};
+  parameter real c_h    = {ch} from (0:inf);
+  parameter real g_s    = {gs} from (0:inf);
+  parameter real gp     = {gp} from (0:inf);  // phase loop, A/V: this lane's share
+  parameter real gg     = {gg} from (0:inf);  // gain loop, A/V: this lane's share
+  parameter real g_lk   = 1.0e-9 from (0:inf); // leak: defines every node at DC
+  real e_p, e_g, run;
+  analog begin
+    run = 1.0 - `PGRIN_S(init);
+    I(h1p) <+ ddt(c_h * V(h1p)) + g_s * `PGRIN_S(s1p) * (V(h1p) - V(m1)) + (g_s * (1.0 - run) + g_lk) * V(h1p);
+    I(h1m) <+ ddt(c_h * V(h1m)) + g_s * `PGRIN_S(s1m) * (V(h1m) - V(m1)) + (g_s * (1.0 - run) + g_lk) * V(h1m);
+    I(h0p) <+ ddt(c_h * V(h0p)) + g_s * `PGRIN_S(s0p) * (V(h0p) - V(m0)) + (g_s * (1.0 - run) + g_lk) * V(h0p);
+    I(h0m) <+ ddt(c_h * V(h0m)) + g_s * `PGRIN_S(s0m) * (V(h0m) - V(m0)) + (g_s * (1.0 - run) + g_lk) * V(h0m);
+    e_p = (V(h0p) + V(h0m)) - (V(h1p) + V(h1m));
+    e_g = (V(h1p) + V(h0p)) - (V(h1m) + V(h0m));
+    I(vph) <+ -gp * run * e_p;
+    I(vgn) <+ gg * run * e_g;
+  end
+endmodule
+""".format(n=n, nl=nl, vdd=num(s.vdd), ch=num(sy["c_h"]), gs=num(sy["g_s"]),
+           gp=num(sy["gp"] / nl), gg=num(sy["gg"] / nl))
+
+    out[n + "_loop.vams"] = _header(design, (n + "_loop", "the shared alignment loops"), "Analog") + _ANALOG_TOP + """\
+// The two loop capacitors of the module: vph sets the delay of the shared
+// timing generator and vgn the gain of every lane's expected waveforms.  The
+// lanes' alignment samplers ({n}_asmp) push current into them.  init holds
+// both at their starting values.
+module {n}_loop (init, vph, vgn);
+  input init;
+  inout vph, vgn;
+  electrical init, vph, vgn;
+  parameter real vdd    = {vdd};
+  parameter real c_loop = {cl} from (0:inf);
+  parameter real vph0   = {vph0};
+  parameter real vgn0   = {vgn0};
+  parameter real g_init = {gi} from (0:inf);
+  parameter real g_lk   = 1.0e-9 from (0:inf); // leak: defines both nodes at DC
+  parameter real vph_lo = {vphlo};            // the range the delay and the
+  parameter real vph_hi = {vphhi};            // gain controls are kept in
+  parameter real vgn_lo = {vgnlo};
+  parameter real vgn_hi = {vgnhi};
+  real run;
+  analog begin
+    run = 1.0 - `PGRIN_S(init);
+    I(vph) <+ ddt(c_loop * V(vph)) + (g_init * (1.0 - run) + g_lk) * (V(vph) - vph0);
+    I(vgn) <+ ddt(c_loop * V(vgn)) + (g_init * (1.0 - run) + g_lk) * (V(vgn) - vgn0);
+    I(vph) <+ g_init * (max(0.0, V(vph) - vph_hi) + min(0.0, V(vph) - vph_lo));
+    I(vgn) <+ g_init * (max(0.0, V(vgn) - vgn_hi) + min(0.0, V(vgn) - vgn_lo));
+  end
+endmodule
+""".format(n=n, vdd=num(s.vdd), cl=num(sy["c_loop"]), vph0=num(sy["vph0"]), vgn0=num(sy["vgn0"]),
+           gi=num(sy["g_init"]), vphlo=num(0.1 * s.vdd), vphhi=num(0.9 * s.vdd),
+           vgnlo=num(0.5 * sy["vgn_unit"]), vgnhi=num(1.5 * sy["vgn_unit"]))
+
+    # --------------------------------------------- each lane's matcher errors
+    if errors:
+        for lane in range(nl):
+            ins = ["i" + x[2] for x in m]
+            outs = ["r" + x[2] for x in m]
+            params, eqs = [], []
+            for j, (_, _, sfx) in enumerate(m):
+                params.append("  parameter real g%s = %s;\n  parameter real o%s = %s;"
+                              % (sfx, num(mod["gam"][lane][j]), sfx, num(mod["off"][lane][j])))
+                eqs.append("    V(r%s) <+ (1.0 + g%s) * V(i%s) + o%s;" % (sfx, sfx, sfx, sfx))
+            out["%s_mis%d.vams" % (n, lane)] = _header(
+                design, ("%s_mis%d" % (n, lane), "lane %d's matcher errors" % lane), "Analog") + """`include "disciplines.vams"
+
+// What lane {lane}'s matchers are read as: each integrator's output with the
+// gain error (g) and the offset (o, volts) drawn for that matcher.  The draw
+// is of {off} rms offset and {gain} rms gain error, from mm_seed {seed}.  A
+// transistor matcher has such errors inside it; this block gives them to the
+// behavioral one.
+module {n}_mis{lane} ({ports});
+  input {ins};
+  output {outs};
+  electrical {ports};
+{params}
+  analog begin
+{eqs}
+  end
+endmodule
+""".format(n=n, lane=lane, off=eng(s.mm_offset, "V"), gain="%g%%" % (100.0 * s.mm_gain), seed=s.mm_seed,
+           ports=", ".join(ins + outs), ins=", ".join(ins), outs=", ".join(outs),
+           params="\n".join(params), eqs="\n".join(eqs))
+
+    # ------------------------------------------------- drivers of unlike swing
+    lines = channel.lines(s)
+    of_lane = lane_lines(s)
+    swings = {line: mod["swing"][lane] for lane, line in enumerate(of_lane)}
+    own_drv = s.mm_swing > 0
+    if own_drv:
+        drv = out[n + "_drv.vams"]
+        for line in range(lines):
+            text = drv.replace("module %s_drv " % n, "module %s_drv%d " % (n, line))
+            text = text.replace("// %s_drv -- line driver" % n,
+                                "// %s_drv%d -- line driver of line %d" % (n, line, line))
+            old = "parameter real swing = %s from (0:inf);" % num(s.swing)
+            if old not in text:
+                raise ValueError("driver text changed: cannot give line %d its swing" % line)
+            out["%s_drv%d.vams" % (n, line)] = text.replace(
+                old, "parameter real swing = %s from (0:inf);  // %+.2f%% of the others'"
+                % (num(s.swing * swings.get(line, 1.0)), 100.0 * (swings.get(line, 1.0) - 1.0)))
+
+    # ------------------------------------------------------------- the lane
+    dnets = ["d" + x[2] for x in m]
+    rnets = ["r" + x[2] for x in m] if errors else dnets
+    inst = []
+    for ctx, sym, sfx in m:
+        cls = timing_class(hist, ctx, sym)
+        bus = {"late": "ph_l", "early": "ph_e", "nom": "ph_n"}[cls]
+        conn = ", ".join(".ph%d(%s[%d])" % (i, bus, i) for i in range(k))
+        inst.append("  %s_pred%s u_pred%s (%s,\n      .gd(gd), .vgn(vgn), .out(e%s));" % (n, sfx, sfx, conn, sfx))
+        inst.append("  %s_dint u_dint%s (.inp(pad), .tpl(e%s), .en(en), .rst(rst), .out(d%s));" % (n, sfx, sfx, sfx))
+    rd = "r" if errors else "d"
+    for ctx in design.contexts:
+        for kind in ("cmp  ", "cmpql", "cmpqh"):
+            inst.append("  %s_%s u_%s%d (.p(%s%d0), .n(%s%d1), .out(%s[%d]));" % (
+                n, kind, kind.strip(), ctx, rd, ctx, rd, ctx,
+                {"cmp": "c", "cmpql": "ql", "cmpqh": "qh"}[kind.strip()], ctx))
+    rise, fall = (rd + "01", rd + "10") if hist else (rd + "01", rd + "00")
+    extra_ports = (", " + ", ".join(dnets + rnets)) if errors else ""
+    extra_decl = ("  output %s;\n  input %s;\n" % (", ".join(dnets), ", ".join(rnets))) if errors else ""
+    inner = ["e" + x[2] for x in m] + ([] if errors else dnets)
+    out[n + "_lane.vams"] = _header(design, (n + "_lane", "one lane of the receiver"), "Structural") + """`timescale 1fs/1fs
+
+// {nm} matchers: an expected-waveform generator and a difference integrator
+// for each symbol{histnote}.  The comparators rank them and {n}_des decides.
+// The ticks and the template phases come from the module's timing generator,
+// and the alignment controls vph and vgn are the module's: this lane reads
+// vgn and adds its share of both loops' currents ({n}_asmp).{errnote}
+module {n}_lane (pad, rst, en, smp, ph_e, ph_n, ph_l, init, sync_en, vph, vgn,
+                 bitv, dub, rdata, rdub, rvalid{extra_ports});
+  inout pad;
+  input rst, en, smp, init, sync_en;
+  input [{km1}:0] ph_e, ph_n, ph_l;
+  inout vph, vgn;
+  output bitv, dub, rvalid;
+  output [{wm1}:0] rdata, rdub;
+{extra_decl}`ifdef __VAMS_ENABLE__
+  electrical pad, vph, vgn{extra_ports};
+  electrical {inner};
+`else
+  wire {inner};
+`endif
+  wire gd, s1p, s1m, s0p, s0m;
+  wire [{cm1}:0] c, ql, qh;
+
+{inst}
+  {n}_des u_des (.smp(smp), .rst(rst), .c(c), .ql(ql), .qh(qh), .sync_en(sync_en),
+      .bitv(bitv), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),
+      .s1p(s1p), .s1m(s1m), .s0p(s0p), .s0m(s0m), .gd(gd));
+  {n}_asmp u_asmp (.m1({rise}), .m0({fall}), .s1p(s1p), .s1m(s1m), .s0p(s0p), .s0m(s0m),
+      .init(init), .vph(vph), .vgn(vgn));
+endmodule
+""".format(n=n, nm=len(m), wm1=s.word - 1, km1=k - 1, cm1=len(design.contexts) - 1,
+           histnote=(" after each previous symbol" if hist else ""),
+           errnote=("\n// The integrators' outputs (d) leave the lane and come back as what is read\n"
+                    "// (r): the module puts the lane's matcher errors between them." if errors else ""),
+           extra_ports=extra_ports, extra_decl=extra_decl, inner=", ".join(inner),
+           inst="\n".join(inst), rise=rise, fall=fall)
+
+    # ------------------------------------------------------ the shared timing
+    out[n + "_timing.vams"] = _header(design, (n + "_timing", "the module's timing"), "Structural") + """`timescale 1fs/1fs
+
+// What the lanes of the module share: the delayed symbol clock ({n}_vcdl), the
+// ticks and template phases made from it ({n}_tgen), and the two alignment
+// loops ({n}_loop) that every lane's sampler feeds.
+module {n}_timing (clk, init, coarse, rst, en, smp, ph_e, ph_n, ph_l, vph, vgn);
+  input clk, init;
+  input [7:0] coarse;
+  output rst, en, smp;
+  output [{km1}:0] ph_e, ph_n, ph_l;
+  inout vph, vgn;
+`ifdef __VAMS_ENABLE__
+  electrical vph, vgn, clk_dl;
+`else
+  wire clk_dl;
+`endif
+
+  {n}_vcdl u_vcdl (.clk(clk), .vctl(vph), .out(clk_dl));
+  {n}_tgen u_tgen (.clk_d(clk_dl), .coarse(coarse), .rst(rst), .en(en), .smp(smp),
+      .ph_e(ph_e), .ph_n(ph_n), .ph_l(ph_l));
+  {n}_loop u_loop (.init(init), .vph(vph), .vgn(vgn));
+endmodule
+""".format(n=n, km1=k - 1)
+
+    # ------------------------------------------------------------ the module
+    w = s.word
+    pads = ["pad%d" % i for i in range(nl)]
+    lanes_inst, mnets = [], []
+    for i in range(nl):
+        ext = ""
+        if errors:
+            dn = ["d%s_%d" % (x[2], i) for x in m]
+            rn = ["r%s_%d" % (x[2], i) for x in m]
+            mnets += dn + rn
+            ext = ",\n      " + ", ".join(".%s(%s)" % (p, q) for p, q in zip(dnets + rnets, dn + rn))
+            lanes_inst.append("  %s_mis%d u_mis%d (%s);" % (n, i, i, ", ".join(
+                ".%s(%s)" % (p, q) for p, q in zip(["i" + x[2] for x in m] + ["r" + x[2] for x in m], dn + rn))))
+        lanes_inst.append(
+            "  %s_lane u_lane%d (.pad(pad%d), .rst(rst), .en(en), .smp(smp), .ph_e(ph_e), .ph_n(ph_n),\n"
+            "      .ph_l(ph_l), .init(init), .sync_en(sync_en), .vph(vph), .vgn(vgn), .bitv(bitv[%d]),\n"
+            "      .dub(dub[%d]), .rdata(rdata[%d:%d]), .rdub(rdub[%d:%d]), .rvalid(rvalid[%d])%s);"
+            % (n, i, i, i, i, (i + 1) * w - 1, i * w, (i + 1) * w - 1, i * w, i, ext))
+    out[n + "_rx.vams"] = _header(design, (n + "_rx", "receiver of a %d-lane module" % nl), "Structural") + """`timescale 1fs/1fs
+
+// {nl} lane{pl} on one timing generator and one pair of alignment loops.  Lane i
+// receives pad<i> and gives bitv[i], dub[i] and word i of rdata and rdub.
+module {n}_rx ({pads}, clk, init, sync_en, coarse, bitv, bclk, dub, rdata, rdub, rvalid, vph, vgn);
+  inout {pads};
+  input clk, init, sync_en;
+  input [7:0] coarse;
+  output [{nm1}:0] bitv, dub, rvalid;
+  output bclk;
+  output [{bm1}:0] rdata, rdub;
+  output vph, vgn;                            // the alignment voltages, to watch
+`ifdef __VAMS_ENABLE__
+  electrical {pads}, vph, vgn;{melec}
+`else{mwire}
+`endif
+  wire rst, en, smp;
+  wire [{km1}:0] ph_e, ph_n, ph_l;
+  assign bclk = smp;
+
+  {n}_timing u_timing (.clk(clk), .init(init), .coarse(coarse), .rst(rst), .en(en), .smp(smp),
+      .ph_e(ph_e), .ph_n(ph_n), .ph_l(ph_l), .vph(vph), .vgn(vgn));
+{inst}
+endmodule
+""".format(n=n, nl=nl, pl="" if nl == 1 else "s", pads=", ".join(pads), nm1=nl - 1, bm1=nl * w - 1,
+           km1=k - 1, melec=("\n  electrical %s;" % ", ".join(mnets)) if mnets else "",
+           mwire=("\n  wire %s;" % ", ".join(mnets)) if mnets else "", inst="\n".join(lanes_inst))
+
+    # ----------------------------------------------------------- the channel
+    ch = b["chan"]
+    coupled = channel.coupled(s)
+    nodes = [["a%d" % i] + ["n%d_%d" % (i, j) for j in range(1, ch["n"])] + ["b%d" % i] for i in range(lines)]
+    pairs = [(i, i + 1) for i in range(lines - 1)] if coupled else []
+    degree = [sum(1 for p in pairs if i in p) for i in range(lines)]
+    body = []
+    for j in range(ch["n"]):
+        for i, line in enumerate(nodes):
+            p, q = line[j], line[j + 1]
+            cgnd = "cseg" if not degree[i] else ("(cseg - %s * cmseg)" % ("2.0" if degree[i] == 2 else "1.0"))
+            flux = "lseg * I(%s, %s)" % (p, q) + "".join(
+                " + lmseg * I(%s, %s)" % (nodes[o][j], nodes[o][j + 1])
+                for o in (i - 1, i + 1) if 0 <= o < lines and coupled and ch["lm"] > 0)
+            body.append("    I(%s) <+ ddt(0.5 * %s * V(%s));" % (p, cgnd, p))
+            body.append("    V(%s, %s) <+ rseg * I(%s, %s) + ddt(%s);" % (p, q, p, q, flux))
+            body.append("    I(%s) <+ ddt(0.5 * %s * V(%s));" % (q, cgnd, q))
+        if ch["cm"] > 0:
+            for x, y in pairs:
+                for jj in (j, j + 1):
+                    body.append("    I(%s, %s) <+ ddt(0.5 * cmseg * V(%s, %s));"
+                                % (nodes[x][jj], nodes[y][jj], nodes[x][jj], nodes[y][jj]))
+    ends = []
+    for line in nodes:
+        ends.append("    I(%s) <+ ddt(ctx * V(%s));" % (line[0], line[0]))
+        ends.append("    I(%s) <+ ddt(crx * V(%s));" % (line[-1], line[-1]))
+        if s.r_term > 0:
+            ends.append("    I(%s) <+ (V(%s) - vterm) / rterm;" % (line[-1], line[-1]))
+    ports = ", ".join(line[0] for line in nodes) + ", " + ", ".join(line[-1] for line in nodes)
+    internal = [x for line in nodes for x in line[1:-1]]
+    out[n + "_chan.vams"] = _header(design, (n + "_chan", "pads, lines and terminations"),
+                                    "Analog (testbench)") + """`include "disciplines.vams"
+
+// {lines} line{pl}, a<i> to b<i>: each {nseg} pi sections of {len} of line ({r} ohm/m,
+// {l} H/m, {c} F/m) with the two pad capacitances and the receiver
+// termination.{couple}  This is the channel the templates of
+// this IP were worked out from; it is not part of the IP.
+module {n}_chan ({ports});
+  inout {ports};
+  electrical {ports};
+  electrical {internal};
+  parameter real rseg  = {rseg};
+  parameter real lseg  = {lseg};
+  parameter real cseg  = {cseg};{mutual}
+  parameter real ctx   = {ctx};               // transmitter pad
+  parameter real crx   = {crx};               // receiver pad
+  parameter real rterm = {rterm};             // to vterm; not used when unterminated
+  parameter real vterm = {vterm};
+  analog begin
+{body}
+{ends}
+  end
+endmodule
+""".format(n=n, lines=lines, pl="" if lines == 1 else "s", nseg=ch["n"], len=eng(s.length, "m"),
+           r=num(s.r_per_m), l=num(s.l_per_m), c=num(s.c_per_m), ports=ports,
+           couple=("  Each line is coupled to the next by %s F/m\n// and %s H/m."
+                   % (num(s.xtalk_c), num(s.xtalk_l))) if coupled else "",
+           internal=", ".join(internal), rseg=num(ch["r"]), lseg=num(ch["l"]), cseg=num(ch["c"]),
+           ctx=num(s.c_tx), crx=num(s.c_rx),
+           mutual=("\n  parameter real cmseg = %s;               // to the next line"
+                   "\n  parameter real lmseg = %s;" % (num(ch["cm"]), num(ch["lm"])) if coupled else ""),
+           rterm=num(s.r_term if s.r_term > 0 else 1.0), vterm=num(s.v_term),
+           body="\n".join(body), ends="\n".join(ends))
+
+    out[n + "_tb.vams"] = _testbench(design, own_drv)
+
+
+def _testbench(design, own_drv):
+    s, b = design.spec, design.blocks
+    n, mod, nl = s.name, b["module"], s.lanes
+    ui = _fs(design.ui)
+    half = ui // 2
+    w = s.word
+    lines = channel.lines(s)
+    of_lane = lane_lines(s)
+    late = {line: mod["late"][lane] for lane, line in enumerate(of_lane)}
+    prbs = streams(s)
+    decl, gen, tx, chk, tally = [], [], [], [], []
+    for i, (order, tap, seed) in enumerate(prbs):
+        fs = _fs(late.get(i, 0.0) * design.ui)
+        decl.append("  reg clk_t%d = 1'b0;\n  reg [%d:0] tdata%d = 0;\n  reg [%d:0] lfsr%d = %d'h%x;\n"
+                    "  wire tnext%d;" % (i, w - 1, i, order - 1, i, order, seed, i))
+        gen.append("""  // Line {i}: PRBS{order} (x^{order} + x^{tap} + 1){latenote}.
+  task next_word{i};
+    begin
+      for (i = 0; i < {w}; i = i + 1) begin
+        tdata{i}[i] = lfsr{i}[{om1}] ^ lfsr{i}[{tm1}];
+        lfsr{i} = {{lfsr{i}[{om2}:0], lfsr{i}[{om1}] ^ lfsr{i}[{tm1}]}};
+      end
+    end
+  endtask
+  initial next_word{i};
+  initial begin
+    #({half} + ({fs})) ;
+    forever begin clk_t{i} = 1'b1; #({half}) clk_t{i} = 1'b0; #({ui} - {half}) ; end
+  end
+  always @(posedge clk_t{i}) if (tnext{i}) next_word{i};
+""".format(i=i, order=order, tap=tap, om1=order - 1, om2=order - 2, tm1=tap - 1, w=w, half=half, ui=ui,
+           fs=fs, latenote=(", its data %+d fs from the others'" % fs) if fs else ""))
+        if own_drv:
+            decl.append("  wire d%d;" % i)
+            tx.append("  %s_ser   u_ser%d (.clk(clk_t%d), .tdata(tdata%d), .tnext(tnext%d), .d(d%d));\n"
+                      "  %s_drv%d u_drv%d (.d(d%d), .pad(pad_t%d));" % (n, i, i, i, i, i, n, i, i, i, i))
+        else:
+            tx.append("  %s_tx   u_tx%d (.clk(clk_t%d), .tdata(tdata%d), .tnext(tnext%d), .pad(pad_t%d));"
+                      % (n, i, i, i, i, i))
+    for lane, line in enumerate(of_lane):
+        order, tap, _ = prbs[line]
+        decl.append("  reg [%d:0] chk%d = 0;\n  integer nerr%d = 0, ndub%d = 0, nones%d = 0;"
+                    % (order - 1, lane, lane, lane, lane))
+        chk.append("""    if (seen > `PGRIN_SETTLE) begin
+      if (bitv[{lane}] !== (chk{lane}[{om1}] ^ chk{lane}[{tm1}])) nerr{lane} = nerr{lane} + 1;
+      if (dub[{lane}] === 1'b1) ndub{lane} = ndub{lane} + 1;
+      if (bitv[{lane}] === 1'b1) nones{lane} = nones{lane} + 1;
+    end
+    chk{lane} = {{chk{lane}[{om2}:0], bitv[{lane}]}};""".format(lane=lane, om1=order - 1, om2=order - 2, tm1=tap - 1))
+        tally.append("""      $display("PGRIN lane=%0d bits=%0d errors=%0d dubious=%0d ones=%0d", {lane}, nbits, nerr{lane}, ndub{lane}, nones{lane});
+      if (!(nerr{lane} == 0 && 3 * nones{lane} > nbits && 3 * nones{lane} < 2 * nbits)) bad = bad + 1;
+      nerr = nerr + nerr{lane}; ndub = ndub + ndub{lane}; nones = nones + nones{lane};""".format(lane=lane))
+    tpads = ", ".join("pad_t%d" % i for i in range(lines))
+    rpads = ", ".join("pad_r%d" % i for i in range(lines))
+    chan_ports = ", ".join([".a%d(pad_t%d)" % (i, i) for i in range(lines)]
+                           + [".b%d(pad_r%d)" % (i, i) for i in range(lines)])
+    rx_pads = ", ".join(".pad%d(pad_r%d)" % (lane, line) for lane, line in enumerate(of_lane))
+    return _header(design, (n + "_tb", "module testbench"), "Testbench") + """`timescale 1fs/1fs
+
+// {lines} PRBS stream{pl} through the channel and the {nl}-lane {n}_rx, each lane
+// checked against itself.  Plusargs are not used: the defines below set the run.
+//   PGRIN_SKEW_FS   receiver clock offset from the transmitters', fs
+//   PGRIN_COARSE    receiver coarse tick (the generator's value by default)
+//   PGRIN_NSYM      symbols to send
+//   PGRIN_SETTLE    symbols before errors count
+//   PGRIN_HOLD      defined: the alignment loops stay where they start
+`ifndef PGRIN_SKEW_FS
+ `define PGRIN_SKEW_FS 0
+`endif
+`ifndef PGRIN_COARSE
+ `define PGRIN_COARSE {coarse}
+`endif
+`ifndef PGRIN_NSYM
+ `define PGRIN_NSYM 600
+`endif
+`ifndef PGRIN_SETTLE
+ `define PGRIN_SETTLE 100
+`endif
+
+module {n}_tb;
+  reg clk_rx = 1'b0, init_r = 1'b1, sync_en = 1'b0;
+  wire init;
+  assign init = init_r;                       // a wire: it goes to several analog blocks
+{decl}
+  wire bclk;
+  wire [{nm1}:0] bitv, dub, rvalid;
+  wire [{bm1}:0] rdata, rdub;
+  wire [7:0] coarse = `PGRIN_COARSE;
+`ifdef __VAMS_ENABLE__
+  electrical {tpads}, {rpads}, vph, vgn;
+`else
+  wire {tpads}, {rpads}, vph, vgn;
+`endif
+  integer i;
+  integer nbits = 0, nerr = 0, ndub = 0, nones = 0, seen = 0, bad = 0;
+
+{tx}
+  {n}_chan u_chan ({chan_ports});
+  {n}_rx   u_rx   ({rx_pads}, .clk(clk_rx), .init(init), .sync_en(sync_en), .coarse(coarse),
+      .bitv(bitv), .bclk(bclk), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),
+      .vph(vph), .vgn(vgn));
+
+{gen}
+  initial begin
+    #({half} + `PGRIN_SKEW_FS) ;
+    forever begin clk_rx = 1'b1; #({half}) clk_rx = 1'b0; #({ui} - {half}) ; end
+  end
+  initial begin
+    #(6 * {ui}) init_r = 1'b0;
+`ifndef PGRIN_HOLD
+    #(6 * {ui}) sync_en = 1'b1;
+`endif
+  end
+  // A receiver that has stopped producing bits must not hold the run open.
+  initial begin
+    #((`PGRIN_NSYM + 40) * {ui}) ;
+    $display("PGRIN TIMEOUT after %0d of %0d symbols", seen, `PGRIN_NSYM);
+    $display("PGRIN FAIL");
+    $finish;
+  end
+
+  // Each stream checks itself: a bit is the XOR of two earlier ones.  A stuck
+  // output satisfies that too, so the ones must be about half the bits.
+  always @(negedge bclk) if (init === 1'b0) begin
+    seen = seen + 1;
+    if (seen > `PGRIN_SETTLE) nbits = nbits + 1;
+{chk}
+    if (seen == `PGRIN_NSYM) begin
+{tally}
+      $display("PGRIN bits=%0d errors=%0d dubious=%0d ones=%0d", {nl} * nbits, nerr, ndub, nones);
+      if (bad == 0 && nbits > 0) $display("PGRIN PASS");
+      else $display("PGRIN FAIL");
+      $finish;
+    end
+  end
+endmodule
+""".format(n=n, nl=nl, lines=lines, pl="" if lines == 1 else "s", coarse=b["tgen"]["coarse"],
+           decl="\n".join(decl), nm1=nl - 1, bm1=nl * w - 1, tpads=tpads, rpads=rpads,
+           tx="\n".join(tx), chan_ports=chan_ports, rx_pads=rx_pads, gen="\n".join(gen),
+           half=half, ui=ui, chk="\n".join(chk), tally="\n".join(tally))

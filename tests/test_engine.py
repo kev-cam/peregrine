@@ -12,7 +12,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from peregrine import channel, engine
+from peregrine import channel, engine, lanes
 from peregrine.spec import LinkSpec, parse_si
 
 
@@ -67,29 +67,35 @@ class TestChannel(unittest.TestCase):
         self.assertAlmostEqual(abs(h0), 1.0, places=9)
 
 
-def nodal(spec, f):
-    """V(the lane's far pad) for a volt on its own driver and on a neighbour's:
-    the three coupled ladders solved node by node at one frequency."""
+def nodal(spec, f, lane=None):
+    """V(a line's far pad) for a volt on each line's driver in turn: the
+    coupled ladders solved node by node at one frequency.  With no `lane`,
+    the three-line case: (own, one neighbour, the other)."""
+    m = channel.lines(spec)
     n, r, l, c = channel.segment_values(spec)
     cm, lm = spec.xtalk_c * spec.length / n, spec.xtalk_l * spec.length / n
     s = 2j * np.pi * f
-    adj = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]], float)
-    cap = c * np.eye(3) - cm * adj
-    yser = np.linalg.inv(r * np.eye(3) + s * (l * np.eye(3) + lm * adj))
-    y = np.zeros((3 * (n + 1), 3 * (n + 1)), complex)
-    src = np.zeros((3 * (n + 1), 3), complex)
-    for i in range(3):
+    adj = np.zeros((m, m))
+    for i in range(m - 1):
+        adj[i, i + 1] = adj[i + 1, i] = 1.0
+    cap = c * np.eye(m) - cm * adj
+    yser = np.linalg.inv(r * np.eye(m) + s * (l * np.eye(m) + lm * adj))
+    y = np.zeros((m * (n + 1), m * (n + 1)), complex)
+    src = np.zeros((m * (n + 1), m), complex)
+    for i in range(m):
         y[i, i] += 1.0 / spec.r_tx + s * spec.c_tx
         src[i, i] = 1.0 / spec.r_tx
-        y[3 * n + i, 3 * n + i] += s * spec.c_rx + (1.0 / spec.r_term if spec.r_term > 0 else 0.0)
+        y[m * n + i, m * n + i] += s * spec.c_rx + (1.0 / spec.r_term if spec.r_term > 0 else 0.0)
     for k in range(n):
-        near, far = slice(3 * k, 3 * k + 3), slice(3 * k + 3, 3 * k + 6)
+        near, far = slice(m * k, m * k + m), slice(m * k + m, m * k + 2 * m)
         y[near, near] += s * cap / 2 + yser
         y[far, far] += s * cap / 2 + yser
         y[near, far] -= yser
         y[far, near] -= yser
     v = np.linalg.solve(y, src)
-    return v[3 * n + 1, 1], v[3 * n + 1, 0], v[3 * n + 1, 2]
+    if lane is None:
+        return v[m * n + 1, 1], v[m * n + 1, 0], v[m * n + 1, 2]
+    return v[m * n + lane]
 
 
 class TestNeighbours(unittest.TestCase):
@@ -100,21 +106,48 @@ class TestNeighbours(unittest.TestCase):
                    dict(channel="ucie-s", xtalk_c=2.4e-11, xtalk_l=0.0),
                    dict(channel="organic", xtalk_c=0.0, xtalk_l=9e-8)):
             s = LinkSpec(**kw).resolved()
-            self.assertEqual(channel.lanes(s), 3)
+            self.assertEqual(channel.lines(s), 3)
             for f in (1e8, 3e9, 8e9, 21e9):
-                thru, xt = channel.responses(s, np.array([f]))
+                thru, xts = channel.responses(s, np.array([f]))
                 want_thru, want_xt, other = nodal(s, f)
+                self.assertEqual(len(xts), 2)
                 self.assertLess(abs(thru[0] - want_thru), 1e-9, (kw, f))
-                self.assertLess(abs(xt[0] - want_xt), 1e-9, (kw, f))
+                self.assertLess(abs(xts[0][0] - want_xt), 1e-9, (kw, f))
+                self.assertLess(abs(xts[1][0] - other), 1e-9, (kw, f))
                 self.assertLess(abs(want_xt - other), 1e-9)       # either neighbour alike
                 self.assertGreater(abs(want_xt), 1e-4)
+
+    def test_a_row_of_lanes_comes_apart_into_modes(self):
+        # A module's lanes are a row of lines, each coupled to the next.
+        s = LinkSpec(channel="ucie-a", lanes=5, xtalk_c=3e-11, xtalk_l=3e-8).resolved()
+        self.assertEqual(channel.lines(s), 5)
+        self.assertEqual(channel.design_lane(s), 2)
+        self.assertEqual(channel.aggressors(s, 2), [1, 3, 0, 4])
+        self.assertEqual(channel.aggressors(s, 0), [1, 2, 3])
+        for lane in (0, 2, 4):
+            for f in (3e9, 8e9, 21e9):
+                thru, xts = channel.responses(s, np.array([f]), lane)
+                want = nodal(s, f, lane)
+                self.assertLess(abs(thru[0] - want[lane]), 1e-9, (lane, f))
+                for j, xt in zip(channel.aggressors(s, lane), xts):
+                    self.assertLess(abs(xt[0] - want[j]), 1e-9, (lane, j, f))
+        # The lane next door couples most, the one beyond it far less.
+        _, xts = channel.responses(s, np.array([8e9]), 2)
+        self.assertGreater(abs(xts[0][0]), 5 * abs(xts[2][0]))
+        # Lanes that are not coupled are each the one line.
+        plain = LinkSpec(channel="ucie-a", lanes=5).resolved()
+        self.assertEqual(channel.lines(plain), 5)
+        self.assertEqual(channel.aggressors(plain, 2), [])
+        one = LinkSpec(channel="ucie-a").resolved()
+        f = np.linspace(1e8, 3e10, 5)
+        self.assertLess(np.abs(channel.responses(plain, f, 4)[0] - channel.responses(one, f)[0]).max(), 1e-12)
 
     def test_no_coupling_is_the_one_line(self):
         s = LinkSpec(channel="ucie-a").resolved()
         self.assertEqual((s.xtalk_c, s.xtalk_l), (0.0, 0.0))
-        self.assertEqual(channel.lanes(s), 1)
-        p, x, dt = channel.symbol_responses(s, 128, 1e-12)
-        self.assertIsNone(x)
+        self.assertEqual(channel.lines(s), 1)
+        p, xs, dt = channel.symbol_responses(s, 128, 1e-12)
+        self.assertEqual(xs, [])
         self.assertIsNone(channel.vtf(s)["xtalk_nyq"])
         # A whisper of coupling leaves the lane's own response where it was.
         near = LinkSpec(channel="ucie-a", xtalk_c=1e-18).resolved()
@@ -141,7 +174,8 @@ class TestNeighbours(unittest.TestCase):
 
     def test_crosstalk_carries_no_dc(self):
         s = LinkSpec(channel="ucie-a", xtalk_db=-23.0).resolved()
-        p, x, dt = channel.symbol_responses(s, 128, 1e-12)
+        p, (x, x2), dt = channel.symbol_responses(s, 128, 1e-12)
+        self.assertLess(np.abs(x - x2).max(), 1e-12)
         self.assertGreater(np.abs(x).max(), 0.01 * np.abs(p).max())
         self.assertLess(abs(x.sum()), 1e-4 * abs(p.sum()))
         self.assertAlmostEqual(channel.vtf(s)["loss_dc"], 0.0, places=6)
@@ -201,7 +235,7 @@ class TestDesignWithNeighbours(unittest.TestCase):
         used = engine._used_templates(d, d.levels)
         margin, _, _, xt = engine._margins(ev, d, used)
         rows, _ = ev.rows()
-        w, osr, x = d.weights, d.osr, d.xpulse
+        w, osr, x = d.weights, d.osr, d.xpulses[0]
         worst = int(np.argmax(xt))
         ctx, sym = int(ev.prev[worst]), int(ev.cur[worst])
         dif = used[(ctx, sym)] - used[(ctx, 1 - sym)]
@@ -271,6 +305,161 @@ class TestDesignWithNeighbours(unittest.TestCase):
         self.assertFalse(r["meets_ber"])
         self.assertEqual(r["timing_tolerance"], dict(early=0.0, late=0.0))
         self.assertEqual(r["gain_tolerance"], dict(low=0.0, high=0.0))
+
+
+class TestModule(unittest.TestCase):
+    """Lanes on one alignment, and matchers with errors of their own."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.spec = dict(channel="ucie-a", xtalk_db=-23.0)
+        cls.one = cls.module(lanes=1)
+
+    @staticmethod
+    def module(**kw):
+        """(design, Module) for the test channel; errors come from the tests."""
+        d = engine.design_link(LinkSpec(**{**TestModule.spec, **kw}))
+        r, s = d.report, d.spec
+        k_d = d.blocks["vcdl"]["k_d"]
+        z_range = tuple((f * s.vdd - d.blocks["sync"]["vph0"]) * k_d for f in (0.12, 0.88))
+        tau_idx, lock = int(round(d.tau / d.dt)), int(round(r["lock_offset"] / d.dt))
+        return d, lanes.Module(d, d.levels, tau_idx, lock, r["gain_lock"], d.blocks["dint"]["k_int"], z_range)
+
+    def test_without_errors_the_loops_settle_where_designed(self):
+        d, mod = self.one
+        res = mod.run(mod.none())
+        self.assertTrue(res["locked"].all())
+        self.assertLess(abs(res["z"][0]), 1.0)                    # samples: under 1% of a symbol
+        self.assertAlmostEqual(res["gain"][0] / d.report["gain_lock"], 1.0, places=2)
+        # The lane is what the design says of a lane alone.
+        alone = engine.design_link(LinkSpec(**self.spec)).report
+        self.assertLess(abs(res["q"][0] / alone["q_min"] - 1.0), 0.02)
+        self.assertLessEqual(res["ber"][0], 1e-15)
+
+    def test_margins_are_those_of_the_matchers_read_with_their_errors(self):
+        # At a tabulated position: the decision worked out from the engine's
+        # own mismatches, with each matcher's gain error and offset put on.
+        d, mod = self.one
+        s, r = d.spec, d.report
+        k_int = d.blocks["dint"]["k_int"]
+        ev = engine._Eval(d, int(round(d.tau / d.dt)))
+        lock = int(round(r["lock_offset"] / d.dt))
+        err = mod.none()
+        err["off"][0] = [4e-3, -6e-3, 5e-3, -3e-3]
+        err["gam"][0] = [0.03, -0.02, 0.04, -0.05]
+        z, gain = 6.0, 1.03
+        want = np.inf
+        for sign in (+1, -1):
+            g = gain * (1 + sign * s.gain_dither)
+            used = engine._used_templates(d, d.levels, g)
+            _, sigma, dd, xt = engine._margins(ev, d, used, lock + int(z))
+            idx = np.arange(len(dd))
+            right, wrong = 2 * ev.prev + ev.cur, 2 * ev.prev + 1 - ev.cur
+            read = lambda m_, sym: (1 + err["gam"][0][m_]) * k_int * dd[idx, sym] + err["off"][0][m_]
+            margin = read(wrong, 1 - ev.cur) - read(right, ev.cur) - k_int * xt
+            want = min(want, float((margin / (k_int * sigma)).min()))
+        got, _ = mod.margins(err, np.array([z]), np.array([gain]))
+        self.assertAlmostEqual(got[0] / want, 1.0, places=6)
+
+    def test_an_offset_between_the_edge_matchers_moves_the_timing(self):
+        d, mod = self.one
+        r = d.report
+        k_int = d.blocks["dint"]["k_int"]
+        base = mod.run(mod.none())
+        err = mod.none()
+        err["off"][0][2] = 2e-3                                  # the falling-edge matcher (10)
+        res = mod.run(err)
+        # The detector reads the offset as a timing error and the loop moves
+        # the window until the two cancel: offset / (k_int * detector slope).
+        want = -(2e-3 / k_int) / r["k_pd"] / d.dt
+        self.assertGreater(want, 2.0)
+        self.assertAlmostEqual((res["z"][0] - base["z"][0]) / want, 1.0, delta=0.08)
+        self.assertAlmostEqual(res["moved"][0], res["z"][0] - base["z"][0], places=9)
+        # The same offset on both edge matchers moves nothing: only their difference counts.
+        err["off"][0][1] = 2e-3
+        both = mod.run(err)
+        self.assertAlmostEqual(both["z"][0], base["z"][0], places=6)
+        # The gain loop compares a matcher with itself: offsets drop out of it.
+        self.assertAlmostEqual(both["gain"][0], base["gain"][0], places=9)
+
+    def test_a_lane_follows_its_own_swing_with_its_own_loop(self):
+        d, mod = self.one
+        err = mod.none()
+        err["swing"][0] = 1.10
+        res = mod.run(err)
+        self.assertAlmostEqual(res["gain"][0] / d.report["gain_lock"], 1.10, places=2)
+        self.assertLess(abs(res["z"][0]), 1.0)
+
+    def test_one_alignment_settles_between_its_lanes(self):
+        d, mod = self.module(lanes=4, lane_skew=0.07)
+        osr = d.osr
+        err = mod.none()
+        err["late"] = np.array([0.07, 0.07, 0.07, -0.07])
+        shared, own = mod.run(err, shared=True), mod.run(err, shared=False)
+        # A loop to each lane takes the lane's skew out.
+        self.assertLess(np.abs(own["z"]).max(), 1.0)
+        # One loop settles near the middle of the lanes: each then sits off
+        # it by its own skew less the mean.
+        want = -(err["late"] - err["late"].mean()) * osr
+        self.assertLess(np.abs(shared["z"] - want).max(), 1.5)
+        self.assertLess(shared["q"].min(), own["q"].min())
+        self.assertGreater(shared["q"].min(), 20.0)
+        # Offsets: one loop takes the mean of what each lane would do.
+        err = mod.none()
+        rs = np.random.RandomState(7)
+        err["off"] = rs.normal(0.0, 2e-3, (4, 4))
+        shared, own = mod.run(err, shared=True), mod.run(err, shared=False)
+        self.assertTrue(own["locked"].all())
+        self.assertAlmostEqual(shared["z"][0], own["z"].mean(), delta=0.15 * np.abs(own["z"]).max() + 0.5)
+        self.assertLess(np.abs(shared["z"]).max(), np.abs(own["z"]).max())
+
+    def test_an_end_lane_has_one_neighbour(self):
+        d, mod = self.module(lanes=4)
+        res = mod.run(mod.none())
+        self.assertAlmostEqual(res["q"][0], res["q"][3], places=6)
+        self.assertAlmostEqual(res["q"][1], res["q"][2], places=6)
+        self.assertGreater(res["q"][0], res["q"][1])               # less crosstalk at the ends
+        # Every lane is in the design's margin, not only the one designed on.
+        self.assertLessEqual(d.report["q_min"], min(d.report["module"]["nominal_q"]) + 1e-9)
+
+    def test_more_modules_work_on_one_alignment(self):
+        r = engine.design_link(LinkSpec(lanes=16, lane_skew=0.07, mm_offset=5e-3, mm_gain=0.02,
+                                        mm_trials=120, **self.spec)).report
+        t = r["module"]["trials"]
+        self.assertEqual(t["shared"]["modules_ok"], 1.0)
+        self.assertLess(t["own"]["modules_ok"], 0.8)
+        self.assertGreater(t["own"]["lost_lock"], 0.2)
+        self.assertLess(t["shared"]["lock_rms"], 0.5 * t["own"]["lock_rms"])
+        self.assertGreater(t["shared"]["worst_q_median"], 20.0)
+        self.assertTrue(r["module"]["instance"]["meets_ber"])
+        # With matchers nearly without error every module works either way.
+        small = engine.design_link(LinkSpec(lanes=16, lane_skew=0.07, mm_offset=1e-4, mm_trials=40,
+                                            **self.spec)).report["module"]["trials"]
+        self.assertEqual((small["shared"]["modules_ok"], small["own"]["modules_ok"]), (1.0, 1.0))
+
+    def test_the_module_written_out_depends_on_the_seed_alone(self):
+        kw = dict(lanes=3, lane_skew=0.07, mm_offset=3e-3, mm_gain=0.02, mm_swing=0.03, **self.spec)
+        a = engine.design_link(LinkSpec(mm_trials=5, **kw)).blocks["module"]
+        b = engine.design_link(LinkSpec(mm_trials=40, **kw)).blocks["module"]
+        c = engine.design_link(LinkSpec(mm_trials=5, mm_seed=2, **kw)).blocks["module"]
+        for key in ("off", "gam", "swing", "late"):
+            self.assertEqual(a[key], b[key], key)
+            self.assertNotEqual(a[key], c[key], key)
+        self.assertEqual(a["lock_shift"], b["lock_shift"])
+        self.assertEqual(np.shape(a["off"]), (3, 4))
+        self.assertEqual(sorted(set(abs(v) for v in a["late"])), [0.07])
+        # The draw itself, from the generator whose stream does not change.
+        rs = np.random.RandomState(1)
+        self.assertAlmostEqual(a["off"][0][0], rs.normal(0.0, 1.0) * 3e-3, places=15)
+
+    def test_a_lane_alone_is_not_a_module(self):
+        r = engine.design_link(LinkSpec(**self.spec))
+        self.assertIsNone(r.report["module"])
+        self.assertNotIn("module", r.blocks)
+        for kw in (dict(lanes=0), dict(lanes=200), dict(mm_offset=-1e-3), dict(mm_gain=0.3),
+                   dict(mm_trials=0)):
+            with self.assertRaises(ValueError, msg=kw):
+                LinkSpec(**kw).resolved()
 
 
 class TestDesign(unittest.TestCase):
