@@ -115,8 +115,64 @@ class TestOtherLinksOnVamos(unittest.TestCase):
     def test_terminated_organic_channel(self):
         self.check_spec(name="saker", channel="organic")
 
+    def test_ucie_standard_package_terminated_to_ground(self):
+        self.check_spec(name="lugger", channel="ucie-s", rate=8e9)
+
     def test_32g(self):
         self.check_spec(name="lanner", rate=32e9)
+
+
+@unittest.skipUnless(find_vamos(), "vamos not found")
+class TestNeighbouringLanesOnVamos(unittest.TestCase):
+    """A lane of a UCIe advanced-package link with the neighbour on each side
+    driven: crosstalk at the most that class of channel may have."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.ip = os.path.join(cls.tmp, "harrier")
+        cls.design = engine.design_link(LinkSpec(name="harrier", channel="ucie-a", xtalk_db=-23.0))
+        write_all(cls.design, cls.ip)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_check(self, **kw):
+        res = check(self.ip, **kw)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual(res["errors"], 0)
+        # The crosstalk the engine took off the margin is the crosstalk on
+        # the simulated line: what is left over is a fraction of it.
+        self.assertGreater(res["xtalk_rms"], 0.02 * self.design.spec.swing)
+        self.assertLess(res["line_rms"], 0.2 * res["xtalk_rms"])
+        return res
+
+    def test_the_lane_recovers_its_data_beside_its_neighbours(self):
+        res = self.run_check()
+        self.assertEqual(res["dubious"], 0)
+
+    def test_neighbours_whose_edges_sit_off_the_lane_s(self):
+        ui = self.design.ui
+        for xskew in (0.1 * ui, -0.1 * ui):
+            self.run_check(xskew=xskew)
+
+    def test_a_lane_held_off_its_alignment(self):
+        # Lanes of a module may sit 0.07 UI from one another; with the loops
+        # held, as in a lane aligned by another's, that offset stays in.
+        ui, b = self.design.ui, self.design.blocks
+        for skew in (0.07 * ui, -0.07 * ui):
+            res = self.run_check(skew=skew, hold=True)
+            self.assertLess(abs(res["vph"] - b["sync"]["vph0"]), 1e-3)
+            self.assertEqual(res["dubious"], 0)
+
+    def test_a_lane_without_neighbours_has_no_neighbour_clock(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        write_all(engine.design_link(LinkSpec(name="kestrel")), tmp)
+        with self.assertRaises(ValueError):
+            check(tmp, xskew=1e-12)
 
 
 if __name__ == "__main__":

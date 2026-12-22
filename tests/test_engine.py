@@ -67,6 +67,212 @@ class TestChannel(unittest.TestCase):
         self.assertAlmostEqual(abs(h0), 1.0, places=9)
 
 
+def nodal(spec, f):
+    """V(the lane's far pad) for a volt on its own driver and on a neighbour's:
+    the three coupled ladders solved node by node at one frequency."""
+    n, r, l, c = channel.segment_values(spec)
+    cm, lm = spec.xtalk_c * spec.length / n, spec.xtalk_l * spec.length / n
+    s = 2j * np.pi * f
+    adj = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]], float)
+    cap = c * np.eye(3) - cm * adj
+    yser = np.linalg.inv(r * np.eye(3) + s * (l * np.eye(3) + lm * adj))
+    y = np.zeros((3 * (n + 1), 3 * (n + 1)), complex)
+    src = np.zeros((3 * (n + 1), 3), complex)
+    for i in range(3):
+        y[i, i] += 1.0 / spec.r_tx + s * spec.c_tx
+        src[i, i] = 1.0 / spec.r_tx
+        y[3 * n + i, 3 * n + i] += s * spec.c_rx + (1.0 / spec.r_term if spec.r_term > 0 else 0.0)
+    for k in range(n):
+        near, far = slice(3 * k, 3 * k + 3), slice(3 * k + 3, 3 * k + 6)
+        y[near, near] += s * cap / 2 + yser
+        y[far, far] += s * cap / 2 + yser
+        y[near, far] -= yser
+        y[far, near] -= yser
+    v = np.linalg.solve(y, src)
+    return v[3 * n + 1, 1], v[3 * n + 1, 0], v[3 * n + 1, 2]
+
+
+class TestNeighbours(unittest.TestCase):
+    def test_three_lanes_come_apart_into_modes(self):
+        # The responses are worked out mode by mode; the whole circuit,
+        # solved node by node, must give the same.
+        for kw in (dict(channel="ucie-a", xtalk_c=3e-11, xtalk_l=3e-8),
+                   dict(channel="ucie-s", xtalk_c=2.4e-11, xtalk_l=0.0),
+                   dict(channel="organic", xtalk_c=0.0, xtalk_l=9e-8)):
+            s = LinkSpec(**kw).resolved()
+            self.assertEqual(channel.lanes(s), 3)
+            for f in (1e8, 3e9, 8e9, 21e9):
+                thru, xt = channel.responses(s, np.array([f]))
+                want_thru, want_xt, other = nodal(s, f)
+                self.assertLess(abs(thru[0] - want_thru), 1e-9, (kw, f))
+                self.assertLess(abs(xt[0] - want_xt), 1e-9, (kw, f))
+                self.assertLess(abs(want_xt - other), 1e-9)       # either neighbour alike
+                self.assertGreater(abs(want_xt), 1e-4)
+
+    def test_no_coupling_is_the_one_line(self):
+        s = LinkSpec(channel="ucie-a").resolved()
+        self.assertEqual((s.xtalk_c, s.xtalk_l), (0.0, 0.0))
+        self.assertEqual(channel.lanes(s), 1)
+        p, x, dt = channel.symbol_responses(s, 128, 1e-12)
+        self.assertIsNone(x)
+        self.assertIsNone(channel.vtf(s)["xtalk_nyq"])
+        # A whisper of coupling leaves the lane's own response where it was.
+        near = LinkSpec(channel="ucie-a", xtalk_c=1e-18).resolved()
+        f = np.linspace(1e8, 3e10, 7)
+        self.assertLess(np.abs(channel.responses(near, f)[0] - channel.responses(s, f)[0]).max(), 1e-6)
+
+    def test_a_crosstalk_level_gives_the_coupling(self):
+        for ch, db in (("ucie-a", -23.0), ("ucie-a", -30.0), ("ucie-s", -25.0)):
+            s = LinkSpec(channel=ch, xtalk_db=db).resolved()
+            self.assertAlmostEqual(channel.vtf(s)["xtalk_nyq"], db, places=6)
+            # the same share of the capacitance and of the inductance
+            self.assertAlmostEqual(s.xtalk_c / s.c_per_m, s.xtalk_l / s.l_per_m, places=12)
+        weak, strong = (LinkSpec(channel="ucie-a", xtalk_db=db).resolved().xtalk_c for db in (-30.0, -23.0))
+        self.assertGreater(strong, weak)
+        with self.assertRaises(ValueError):
+            LinkSpec(channel="ucie-a", xtalk_db=3.0).resolved()
+        # A coupling given stands, whatever level is named beside it.
+        s = LinkSpec(channel="ucie-a", xtalk_db=-23.0, xtalk_c=1e-11, xtalk_l=0.0).resolved()
+        self.assertEqual((s.xtalk_c, s.xtalk_l), (1e-11, 0.0))
+        for kw in (dict(xtalk_c=0.8e-10), dict(xtalk_l=2e-7), dict(xtalk_c=-1e-12),
+                   dict(xtalk_skew=0.7), dict(lane_skew=0.4)):
+            with self.assertRaises(ValueError, msg=kw):
+                LinkSpec(**kw).resolved()
+
+    def test_crosstalk_carries_no_dc(self):
+        s = LinkSpec(channel="ucie-a", xtalk_db=-23.0).resolved()
+        p, x, dt = channel.symbol_responses(s, 128, 1e-12)
+        self.assertGreater(np.abs(x).max(), 0.01 * np.abs(p).max())
+        self.assertLess(abs(x.sum()), 1e-4 * abs(p.sum()))
+        self.assertAlmostEqual(channel.vtf(s)["loss_dc"], 0.0, places=6)
+
+    def test_termination_to_ground_rests_below_mid_swing(self):
+        s = LinkSpec(channel="ucie-s").resolved()
+        self.assertEqual(s.v_term, 0.0)
+        g = channel.dc_gain(s)
+        self.assertAlmostEqual(channel.rest_level(s), 0.5 * s.swing * g, places=12)
+        self.assertAlmostEqual(channel.vtf(s)["loss_dc"], 20.0 * math.log10(g), places=4)
+        mid = LinkSpec(channel="organic").resolved()
+        self.assertEqual(mid.v_term, 0.5 * mid.swing)
+        self.assertAlmostEqual(channel.rest_level(mid), 0.5 * mid.swing, places=12)
+        self.assertEqual(channel.rest_level(LinkSpec().resolved()), 0.2)
+        # A held level dissipates swing^2 / R into ground half the time, and
+        # (swing/2)^2 / R into mid-swing all the time: twice as much.
+        e_gnd = channel.line_energy_per_bit(s)
+        e_mid = channel.line_energy_per_bit(LinkSpec(channel="ucie-s", v_term=0.2).resolved())
+        r_total = s.r_tx + s.r_per_m * s.length + s.r_term
+        self.assertAlmostEqual((e_gnd - e_mid) / (0.25 * s.swing ** 2 / r_total / s.rate), 1.0, places=9)
+
+    def test_the_ucie_scenarios_are_channels_ucie_allows(self):
+        # Voltage transfer at Nyquist: at least -3 dB to 16 Gb/s and -5 dB
+        # above on the advanced package; on the standard package with the
+        # receiver terminated at least -4.5 dB at DC and -7.5 dB at Nyquist.
+        for rate in (4e9, 8e9, 12e9, 16e9, 24e9, 32e9):
+            v = channel.vtf(LinkSpec(channel="ucie-a", rate=rate).resolved())
+            self.assertGreater(v["loss_nyq"], -3.0 if rate <= 16e9 else -5.0, rate)
+            v = channel.vtf(LinkSpec(channel="ucie-s", rate=rate).resolved())
+            self.assertGreater(v["loss_dc"], -4.5, rate)
+            self.assertGreater(v["loss_nyq"], -7.5, rate)
+
+
+class TestDesignWithNeighbours(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.quiet = engine.design_link(LinkSpec(channel="ucie-a"))
+        cls.d = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0))
+
+    def test_crosstalk_comes_off_the_margin(self):
+        r, q = self.d.report, self.quiet.report
+        self.assertLess(r["q_min"], q["q_min"])
+        self.assertLess(r["v_margin_min"], q["v_margin_min"])
+        self.assertGreater(r["xtalk"]["v_worst"], 0.02 * r["v_margin_min"])
+        # With the neighbours quiet the lane is about what it is without them.
+        self.assertLess(abs(r["xtalk"]["q_quiet"] / q["q_min"] - 1.0), 0.05)
+        self.assertIsNone(q["xtalk"])
+        more = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-13.0)).report
+        self.assertLess(more["q_min"], r["q_min"])
+        self.assertTrue(more["meets_ber"])
+
+    def test_the_bound_is_reached_by_the_worst_neighbour_data(self):
+        # Fixed neighbour timing, so that one data pattern is the worst.
+        d = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0, xtalk_skew=0.0))
+        tau_idx = int(round(d.tau / d.dt))
+        ev = engine._Eval(d, tau_idx)
+        used = engine._used_templates(d, d.levels)
+        margin, _, _, xt = engine._margins(ev, d, used)
+        rows, _ = ev.rows()
+        w, osr, x = d.weights, d.osr, d.xpulse
+        worst = int(np.argmax(xt))
+        ctx, sym = int(ev.prev[worst]), int(ev.cur[worst])
+        dif = used[(ctx, sym)] - used[(ctx, 1 - sym)]
+        # Each neighbour symbol takes the sign that lowers the margin.
+        wave = np.zeros(osr)
+        for j in range(-3, len(x) // osr + 2):
+            idx = tau_idx + j * osr + np.arange(osr)
+            ok = (idx >= 0) & (idx < len(x))
+            seg = np.where(ok, x[np.clip(idx, 0, len(x) - 1)], 0.0)
+            wave -= np.sign((w * dif * seg).sum()) * seg
+        line = rows[worst] + 2.0 * wave                    # both neighbours alike
+        mism = lambda s_: (w * (line - used[(ctx, s_)]) ** 2).sum() * d.dt
+        self.assertGreater(xt[worst], 0.05 * margin[worst])
+        self.assertAlmostEqual((mism(1 - sym) - mism(sym)) / (margin[worst] - xt[worst]), 1.0, places=9)
+        # Any other data leaves more.
+        rng = np.random.default_rng(3)
+        for _ in range(20):
+            wave = np.zeros(osr)
+            for j in range(-3, len(x) // osr + 2):
+                idx = tau_idx + j * osr + np.arange(osr)
+                ok = (idx >= 0) & (idx < len(x))
+                wave += rng.choice([-1.0, 1.0]) * np.where(ok, x[np.clip(idx, 0, len(x) - 1)], 0.0)
+            line = rows[worst] + 2.0 * wave
+            self.assertGreaterEqual(mism(1 - sym) - mism(sym), (margin[worst] - xt[worst]) * (1 - 1e-9))
+
+    def test_neighbours_whose_edges_may_move_cost_no_less(self):
+        still = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0, xtalk_skew=0.0)).report
+        moving = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0, xtalk_skew=0.5)).report
+        self.assertGreaterEqual(self.d.report["xtalk"]["v_worst"], still["xtalk"]["v_worst"] * (1 - 1e-9))
+        self.assertGreaterEqual(moving["xtalk"]["v_worst"], self.d.report["xtalk"]["v_worst"] * (1 - 1e-9))
+
+    def test_lane_skew_is_in_the_margin(self):
+        shared = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0, lane_skew=0.07)).report
+        self.assertLess(shared["q_min"], self.d.report["q_min"])
+        self.assertTrue(shared["meets_ber"])
+        # The lock point and the templates are the lane's own, skew or not.
+        self.assertEqual(shared["lock_offset"], self.d.report["lock_offset"])
+
+    def test_how_far_off_a_lane_may_be(self):
+        # Noise enough for the target to be lost well inside half a symbol.
+        d = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0, noise_slow=15e-3))
+        r, s = d.report, d.spec
+        self.assertTrue(r["meets_ber"])
+        ev = engine._Eval(d, int(round(d.tau / d.dt)))
+        lock = int(round(r["lock_offset"] / d.dt))
+
+        def ber(shift, scale=1.0):
+            return max(engine._figure(ev, d, engine._used_templates(
+                d, d.levels, r["gain_lock"] * scale * (1 + sign * s.gain_dither)), lock + shift)[1]
+                for sign in (+1, -1))
+
+        for key, sign in (("early", -1), ("late", +1)):
+            k = int(round(r["timing_tolerance"][key] / d.dt))
+            self.assertGreater(k, d.osr // 20, key)
+            self.assertLess(k, d.osr // 2, key)
+            self.assertLessEqual(ber(sign * k), s.ber, key)
+            self.assertGreater(ber(sign * (k + 1)), s.ber, key)
+        for key, sign in (("low", -1), ("high", +1)):
+            pc = int(round(100 * r["gain_tolerance"][key]))
+            self.assertGreater(pc, 5, key)
+            self.assertLessEqual(ber(0, 1.0 + sign * pc / 100.0), s.ber, key)
+            if pc < 50:
+                self.assertGreater(ber(0, 1.0 + sign * (pc + 1) / 100.0), s.ber, key)
+
+    def test_a_link_that_misses_its_target_may_be_off_by_nothing(self):
+        r = engine.design_link(LinkSpec(channel="ucie-s", rate=40e9)).report
+        self.assertFalse(r["meets_ber"])
+        self.assertEqual(r["timing_tolerance"], dict(early=0.0, late=0.0))
+        self.assertEqual(r["gain_tolerance"], dict(low=0.0, high=0.0))
+
+
 class TestDesign(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

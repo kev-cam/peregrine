@@ -56,8 +56,10 @@ taken from the system clock generator.
 | `falco/falco.md` | the same as a report |
 
 `pgrin gen -h` lists the options. Numbers take SI suffixes (`16G`, `100f`,
-`2m` for 2 mm). Two channel presets exist, `interposer` and `organic`; their
-values are illustrative, worked out from a stated geometry, and each can be
+`2m` for 2 mm). Four channel presets exist. `interposer` and `organic` are
+illustrative, worked out from a stated geometry. `ucie-a` and `ucie-s` put
+the same two lines between the ends UCIe specifies for its advanced and
+standard packages (see "Many lanes" below). Every value of a preset can be
 overridden (`--r-per-m`, `--c-rx`, `--r-term` and so on).
 
 `pgrin` needs Python 3.10 or later with NumPy and SciPy. `pgrin check` and
@@ -81,7 +83,7 @@ only wire blocks together; they declare their analog nets `electrical` under
 |---|---|---|
 | `<name>_ser` | digital | serializer, bit 0 first |
 | `<name>_drv` | analog | line driver: swing, edge time constant, output resistance |
-| `<name>_chan` | analog, testbench | pads, line (a ladder of pi sections) and termination |
+| `<name>_chan` | analog, testbench | pads, line (a ladder of pi sections) and termination; with crosstalk, the neighbouring lane on each side as well |
 | `<name>_pred00`, `01`, `10`, `11` | analog | expected waveform of a symbol after a previous symbol: a set of levels selected in turn by one-hot phases |
 | `<name>_dint` | analog | difference integrator: the mismatch between the line and one expected waveform |
 | `<name>_cmp`, `_cmpql`, `_cmpqh` | analog | rank two mismatches; the last two bracket a difference too small to trust |
@@ -229,6 +231,167 @@ Run the tests with `python3 -m unittest discover -s tests`. The end-to-end
 tests are skipped when vamos is not found, the twin tests when `PDK_ROOT` is
 not set, and the comparisons with ngspice when ngspice is not installed.
 
+## Many lanes: a UCIe module
+
+A lane in a module is not alone. Its neighbours couple into it, and the lanes
+are skewed against one another. `pgrin` takes both into the design:
+
+- **Neighbours.** `--xtalk-c` and `--xtalk-l` give the capacitance and the
+  mutual inductance per metre between the lane and the lane on each side. Or
+  `--xtalk-db -23` gives the crosstalk the two are to produce at the Nyquist
+  frequency, and the coupling is worked out from it (the same share of the
+  line's capacitance and of its inductance). The engine takes the
+  neighbours' worst data off the margin: crosstalk is bounded and its worst
+  pattern is common, so it is not counted as noise. Their data edges may sit
+  within `--xtalk-skew` (0.1 UI by default) of the lane's own, and the worst
+  place counts. The testbench then has three lanes: the channel holds the
+  neighbouring lines, and two more transmitters drive them with one PRBS9
+  stream, so that both push the same way at once.
+- **Lane skew.** `--lane-skew 0.07` says the lane may sit 0.07 UI either way
+  from where its alignment puts it, as lanes that share one alignment do.
+  The margin and the BER are then the worst over that range.
+- **How far off a lane may be.** Every design reports the timing offset and
+  the swing error at which its BER estimate reaches the target, each taken
+  alone. `pgrin check --hold --skew 4p` runs the lane with its alignment
+  loops held and its clock moved, as a lane aligned by another's would be.
+- **The channel as UCIe grades one.** The voltage transfer at DC and at the
+  Nyquist frequency, and the neighbours' crosstalk there as a power sum.
+
+### The scenario
+
+`--channel ucie-a` and `--channel ucie-s` set the ends of the link to what
+UCIe specifies for its two package classes. The numbers are from public
+summaries of the specification (the consortium's Hot Chips 2023 tutorial,
+and a Keysight white paper that quotes the tables of revision 3.0), not from
+the specification itself: check them there before relying on them. A link
+generated this way is a study of what such a module asks of this receiver.
+It is not a UCIe PHY.
+
+| | advanced package, `ucie-a` | standard package, `ucie-s` |
+|---|---|---|
+| data lanes in a module | 64 | 16 |
+| bump pitch | 25 to 55 um | 100 to 130 um |
+| reach | 2 mm | 25 mm |
+| pads, transmitter / receiver | 250 / 200 fF | 200 fF (125 fF for 32 Gb/s) |
+| driver | 25 ohm, taken here: UCIe leaves it to the design | 30 ohm |
+| receiver termination | none | 50 ohm to ground |
+| swing | 0.4 V, UCIe's minimum | 0.4 V |
+| voltage transfer at Nyquist, at least | -3 dB to 16 Gb/s, -5 dB at 24 and 32 | -7.5 dB (-6.5 dB at 16 Gb/s), and -4.5 dB at DC |
+| crosstalk at Nyquist, at most | -23 dB to 16 Gb/s, -24 dB above | 3 x the transfer - 11.5 dB |
+| lane-to-lane skew at the receiver | 0.07 UI either way to 16 Gb/s, 0.12 UI above | the same |
+| supply noise, peak to peak | 80 mV at 4 and 8 Gb/s, 50 at 12, 40 at 16, 30 above | the same |
+
+What the runs below take from it:
+
+- The line between those ends is this README's illustrative interposer wire
+  or organic trace. Both are inside UCIe's transfer limits (0 to -2 dB at
+  Nyquist on the advanced package, where -3 to -5 dB is allowed), so the
+  loss is not at its limit.
+- The crosstalk is at its limit, all of it from the two neighbours. UCIe
+  sums 19 aggressors; if 19 equal ones all pushed together they would move a
+  decision as two neighbours 9.8 dB stronger would.
+- The supply noise is counted as slow noise at the receiver, its rms the
+  peak-to-peak value over 15.9. White noise (4 nV/sqrt(Hz)) and jitter (0.01
+  UI rms) are the defaults.
+- UCIe's lane-to-lane skew is given to `--lane-skew`: every lane of a module
+  on one alignment.
+
+### What it gives
+
+Worst margin in sigma, with ideal blocks. A BER of 1e-15 needs 7.9 and 1e-27
+needs 10.9.
+
+Advanced package, 2 mm:
+
+| rate | transfer at Nyquist | lane alone | crosstalk at the limit | and the lane skew | off the margin for crosstalk |
+|---|---|---|---|---|---|
+| 4 Gb/s | 0.0 dB | 33.3 | 29.3 | 22.5 | 10% |
+| 8 Gb/s | 0.0 dB | 36.2 | 32.5 | 27.8 | 9% |
+| 12 Gb/s | +0.1 dB | 55.7 | 50.1 | 40.7 | 10% |
+| 16 Gb/s | +0.3 dB | 65.3 | 58.7 | 47.5 | 11% |
+| 24 Gb/s | +0.3 dB | 62.8 | 58.0 | 35.5 | 8% |
+| 32 Gb/s | -2.0 dB | 46.9 | 42.1 | 26.4 | 13% |
+
+With crosstalk 9.8 dB over the limit (the 19 aggressors all at once) and the
+lane skew, 16 Gb/s keeps 33.8 sigma and 32 Gb/s 14.7.
+
+Standard package, 25 mm, receiver terminated:
+
+| rate | transfer at Nyquist | lane alone | crosstalk at the limit | and the lane skew | off the margin for crosstalk |
+|---|---|---|---|---|---|
+| 4 Gb/s | -4.3 dB | 21.8 | 17.1 | 15.0 | 18% |
+| 8 Gb/s | -4.1 dB | 21.1 | 15.7 | 14.2 | 22% |
+| 12 Gb/s | -4.9 dB | 31.2 | 26.5 | 21.6 | 17% |
+| 16 Gb/s | -4.2 dB | 30.6 | 27.9 | 24.1 | 16% |
+| 24 Gb/s, 125 fF pads | -4.9 dB | 28.3 | 26.0 | 19.0 | 16% |
+| 32 Gb/s, 125 fF pads | -5.7 dB | 11.3 | 10.4 | 8.9 | 18% |
+
+On the long line crosstalk has nulls in frequency, and one falls at the
+Nyquist frequency of 8 Gb/s: no coupling gives the limit there, so that row
+uses the coupling of the 4 Gb/s row. With 200 fF pads 24 Gb/s still keeps
+16.1 sigma, and 32 Gb/s misses the target (5.2): the pads reflect, and
+reflections that arrive more than nine symbols late are counted as noise.
+
+Beside its neighbours, a lane may be 25% to 37% of a symbol from its timing
+lock before the estimate reaches the target on the advanced package, and 16%
+to 28% on the standard package (the least at 32 Gb/s). Its swing may be off
+by 48% or more on the advanced package and by 15% (at 32 Gb/s) to 50% on the
+standard one.
+
+At the low rates the crosstalk limit takes more coupling than lines have: 40%
+of the line's capacitance to each neighbour at 4 Gb/s on the advanced
+package, against 8% at 16 Gb/s. A real module is quieter there.
+
+Simulated on vamos, the lane with both neighbours driven, 450 bits checked in
+each run and none wrong or tagged dubious:
+
+| link | run | simulated line against the engine's |
+|---|---|---|
+| advanced, 16 Gb/s, crosstalk -23 dB | as generated | 1.3 mV rms, with 12 mV rms of crosstalk in it |
+| | neighbours' edges 0.1 UI late, then early | 1.3 mV |
+| | loops held, lane 0.07 UI late, then early | 1.2 mV |
+| advanced, 32 Gb/s, -24 dB | as generated; held 0.12 UI late, then early | 1.3 mV, 12 mV of crosstalk |
+| standard, 16 Gb/s, -24 dB | as generated; held 0.07 UI late, then early | 5 mV, 10 mV of crosstalk |
+| standard, 32 Gb/s, 125 fF pads, -28.5 dB | as generated; held 0.12 UI late | 7 mV, 9 mV of crosstalk |
+
+So the crosstalk the engine takes off the margin is the crosstalk on the
+simulated line. With the neighbours driven the timing loop settles where it
+does without them, and wanders more (0.3% of a symbol in place of 0.1%).
+
+Two things the runs showed about the tool itself:
+
+- The simulation has no noise, so it cannot show the tolerance figures. With
+  its loops held, the 16 Gb/s lane still reads every bit 45% of a symbol
+  off, by then tagging a quarter to a half of them dubious; at 30% it tags
+  none.
+- The longer the line, the further the simulated waveform is from the
+  engine's, with or without neighbours: 1.1 mV rms at 2 mm, 2.2 mV at 10 mm,
+  3.4 to 4.8 mV at 25 mm. A simulator time step four times smaller and three
+  times as many line sections leave it there. The cause has not been found,
+  so the standard-package figures rest on a less well checked line.
+
+### What this says, and what it does not
+
+- **The decision has room.** At UCIe's conditions the least-mismatch decision
+  keeps 40% to 70% of the integrators' range as margin after crosstalk and
+  skew. Crosstalk at UCIe's limit takes about a tenth of the margin on the
+  advanced package and up to a fifth on the standard one.
+- **Lanes need not be aligned one by one.** The skew UCIe allows between the
+  lanes of a module is a fraction of what a lane tolerates. The alignment
+  loops, whose signals the transistor twin showed to be the delicate part
+  (0.1 mV for 1% of a symbol), could then exist once for a module, and need
+  to hold the lanes to a few percent of a symbol, not to a fraction of one
+  percent.
+- **Ideal blocks.** Every figure here leaves out the offsets and mismatch of
+  the matchers, which differ from lane to lane, and the noise of the
+  receiver's own circuits. The margins say what the line leaves for them.
+- **Ticks.** A symbol is divided into 16 ticks: 3.9 ps at 16 Gb/s and 2 ps
+  at 32 Gb/s. With 8 ticks the margins are about the same (27 sigma for 26
+  at 32 Gb/s on the advanced package), and a tick is still 3.9 ps there.
+  Making and distributing those phases to 64 lanes is not designed.
+- **Power and area** of the receiver in a process UCIe is built in are not
+  known. One block exists as transistors, in 130 nm.
+
 ## Design notes
 
 - **Amplitude dither moves the timing lock.** On a ground-referenced line the
@@ -271,7 +434,14 @@ which `pgrin twin` puts in the `twins` directory).
 - Expected waveforms set at run time from a down-sampled capture: here they
   are fixed when the IP is generated.
 - Channel detail: the line is a lumped ladder with constant R, L and C. There
-  is no skin effect, dielectric loss or crosstalk, and no S-parameter input.
+  is no skin effect or dielectric loss, and no S-parameter input. Crosstalk
+  comes from the lane on each side only, coupled along the line; bumps, vias
+  and lanes further away are not modelled.
+- A module of lanes. The IP is still one lane with its own alignment loops.
+  What lanes could share (the tick generator, the alignment) is worked out
+  as a tolerance and tried on one lane with its loops held; a module with
+  shared timing is not generated. Nothing of a UCIe link layer, training,
+  sideband or lane repair exists.
 - The BER estimate covers the noise given in the specification and the
   channel's own interference. It leaves out offsets, mismatch and the noise
   of the receiver's own circuits, which the behavioral blocks do not have.

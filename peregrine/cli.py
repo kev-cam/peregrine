@@ -8,7 +8,7 @@ import os
 import sys
 
 from . import __version__
-from .emit.report import ber_text
+from .emit.report import ber_text, channel_text, tolerance_text, xtalk_text
 from .spec import LinkSpec, CHANNEL_PRESETS, PROCESS_PROFILES, parse_si, eng
 
 # (option, LinkSpec field, unit for parsing, help)
@@ -24,7 +24,18 @@ _NUMBERS = [
     ("--c-tx", "c_tx", "F", "transmitter pad capacitance, e.g. 100f"),
     ("--c-rx", "c_rx", "F", "receiver pad capacitance"),
     ("--r-tx", "r_tx", "ohm", "driver output resistance"),
-    ("--r-term", "r_term", "ohm", "receiver termination to mid-swing; 0 = none"),
+    ("--r-term", "r_term", "ohm", "receiver termination; 0 = none"),
+    ("--v-term", "v_term", "V", "what the termination returns to (default: mid-swing, or the "
+                                "channel's)"),
+    ("--xtalk-c", "xtalk_c", "F", "capacitance per metre to the neighbouring lane on each side"),
+    ("--xtalk-l", "xtalk_l", "H", "mutual inductance per metre with each neighbouring lane"),
+    ("--xtalk-db", "xtalk_db", "", "or: the two neighbours' crosstalk at Nyquist in dB, e.g. -23; "
+                                   "the coupling is worked out from it"),
+    ("--xtalk-skew", "xtalk_skew", "UI", "how far a neighbour's data edges may sit from this "
+                                         "lane's, UI (default 0.1)"),
+    ("--lane-skew", "lane_skew", "UI", "how far the lane may sit from where its alignment puts "
+                                       "it, UI: the skew between lanes that share one alignment "
+                                       "(default 0)"),
     ("--t-edge", "t_edge", "s", "driver edge time constant (default UI/10)"),
     ("--gain-dither", "gain_dither", "", "relative amplitude dither (default 0.04)"),
     ("--sync-tc", "sync_tc", "UI", "alignment loop time constant in symbols (default 150)"),
@@ -69,12 +80,15 @@ def _spec(args):
         v = getattr(args, key)
         if v is not None:
             kw[key] = v
+    if "xtalk_db" in kw and ("xtalk_c" in kw or "xtalk_l" in kw):
+        raise ValueError("give the coupling (--xtalk-c, --xtalk-l) or the crosstalk it is to "
+                         "give (--xtalk-db), not both")
     spec = LinkSpec(**kw)
     if args.name:
         spec.name = args.name
     else:
         rate = eng(spec.rate, "").replace(" ", "").replace(".", "p").lower()
-        spec.name = "%s_nrz_%s" % (args.channel, rate)
+        spec.name = "%s_nrz_%s" % (args.channel.replace("-", "_"), rate)
     return spec
 
 
@@ -82,6 +96,7 @@ def _summary(design):
     s, r = design.spec, design.report
     return "\n".join([
         "%s: %s NRZ over %s of %s" % (s.name, eng(s.rate, "b/s"), eng(s.length, "m"), s.channel),
+        "  channel           " + channel_text(r),
         "  matchers          %d (history %d)" % (r["matchers"], s.history),
         "  window            starts %s after the data edge" % eng(r["tau"], "s"),
         "  worst margin      %s at the integrators, %.1f sigma" % (eng(r["v_margin_min"], "V"), r["q_min"]),
@@ -90,6 +105,8 @@ def _summary(design):
         "  timing lock       %+.2f%% of a symbol from the designed window" % (
             100.0 * r["lock_offset"] / r["ui"]),
         "  amplitude lock    template gain %.3f" % r["gain_lock"],
+    ] + (["  neighbours        " + xtalk_text(r)] if r["xtalk"] else []) + [
+        "  a lane may be off " + tolerance_text(r),
         "  line energy       %s per bit" % eng(r["energy_line"], "J"),
     ] + ["  note: " + n for n in r["notes"]])
 
@@ -151,7 +168,8 @@ def cmd_check(args):
     res = check(args.dir, symbols=args.symbols, settle=args.settle,
                 skew=parse_si(args.skew, "s") if args.skew else 0.0,
                 swing=parse_si(args.swing, "V") if args.swing else None,
-                twins=twins, keep=args.keep)
+                twins=twins, keep=args.keep,
+                xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold)
     print(format_result(res))
     return 0 if res["ok"] else 1
 
@@ -188,6 +206,10 @@ def main(argv=None):
     p.add_argument("--symbols", type=int, default=900, help="symbols to send (default 900)")
     p.add_argument("--settle", type=int, default=450, help="symbols before errors count (default 450)")
     p.add_argument("--skew", help="receiver clock offset, e.g. 3p")
+    p.add_argument("--xskew", help="the neighbouring lanes' clock offset, e.g. 4p")
+    p.add_argument("--hold", action="store_true",
+                   help="leave the alignment loops where they start, as in a lane whose alignment "
+                        "is set by another's: a clock offset then stays in")
     p.add_argument("--swing", help="driver swing in the testbench, e.g. 0.44")
     p.add_argument("--twin", action="append", metavar="BLOCK",
                    help="simulate a block as its twin: a short name (dint) for the twin "

@@ -68,10 +68,13 @@ def load(ip_dir):
 
 
 def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, keep=False,
-          timeout=900.0):
+          timeout=900.0, xskew=0.0, hold=False):
     """Run the link testbench of an IP and compare it with the design.
 
     skew: receiver clock offset from the transmitter's, seconds.
+    xskew: the neighbouring lanes' clock offset from the transmitter's, seconds.
+    hold: leave the alignment loops where they start, as in a lane whose
+        alignment is set by another's; a clock offset then stays in.
     swing: the testbench driver's swing, volts (default: the design's).
     twins: {block: (spice file, subckt)}: simulate a block as that subckt.
     timeout: seconds of wall-clock time the simulation may take.
@@ -79,6 +82,8 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
     """
     name, record, design = load(ip_dir)
     s, b = design.spec, design.blocks
+    if xskew and design.xpulse is None:
+        raise ValueError("%s has no neighbouring lanes (generate it with crosstalk)" % name)
     vamos = find_vamos()
     if not vamos:
         raise ValueError("vamos not found: put it on PATH or set VAMOS")
@@ -104,6 +109,10 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
         cmd = [os.path.join(hdir, "run.sh"), "+define+PGRIN_NSYM=%d" % symbols,
                "+define+PGRIN_SETTLE=%d" % settle,
                "+define+PGRIN_SKEW_FS=%d" % int(round(skew * 1e15))]
+        if design.xpulse is not None:
+            cmd.append("+define+PGRIN_XSKEW_FS=%d" % int(round(xskew * 1e15)))
+        if hold:
+            cmd.append("+define+PGRIN_HOLD=1")
         env = dict(os.environ, VAMOS=vamos)
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 universal_newlines=True, start_new_session=True)
@@ -154,7 +163,7 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
         tol_t, tol_a = (0.10, 0.10) if twins else (0.03, 0.02)
         vph_all = col("sync_vph")
         vph = mean(vph_all)
-        vph_want = b["sync"]["vph0"] - skew / k_d
+        vph_want = b["sync"]["vph0"] - (0.0 if hold else skew / k_d)
         wander = float(np.ptp(vph_all[last])) * k_d / ui
         res.update(vph=vph, vph_expected=vph_want, vph_wander=wander)
         at_limit = not (0.12 * s.vdd < vph < 0.88 * s.vdd)
@@ -163,7 +172,7 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
                 % (vph, vph_want, 100.0 * (vph - vph_want) * k_d / ui,
                    ", at the end of its range" if at_limit else "", 100.0 * wander))
         vgn = mean(col("pred00_vgn"))
-        vgn_want = b["sync"]["vgn0"] * (swing / s.swing if swing else 1.0)
+        vgn_want = b["sync"]["vgn0"] * (swing / s.swing if swing and not hold else 1.0)
         res.update(vgn=vgn, vgn_expected=vgn_want)
         verdict("amplitude", abs(vgn - vgn_want) <= tol_a * vgn_want,
                 "vgn %.4f V, design %.4f V (%+.2f%%)" % (vgn, vgn_want, 100.0 * (vgn / vgn_want - 1.0)))
@@ -186,13 +195,22 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
             up[::design.osr] = 2.0 * bits_tx - 1.0
             tt = np.arange(len(up)) * design.dt
             model = fftconvolve(up, design.pulse)[:len(up)] + design.v_dc
+            if design.xpulse is not None:
+                # Both neighbours send the PRBS9 stream, their edges xskew late.
+                xup = np.zeros(len(up))
+                xup[::design.osr] = 2.0 * _prbs(nsym, 9, 5, 0x1B5) - 1.0
+                xt = 2.0 * fftconvolve(xup, design.xpulse)[:len(up)]
+                model = model + np.interp(tt - xskew, tt, xt, left=0.0)
+                res.update(xtalk_rms=float(np.sqrt(np.mean(xt[tt > 30 * ui] ** 2))))
             got = np.interp(half + tt, t, col("chan_b"))
             skip = tt > 30 * ui
             rms = float(np.sqrt(np.mean((got[skip] - model[skip]) ** 2)))
             res.update(line_rms=rms)
             verdict("line", rms <= 0.02 * s.swing,
-                    "rms difference from the engine's waveform %s (%.2f%% of the swing)"
-                    % (eng(rms, "V"), 100.0 * rms / s.swing))
+                    "rms difference from the engine's waveform %s (%.2f%% of the swing)%s"
+                    % (eng(rms, "V"), 100.0 * rms / s.swing,
+                       "; the neighbours' crosstalk in it is %s rms" % eng(res["xtalk_rms"], "V")
+                       if "xtalk_rms" in res else ""))
         res["ok"] = all(ok for _, ok, _ in res["checks"])
         return res
     finally:
@@ -262,14 +280,19 @@ def _edit(path, pattern, repl):
         f.write(new)
 
 
+def _prbs(n, order, tap, seed):
+    """The first n bits of x^order + x^tap + 1 from `seed`, as the testbench makes them."""
+    state, out = seed, []
+    for _ in range(n):
+        bit = ((state >> (order - 1)) ^ (state >> (tap - 1))) & 1
+        out.append(bit)
+        state = ((state << 1) | bit) & ((1 << order) - 1)
+    return np.array(out, dtype=float)
+
+
 def _prbs7(n):
     """The first n bits of the testbench's PRBS7 stream."""
-    state, out = 0x5A, []
-    for _ in range(n):
-        bit = ((state >> 6) ^ (state >> 5)) & 1
-        out.append(bit)
-        state = ((state << 1) | bit) & 0x7F
-    return np.array(out, dtype=float)
+    return _prbs(n, 7, 6, 0x5A)
 
 
 def format_result(res):

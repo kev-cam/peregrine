@@ -155,31 +155,121 @@ class TestEmit(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("openvaf-r"), "openvaf-r not on PATH")
     def test_analog_blocks_compile_with_openvaf(self):
-        for f in analog_files(self.texts):
-            src = os.path.join(self.tmp, "vams", f)
-            run = subprocess.run(["openvaf-r", src, "-o", os.path.join(self.tmp, f + ".osdi")],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-            self.assertEqual(run.returncode, 0, "%s:\n%s" % (f, run.stdout))
+        compile_analog(self, self.tmp, self.texts)
 
     @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
     def test_digital_and_structural_modules_elaborate(self):
-        # The analog blocks are stood in for by their port shells.
-        vams = os.path.join(self.tmp, "vams")
-        srcs = [os.path.join(vams, f) for f in sorted(self.texts)
-                if f not in analog_files(self.texts)]
-        srcs.append(os.path.join(self.tmp, "vamos", "shells.v"))
-        links = []
-        for s in srcs:
-            if s.endswith(".vams"):
-                link = os.path.join(self.tmp, os.path.basename(s)[:-5] + "_link.v")
-                shutil.copy(s, link)
-                links.append(link)
-            else:
-                links.append(s)
-        run = subprocess.run(["iverilog", "-g2005", "-s", "kite_tb", "-o", os.path.join(self.tmp, "tb.vvp")]
-                             + links, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             universal_newlines=True)
-        self.assertEqual(run.returncode, 0, run.stdout)
+        elaborate(self, self.tmp, self.texts, "kite_tb")
+
+
+def compile_analog(case, tmp, texts):
+    for f in analog_files(texts):
+        src = os.path.join(tmp, "vams", f)
+        run = subprocess.run(["openvaf-r", src, "-o", os.path.join(tmp, f + ".osdi")],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        case.assertEqual(run.returncode, 0, "%s:\n%s" % (f, run.stdout))
+
+
+def elaborate(case, tmp, texts, top):
+    # The analog blocks are stood in for by their port shells.
+    vams = os.path.join(tmp, "vams")
+    srcs = [os.path.join(vams, f) for f in sorted(texts) if f not in analog_files(texts)]
+    srcs.append(os.path.join(tmp, "vamos", "shells.v"))
+    links = []
+    for s in srcs:
+        if s.endswith(".vams"):
+            link = os.path.join(tmp, os.path.basename(s)[:-5] + "_link.v")
+            shutil.copy(s, link)
+            links.append(link)
+        else:
+            links.append(s)
+    run = subprocess.run(["iverilog", "-g2005", "-s", top, "-o", os.path.join(tmp, "tb.vvp")]
+                         + links, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         universal_newlines=True)
+    case.assertEqual(run.returncode, 0, run.stdout)
+
+
+class TestEmitWithNeighbours(unittest.TestCase):
+    """A lane generated with crosstalk: its channel holds the neighbouring
+    lanes and its testbench drives them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.design = engine.design_link(LinkSpec(name="harrier", channel="ucie-a", xtalk_db=-23.0))
+        cls.files = write_all(cls.design, cls.tmp)
+        cls.texts = emit_blocks(cls.design)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_the_channel_has_a_neighbour_on_each_side(self):
+        chan = self.texts["harrier_chan.vams"]
+        self.assertIn("module harrier_chan (a, b, a1, a2);", chan)
+        b = self.design.blocks["chan"]
+        self.assertGreater(b["cm"], 0.0)
+        self.assertGreater(b["lm"], 0.0)
+        n = b["n"]
+        # Every section couples the lane to both neighbours, by its
+        # capacitance at both ends and by its inductance.
+        self.assertEqual(len(re.findall(r"I\(\w+, \w+\) <\+ ddt\(0\.5 \* cmseg", chan)), 4 * n)
+        self.assertEqual(chan.count("+ lmseg * I("), 4 * n)
+        # A lane keeps its capacitance: what couples comes off what goes to ground.
+        self.assertEqual(chan.count("(cseg - 2.0 * cmseg)"), 2 * n)
+        self.assertEqual(chan.count("(cseg - cmseg)"), 4 * n)
+        # Without neighbours the channel is the one line.
+        plain = emit_blocks(engine.design_link(LinkSpec(name="harrier", channel="ucie-a")))
+        self.assertIn("module harrier_chan (a, b);", plain["harrier_chan.vams"])
+        self.assertNotIn("cmseg", plain["harrier_chan.vams"])
+        self.assertNotIn("PGRIN_XSKEW_FS", plain["harrier_tb.vams"])
+
+    def test_the_testbench_drives_the_neighbours(self):
+        tb = self.texts["harrier_tb.vams"]
+        for want in ("harrier_tx   u_tx1", "harrier_tx   u_tx2", ".a1(pad_x1), .a2(pad_x2)",
+                     "`PGRIN_XSKEW_FS", "xlfsr[8] ^ xlfsr[4]", "`ifndef PGRIN_HOLD"):
+            self.assertIn(want, tb)
+        with open(os.path.join(self.tmp, "vamos", "cells.sp")) as f:
+            self.assertIn(".subckt harrier_chan_cell a b a1 a2", f.read())
+
+    def test_record_and_report_say_what_the_neighbours_cost(self):
+        with open(os.path.join(self.tmp, "harrier.json")) as f:
+            rec = json.load(f)
+        self.assertAlmostEqual(rec["report"]["vtf"]["xtalk_nyq"], -23.0, places=6)
+        self.assertGreater(rec["report"]["xtalk"]["v_worst"], 0.0)
+        self.assertEqual(rec["spec"]["xtalk_db"], -23.0)
+        self.assertGreater(rec["spec"]["xtalk_c"], 0.0)
+        with open(os.path.join(self.tmp, "harrier.md")) as f:
+            text = f.read()
+        for want in ("Neighbouring lanes", "crosstalk -23.0 dB", "A lane may be off"):
+            self.assertIn(want, text)
+        # The record gives the same design again: the coupling in it stands.
+        from peregrine.check import load
+        name, _, again = load(self.tmp)
+        self.assertEqual(name, "harrier")
+        self.assertAlmostEqual(again.report["q_min"], self.design.report["q_min"], places=9)
+
+    def test_cli_takes_a_crosstalk_level_or_a_coupling(self):
+        out = os.path.join(self.tmp, "cli")
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(main(["gen", "--channel", "ucie-a", "--xtalk-db", "-23",
+                                   "--lane-skew", "0.07", "-o", out]), 0)
+        self.assertIn("ucie_a_nrz_16g:", said.getvalue())
+        self.assertIn("crosstalk -23.0 dB", said.getvalue())
+        self.assertIn("a lane may be off", said.getvalue())
+        self.assertTrue(os.path.isfile(os.path.join(out, "vams", "ucie_a_nrz_16g_chan.vams")))
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(main(["gen", "--channel", "ucie-a", "--xtalk-db", "-23",
+                                   "--xtalk-c", "10p", "-o", out]), 2)
+        self.assertIn("not both", said.getvalue())
+
+    @unittest.skipUnless(shutil.which("openvaf-r"), "openvaf-r not on PATH")
+    def test_analog_blocks_compile_with_openvaf(self):
+        compile_analog(self, self.tmp, self.texts)
+
+    @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
+    def test_digital_and_structural_modules_elaborate(self):
+        elaborate(self, self.tmp, self.texts, "harrier_tb")
 
 
 if __name__ == "__main__":

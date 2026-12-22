@@ -11,6 +11,7 @@ only wire blocks together.  A block is therefore the unit that a transistor
 twin replaces: same name, same ports.
 """
 
+from .. import channel
 from ..engine import timing_class, full_scale
 from ..spec import eng
 
@@ -89,42 +90,73 @@ endmodule
 
     # ----------------------------------------------------------------- channel
     ch = b["chan"]
-    nodes = ["a"] + ["n%d" % i for i in range(1, ch["n"])] + ["b"]
+    coupled = channel.lanes(s) > 1
+    # Lane 0 is the link's own; 1 and 2 are the neighbour on each side.
+    nodes = [["a"] + ["n%d" % i for i in range(1, ch["n"])] + ["b"]]
+    if coupled:
+        nodes += [["a%d" % x] + ["n%d_%d" % (x, i) for i in range(1, ch["n"])] + ["b%d" % x]
+                  for x in (1, 2)]
     body = []
     for i in range(ch["n"]):
-        p, q = nodes[i], nodes[i + 1]
-        body.append("    I(%s) <+ ddt(0.5 * cseg * V(%s));" % (p, p))
-        body.append("    V(%s, %s) <+ rseg * I(%s, %s) + ddt(lseg * I(%s, %s));" % (p, q, p, q, p, q))
-        body.append("    I(%s) <+ ddt(0.5 * cseg * V(%s));" % (q, q))
-    term = ("    I(b) <+ (V(b) - vterm) / rterm;\n" if s.r_term > 0 else "")
-    out[n + "_chan.vams"] = _header(design, (n + "_chan", "pads, line and termination"),
-                                    "Analog (testbench)") + """`include "disciplines.vams"
-
-// {nseg} pi sections of {len} of line ({r} ohm/m, {l} H/m, {c} F/m), the two pad
+        for lane, line in enumerate(nodes):
+            p, q = line[i], line[i + 1]
+            others = [nodes[j] for j in ((1, 2) if lane == 0 else (0,))] if coupled else []
+            cgnd = "cseg" if not coupled else ("(cseg - 2.0 * cmseg)" if lane == 0 else "(cseg - cmseg)")
+            flux = "lseg * I(%s, %s)" % (p, q) + "".join(
+                " + lmseg * I(%s, %s)" % (o[i], o[i + 1]) for o in others if ch["lm"] > 0)
+            body.append("    I(%s) <+ ddt(0.5 * %s * V(%s));" % (p, cgnd, p))
+            body.append("    V(%s, %s) <+ rseg * I(%s, %s) + ddt(%s);" % (p, q, p, q, flux))
+            body.append("    I(%s) <+ ddt(0.5 * %s * V(%s));" % (q, cgnd, q))
+        if coupled and ch["cm"] > 0:
+            for line in nodes[1:]:
+                for j in (i, i + 1):
+                    body.append("    I(%s, %s) <+ ddt(0.5 * cmseg * V(%s, %s));"
+                                % (nodes[0][j], line[j], nodes[0][j], line[j]))
+    ends = []
+    for line in nodes:
+        ends.append("    I(%s) <+ ddt(ctx * V(%s));" % (line[0], line[0]))
+        ends.append("    I(%s) <+ ddt(crx * V(%s));" % (line[-1], line[-1]))
+        if s.r_term > 0:
+            ends.append("    I(%s) <+ (V(%s) - vterm) / rterm;" % (line[-1], line[-1]))
+    internal = [x for line in nodes for x in line[1:-1]] + [line[-1] for line in nodes[1:]]
+    ports = "a, b, a1, a2" if coupled else "a, b"
+    about = ("""// {nseg} pi sections of {len} of line ({r} ohm/m, {l} H/m, {c} F/m), the two pad
 // capacitances and the receiver termination.  This is the channel the
 // templates of this IP were worked out from; it is not part of the IP.
-module {n}_chan (a, b);
-  inout a, b;
-  electrical a, b;
+""" if not coupled else """// {nseg} pi sections of {len} of line ({r} ohm/m, {l} H/m, {c} F/m), the two pad
+// capacitances and the receiver termination, three times over: the link's
+// own lane from a to b, and the neighbouring lane on each side of it, driven
+// at a1 and a2 and ended like b.  Each neighbour is coupled to the lane by
+// {cm} F/m and {lm} H/m.  This is the channel the templates of this IP were
+// worked out from; it is not part of the IP.
+""")
+    out[n + "_chan.vams"] = _header(design, (n + "_chan", "pads, line and termination"),
+                                    "Analog (testbench)") + ("""`include "disciplines.vams"
+
+""" + about + """module {n}_chan ({ports});
+  inout {ports};
+  electrical {ports};
   electrical {internal};
   parameter real rseg  = {rseg};
   parameter real lseg  = {lseg};
-  parameter real cseg  = {cseg};
+  parameter real cseg  = {cseg};{mutual}
   parameter real ctx   = {ctx};               // transmitter pad
   parameter real crx   = {crx};               // receiver pad
   parameter real rterm = {rterm};             // to vterm; not used when unterminated
   parameter real vterm = {vterm};
   analog begin
-    I(a) <+ ddt(ctx * V(a));
 {body}
-    I(b) <+ ddt(crx * V(b));
-{term}  end
+{ends}
+  end
 endmodule
-""".format(n=n, nseg=ch["n"], len=eng(s.length, "m"), r=num(s.r_per_m), l=num(s.l_per_m),
-           c=num(s.c_per_m), internal=", ".join(nodes[1:-1]), rseg=num(ch["r"]),
+""").format(n=n, nseg=ch["n"], len=eng(s.length, "m"), r=num(s.r_per_m), l=num(s.l_per_m),
+           c=num(s.c_per_m), cm=num(s.xtalk_c), lm=num(s.xtalk_l), ports=ports,
+           internal=", ".join(internal), rseg=num(ch["r"]),
            lseg=num(ch["l"]), cseg=num(ch["c"]), ctx=num(s.c_tx), crx=num(s.c_rx),
-           rterm=num(s.r_term if s.r_term > 0 else 1.0), vterm=num(s.swing / 2.0),
-           body="\n".join(body), term=term)
+           mutual=("\n  parameter real cmseg = %s;               // to each neighbour"
+                   "\n  parameter real lmseg = %s;" % (num(ch["cm"]), num(ch["lm"])) if coupled else ""),
+           rterm=num(s.r_term if s.r_term > 0 else 1.0), vterm=num(s.v_term),
+           body="\n".join(body), ends="\n".join(ends))
 
     # ------------------------------------------- expected-waveform generators
     phs = ["ph%d" % i for i in range(k)]
@@ -486,19 +518,51 @@ def _testbench(design):
     n = s.name
     ui_fs = _fs(design.ui)
     half = ui_fs // 2
+    coupled = channel.lanes(s) > 1
+    # The neighbouring lanes: two more transmitters on one PRBS9 stream, so
+    # that both push the lane the same way at once.
+    xtext = dict(xhelp="", xdef="", xdecl="", xnets="", xports="", xinst="", xgen="")
+    if coupled:
+        xtext = dict(
+            xhelp="//   PGRIN_XSKEW_FS  the neighbouring lanes' clock offset from the transmitter's, fs\n",
+            xdef="`ifndef PGRIN_XSKEW_FS\n `define PGRIN_XSKEW_FS 0\n`endif\n",
+            xdecl="  reg clk_x = 1'b0;\n  reg [{wm1}:0] xdata = 0;\n  reg [8:0] xlfsr = 9'h1b5;\n"
+                  "  wire xnext, xnext2;\n".format(wm1=s.word - 1),
+            xnets=", pad_x1, pad_x2", xports=", .a1(pad_x1), .a2(pad_x2)",
+            xinst="  // The neighbouring lanes send the same PRBS9 (x^9 + x^5 + 1) stream.\n"
+                  "  {n}_tx   u_tx1  (.clk(clk_x), .tdata(xdata), .tnext(xnext), .pad(pad_x1));\n"
+                  "  {n}_tx   u_tx2  (.clk(clk_x), .tdata(xdata), .tnext(xnext2), .pad(pad_x2));\n"
+                  .format(n=n),
+            xgen="""  task next_xword;
+    begin
+      for (i = 0; i < {w}; i = i + 1) begin
+        xdata[i] = xlfsr[8] ^ xlfsr[4];
+        xlfsr = {{xlfsr[7:0], xlfsr[8] ^ xlfsr[4]}};
+      end
+    end
+  endtask
+  initial next_xword;
+  initial begin
+    #({half} + `PGRIN_XSKEW_FS) ;
+    forever begin clk_x = 1'b1; #({half}) clk_x = 1'b0; #({ui} - {half}) ; end
+  end
+  always @(posedge clk_x) if (xnext) next_xword;
+""".format(w=s.word, ui=ui_fs, half=half))
     return _header(design, (n + "_tb", "link testbench"), "Testbench") + """`timescale 1fs/1fs
 
 // A PRBS7 stream through {n}_tx, the channel and {n}_rx, checked against
 // itself.  Plusargs are not used: the defines below set the run.
 //   PGRIN_UI_FS     symbol period, fs
 //   PGRIN_SKEW_FS   receiver clock offset from the transmitter's, fs
-//   PGRIN_COARSE    receiver coarse tick (the generator's value by default)
+{xhelp}//   PGRIN_COARSE    receiver coarse tick (the generator's value by default)
 //   PGRIN_NSYM      symbols to send
 //   PGRIN_SETTLE    symbols before errors count
+//   PGRIN_HOLD      defined: the alignment loops stay where they start, as in
+//                   a lane whose alignment is set by another's
 `ifndef PGRIN_SKEW_FS
  `define PGRIN_SKEW_FS 0
 `endif
-`ifndef PGRIN_COARSE
+{xdef}`ifndef PGRIN_COARSE
  `define PGRIN_COARSE {coarse}
 `endif
 `ifndef PGRIN_NSYM
@@ -515,16 +579,16 @@ module {n}_tb;
   wire tnext, bitv, bclk, dub, rvalid;
   wire [{wm1}:0] rdata, rdub;
   wire [7:0] coarse = `PGRIN_COARSE;
-`ifdef __VAMS_ENABLE__
-  electrical pad_tx, pad_rx, vph, vgn;
+{xdecl}`ifdef __VAMS_ENABLE__
+  electrical pad_tx, pad_rx, vph, vgn{xnets};
 `else
-  wire pad_tx, pad_rx, vph, vgn;
+  wire pad_tx, pad_rx, vph, vgn{xnets};
 `endif
   integer i;
   integer nbits = 0, nerr = 0, ndub = 0, nones = 0, seen = 0;
 
   {n}_tx   u_tx   (.clk(clk_tx), .tdata(tdata), .tnext(tnext), .pad(pad_tx));
-  {n}_chan u_chan (.a(pad_tx), .b(pad_rx));
+{xinst}  {n}_chan u_chan (.a(pad_tx), .b(pad_rx){xports});
   {n}_rx   u_rx   (.pad(pad_rx), .clk(clk_rx), .init(init), .sync_en(sync_en), .coarse(coarse),
       .bitv(bitv), .bclk(bclk), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),
       .vph(vph), .vgn(vgn));
@@ -549,9 +613,11 @@ module {n}_tb;
     forever begin clk_rx = 1'b1; #({half}) clk_rx = 1'b0; #({ui} - {half}) ; end
   end
   always @(posedge clk_tx) if (tnext) next_word;
-  initial begin
+{xgen}  initial begin
     #(6 * {ui}) init = 1'b0;
+`ifndef PGRIN_HOLD
     #(6 * {ui}) sync_en = 1'b1;
+`endif
   end
   // A receiver that has stopped producing bits must not hold the run open.
   initial begin
@@ -582,4 +648,4 @@ module {n}_tb;
     end
   end
 endmodule
-""".format(n=n, wm1=s.word - 1, w=s.word, ui=ui_fs, half=half, coarse=b["tgen"]["coarse"])
+""".format(n=n, wm1=s.word - 1, w=s.word, ui=ui_fs, half=half, coarse=b["tgen"]["coarse"], **xtext)

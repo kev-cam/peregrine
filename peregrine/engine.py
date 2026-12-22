@@ -58,6 +58,7 @@ class Design:
     tick: float
     t_ctl: float                    # ramp time of every control edge
     pulse: np.ndarray               # response to a +1 symbol, from the data edge
+    xpulse: np.ndarray              # what a neighbour's +1 symbol adds; None without neighbours
     v_dc: float                     # resting level of the receiver pad
     tau: float = 0.0                # window start, after the data edge
     n_post: int = 0
@@ -149,6 +150,34 @@ class _Eval:
             j += 1
         return np.sqrt(acc)
 
+    def xtalk(self, weighted, shift=0):
+        """Most the neighbours can move a decision statistic, per row of
+        `weighted` (each row a w * (right - wrong template) over the window).
+
+        A neighbour's symbols each add their crosstalk response, with either
+        sign.  The worst data has every one of them pushing the same way; the
+        neighbour's edges may sit up to xtalk_skew either side of this
+        lane's, and the worst place counts.  Both neighbours are taken at
+        their worst together.
+        """
+        d = self.d
+        x, osr = d.xpulse, d.osr
+        worst = np.zeros(len(weighted))
+        if x is None:
+            return worst
+        late = int(round(d.spec.xtalk_skew * osr))
+        step = max(1, SUB // 2)
+        for ph in sorted(set(list(range(0, late + 1, step)) + [late])
+                         | set(-v for v in list(range(0, late + 1, step)) + [late])):
+            first = self.tau_idx + shift - ph
+            j = np.arange(-(first + osr) // osr, (len(x) - first) // osr + 1)
+            idx = first + j[:, None] * osr + np.arange(osr)[None, :]
+            ok = (idx >= 0) & (idx < len(x))
+            seg = np.where(ok, x[np.clip(idx, 0, len(x) - 1)], 0.0)
+            moved = 2.0 * d.dt * np.abs(weighted @ seg.T).sum(axis=1)
+            worst = np.maximum(worst, moved)
+        return 2.0 * worst
+
 
 def _ideal_templates(ev, spec, v_dc):
     """Expected waveform of each (context, symbol), from the channel itself."""
@@ -215,7 +244,8 @@ def _mismatch(ev, design, used, shift=0):
 
 
 def _margins(ev, design, used, shift=0):
-    """Per pattern: margin D_wrong - D_right and its noise sigma."""
+    """Per pattern: margin D_wrong - D_right, its noise sigma, the mismatches
+    and the most the neighbours' crosstalk can take from the margin."""
     s, d = design.spec, design
     dd, rows = _mismatch(ev, d, used, shift)
     idx = np.arange(len(rows))
@@ -224,6 +254,7 @@ def _margins(ev, design, used, shift=0):
     resid = ev.residual_rms(shift)
     slope = np.gradient(rows, d.dt, axis=1)
     var = np.zeros(len(rows))
+    xt = np.zeros(len(rows))
     for ctx in d.contexts:
         sel = (ev.prev == ctx) if s.history else np.ones(len(rows), bool)
         for sym in (0, 1):
@@ -236,13 +267,21 @@ def _margins(ev, design, used, shift=0):
             v_isi = 4.0 * ((wd * resid).sum() * d.dt) ** 2
             v_jit = 4.0 * (s.jitter * d.ui) ** 2 * ((slope[m] * wd[None, :]).sum(axis=1) * d.dt) ** 2
             var[m] = v_white + v_slow + v_isi + v_jit
-    return margin, np.sqrt(var), dd
+            if d.xpulse is not None:
+                xt[m] = ev.xtalk(wd[None, :], shift)[0]
+    return margin, np.sqrt(var), dd, xt
 
 
 def _figure(ev, design, used, shift=0):
-    margin, sigma, dd = _margins(ev, design, used, shift)
-    q = margin / np.maximum(sigma, 1e-300)
-    return float(q.min()), float(qfunc(q).mean()), margin, sigma, dd
+    """(worst margin in sigma, BER, margins, sigmas, mismatches, crosstalk).
+
+    The margins are what the worst neighbours leave: crosstalk is bounded
+    and its worst pattern is common, so it is taken off the margin and not
+    counted as noise.  The last item is how much was taken off.
+    """
+    margin, sigma, dd, xt = _margins(ev, design, used, shift)
+    q = (margin - xt) / np.maximum(sigma, 1e-300)
+    return float(q.min()), float(qfunc(q).mean()), margin - xt, sigma, dd, xt
 
 
 def design_link(spec):
@@ -252,9 +291,10 @@ def design_link(spec):
     osr = s.ticks * SUB
     tick = ui / s.ticks
     t_ctl = tick / 4.0
-    pulse, dt = channel.pulse_response(s, osr, t_ctl)
-    v_dc = s.swing / 2.0
-    d = Design(spec=s, ui=ui, osr=osr, dt=dt, tick=tick, t_ctl=t_ctl, pulse=pulse, v_dc=v_dc)
+    pulse, xpulse, dt = channel.symbol_responses(s, osr, t_ctl)
+    v_dc = channel.rest_level(s)
+    d = Design(spec=s, ui=ui, osr=osr, dt=dt, tick=tick, t_ctl=t_ctl, pulse=pulse, xpulse=xpulse,
+               v_dc=v_dc)
     d.weights = _weights(s, osr, t_ctl, dt)
     d.n_post = int(min(MAX_POST, max(2, len(pulse) // osr)))
 
@@ -329,15 +369,45 @@ def design_link(spec):
     lock_shift = int(round(z / dt))
 
     # --- margins where the loops settle, at either end of the dither ---------
+    # A lane that shares its alignment with others sits where the shared
+    # loops put it, off by its own skew: then the worst of both ends of
+    # lane_skew counts as well.
+    k_skew = int(round(s.lane_skew * osr))
     margin = sigma = dd = None
-    qmin, ber = math.inf, 0.0
+    qmin, ber, q_quiet, xt_max = math.inf, 0.0, math.inf, 0.0
     for sign in (+1, -1):
         u = _used_templates(d, levels, g_lock * (1 + sign * eps))
-        q1, b1, m1, s1, d1 = _figure(ev, d, u, lock_shift)
-        qmin, ber = min(qmin, q1), max(ber, b1)
-        if margin is None or m1.min() < margin.min():
-            margin, sigma = m1, s1
-        dd = d1 if dd is None else np.maximum(dd, d1)
+        for k in sorted({0, -k_skew, k_skew}):
+            q1, b1, m1, s1, d1, x1 = _figure(ev, d, u, lock_shift + k)
+            qmin, ber = min(qmin, q1), max(ber, b1)
+            q_quiet = min(q_quiet, float(((m1 + x1) / np.maximum(s1, 1e-300)).min()))
+            xt_max = max(xt_max, float(x1.max()))
+            if margin is None or m1.min() < margin.min():
+                margin, sigma = m1, s1
+            dd = d1 if dd is None else np.maximum(dd, d1)
+
+    # --- how far off a lane may be and still meet the target -------------------
+    # In timing, from where the loop locks, and in swing, as a factor on the
+    # template gain; each with the other where it locks.
+    def meets(shift, scale):
+        return all(_figure(ev, d, _used_templates(d, levels, g_lock * scale * (1 + sign * eps)),
+                           lock_shift + shift)[1] <= s.ber for sign in (+1, -1))
+
+    def reach(ok, limit):
+        """Largest n in 0..limit with ok(n), taking ok to fail from some n on."""
+        if ok(limit):
+            return limit
+        lo, hi = 0, limit
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            lo, hi = (mid, hi) if ok(mid) else (lo, mid)
+        return lo
+
+    if ber <= s.ber:
+        t_tol = [reach(lambda k: meets(sign * k, 1.0), osr // 2) * dt for sign in (-1, +1)]
+        g_tol = [reach(lambda pc: meets(0, 1.0 + sign * pc / 100.0), 50) / 100.0 for sign in (-1, +1)]
+    else:
+        t_tol, g_tol = [0.0, 0.0], [0.0, 0.0]
 
     # --- block parameters ----------------------------------------------------
     b = {}
@@ -368,7 +438,8 @@ def design_link(spec):
                      g_init=20.0 * c_loop / ui)
     b["pred"] = dict(eps=eps, vgn_unit=vgn0)
     n_seg, r_seg, l_seg, c_seg = channel.segment_values(s)
-    b["chan"] = dict(n=n_seg, r=r_seg, l=l_seg, c=c_seg)
+    b["chan"] = dict(n=n_seg, r=r_seg, l=l_seg, c=c_seg,
+                     cm=s.xtalk_c * s.length / n_seg, lm=s.xtalk_l * s.length / n_seg)
     b["drv"] = dict(tau=s.t_edge)
     d.blocks = b
 
@@ -383,6 +454,12 @@ def design_link(spec):
         ui=ui, tick=tick, t_ctl=t_ctl, tau=d.tau, n_post=d.n_post,
         lock_offset=z, gain_lock=g_lock, k_pd=k_pd, k_g=k_g,
         q_min=qmin, ber=ber, ber_target=s.ber, meets_ber=bool(ber <= s.ber),
+        vtf=channel.vtf(s),
+        xtalk=(dict(k_c=s.xtalk_c / s.c_per_m, k_l=s.xtalk_l / s.l_per_m, q_quiet=q_quiet,
+                    v_worst=k_int * xt_max, peak=float(np.abs(xpulse).max()))
+               if xpulse is not None else None),
+        timing_tolerance=dict(early=t_tol[0], late=t_tol[1]),
+        gain_tolerance=dict(low=g_tol[0], high=g_tol[1]),
         margin_min=float(margin.min()), margin_typ=float(np.median(margin)),
         v_margin_min=v_margin, v_int_max=v_int,
         matchers=2 * len(d.contexts),

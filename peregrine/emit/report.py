@@ -25,6 +25,33 @@ def ber_text(ber):
     return "%.3g" % ber if ber >= 1e-300 else "below 1e-300"
 
 
+def channel_text(r):
+    """The channel's voltage transfer and crosstalk, as UCIe grades a channel."""
+    v = r["vtf"]
+    text = "voltage transfer %+.1f dB at Nyquist, %+.1f dB at DC" % (v["loss_nyq"] + 0.0, v["loss_dc"] + 0.0)
+    if v["xtalk_nyq"] is not None:
+        text += "; crosstalk %.1f dB" % v["xtalk_nyq"]
+    return text.replace("+0.0", "0.0").replace("-0.0", "0.0")
+
+
+def xtalk_text(r):
+    """What the neighbouring lanes cost."""
+    x = r["xtalk"]
+    return ("their worst data takes %s of the margin (%.1f sigma when they are quiet)"
+            % (eng(x["v_worst"], "V"), x["q_quiet"]))
+
+
+def tolerance_text(r):
+    """How far a lane may be from where the alignment sits."""
+    t, g, ui = r["timing_tolerance"], r["gain_tolerance"], r["ui"]
+    if not r["meets_ber"]:
+        return "by nothing: the target is not met"
+    # The search stops at half a symbol and at half the swing.
+    pc = lambda v: ("%.0f%%" % (100.0 * v)) if v < 0.4995 else "50% or more"
+    return ("%s of a symbol early or %s late, or its swing %s low or %s high"
+            % (pc(t["early"] / ui), pc(t["late"] / ui), pc(g["high"]), pc(g["low"])))
+
+
 def report_text(design):
     s, r, b = design.spec, design.report, design.blocks
     lines = [
@@ -42,7 +69,17 @@ def report_text(design):
         "| Pads | %s at the transmitter, %s at the receiver |" % (eng(s.c_tx, "F"), eng(s.c_rx, "F")),
         "| Driver | %s swing, %s output resistance, %s edge |" % (
             eng(s.swing, "V"), eng(s.r_tx, "ohm"), eng(s.t_edge, "s")),
-        "| Termination | %s |" % ("%s to mid-swing" % eng(s.r_term, "ohm") if s.r_term > 0 else "none"),
+        "| Termination | %s |" % ("%s to %s" % (eng(s.r_term, "ohm"), eng(s.v_term, "V"))
+                                  if s.r_term > 0 else "none"),
+        "| Channel, as UCIe grades one | %s |" % channel_text(r),
+    ] + ([
+        "| Neighbouring lanes | one each side, %s and %s per metre to each (%.1f%% of the line's "
+        "capacitance, %.1f%% of its inductance); edges within %g UI of this lane's |" % (
+            eng(s.xtalk_c, "F"), eng(s.xtalk_l, "H"), 100.0 * r["xtalk"]["k_c"],
+            100.0 * r["xtalk"]["k_l"], s.xtalk_skew),
+        "| Crosstalk | up to %s at the pad for one symbol of one neighbour; %s |" % (
+            eng(r["xtalk"]["peak"], "V"), xtalk_text(r)),
+    ] if r["xtalk"] else []) + [
         "| Matchers | %d (%d earlier symbol in each template) |" % (r["matchers"], s.history),
         "| Templates | %d levels per symbol, %s |" % (
             s.steps, ("%d bits" % s.template_bits) if s.template_bits else "not quantised"),
@@ -55,13 +92,18 @@ def report_text(design):
         "| Timing lock | %+.2f%% of a symbol from the designed window |" % (
             100.0 * r["lock_offset"] / r["ui"]),
         "| Amplitude lock | template gain %.3f |" % r["gain_lock"],
+    ] + (["| Lane skew allowed for | %g UI either way from the timing lock |" % s.lane_skew]
+         if s.lane_skew else []) + [
+        "| A lane may be off | %s |" % tolerance_text(r),
         "| Alignment loops | time constant %g symbols |" % s.sync_tc,
         "| Line energy | %s per bit |" % eng(r["energy_line"], "J"),
         "",
         "The BER is an estimate from the listed noise (%s/sqrt(Hz) white, %s slow, "
         "%g UI jitter) and the" % (eng(s.noise_density, "V"), eng(s.noise_slow, "V"), s.jitter),
         "channel's own interference.  It leaves out what the behavioral blocks do not have:",
-        "offsets, mismatch and the noise of the receiver's own circuits.",
+        "offsets, mismatch and the noise of the receiver's own circuits.  How far a lane may",
+        "be off is where that estimate reaches the target, each of timing and swing taken",
+        "alone: lanes that share one alignment each sit off it by their own skew and swing.",
         "",
         "## Templates (V)",
         "",

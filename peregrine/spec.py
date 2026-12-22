@@ -62,6 +62,23 @@ CHANNEL_PRESETS = {
     "organic": dict(r_per_m=57.0, l_per_m=3.0e-7, c_per_m=1.2e-10,
                     length=10e-3, c_tx=250e-15, c_rx=250e-15,
                     r_tx=50.0, r_term=50.0),
+    # The two package classes of UCIe, as scenarios: the ends of the link are
+    # the specification's, the line between them is the illustrative one
+    # above.  They say what a link of that class asks of this receiver; they
+    # do not make the IP a UCIe PHY.
+    # Advanced package (bridge or interposer, bumps at 25 to 55 um): at most
+    # 2 mm, no receiver termination, 250 fF at the transmitter pad and 200 fF
+    # at the receiver's.  The driver resistance is left to the design there;
+    # 25 ohm is taken here.
+    "ucie-a": dict(r_per_m=8.5e3, l_per_m=3.5e-7, c_per_m=1.5e-10,
+                   length=2e-3, c_tx=250e-15, c_rx=200e-15,
+                   r_tx=25.0, r_term=0.0),
+    # Standard package (organic substrate, bumps at 100 to 130 um): at most
+    # 25 mm of 50 ohm line, a 30 ohm driver, 50 ohm to ground at the receiver
+    # and 200 fF pads (a design for 16 Gb/s).
+    "ucie-s": dict(r_per_m=57.0, l_per_m=3.0e-7, c_per_m=1.2e-10,
+                   length=25e-3, c_tx=200e-15, c_rx=200e-15,
+                   r_tx=30.0, r_term=50.0, v_term=0.0),
 }
 
 
@@ -97,7 +114,13 @@ class LinkSpec:
     c_tx: float = None               # F, transmitter pad
     c_rx: float = None               # F, receiver pad
     r_tx: float = None               # ohm, driver output resistance
-    r_term: float = None             # ohm to vterm at the receiver; 0 = unterminated
+    r_term: float = None             # ohm to v_term at the receiver; 0 = unterminated
+    v_term: float = None             # V, what the termination returns to; None = mid-swing
+    xtalk_c: float = None            # F/m, capacitance to the neighbouring lane on each side
+    xtalk_l: float = None            # H/m, mutual inductance with each of them
+    xtalk_db: float = None           # dB, or: the crosstalk the two neighbours give at Nyquist
+    xtalk_skew: float = 0.1          # UI, how far a neighbour's data edges may sit from this lane's
+    lane_skew: float = 0.0           # UI, how far the lane may sit from where its alignment puts it
     process: str = None              # process the twins are built on; None = none yet
     vdd: float = None                # V, logic supply of the control signals
     swing: float = 0.4               # V, driver swing (0 .. swing at the driver)
@@ -134,6 +157,21 @@ class LinkSpec:
             d["int_range"] = 0.6 * d["vdd"]
         if d["t_edge"] is None:
             d["t_edge"] = 0.1 / d["rate"]
+        if d["v_term"] is None:
+            d["v_term"] = d["swing"] / 2.0
+        # Crosstalk: the coupling itself, or the level it is to reach, from
+        # which the coupling is worked out (the same fraction of the line's
+        # capacitance and of its inductance, as between lines in one
+        # dielectric).  The coupling given wins: a record holds both.
+        if d["xtalk_c"] is None and d["xtalk_l"] is None and d["xtalk_db"] is not None:
+            from . import channel
+            quiet = LinkSpec(**{**d, "xtalk_c": 0.0, "xtalk_l": 0.0})
+            quiet.validate()
+            k = channel.coupling_for(quiet, d["xtalk_db"])
+            d["xtalk_c"], d["xtalk_l"] = k * d["c_per_m"], k * d["l_per_m"]
+        for key in ("xtalk_c", "xtalk_l"):
+            if d[key] is None:
+                d[key] = 0.0
         s = LinkSpec(**d)
         s.validate()
         return s
@@ -164,3 +202,12 @@ class LinkSpec:
             raise ValueError("rate, length and swing must be positive")
         if self.word < 2:
             raise ValueError("word must be at least 2")
+        if self.xtalk_c < 0 or self.xtalk_l < 0:
+            raise ValueError("xtalk_c and xtalk_l must not be negative")
+        if 2.0 * self.xtalk_c >= self.c_per_m or 2.0 * self.xtalk_l >= self.l_per_m:
+            raise ValueError("the coupling to the two neighbours must be less than the line's own "
+                             "capacitance and inductance (xtalk_c < c_per_m / 2, xtalk_l < l_per_m / 2)")
+        if not 0.0 <= self.xtalk_skew <= 0.5:
+            raise ValueError("xtalk_skew must be between 0 and 0.5 UI")
+        if not 0.0 <= self.lane_skew <= 0.25:
+            raise ValueError("lane_skew must be between 0 and 0.25 UI")
