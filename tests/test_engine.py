@@ -16,6 +16,89 @@ from peregrine import channel, engine, lanes
 from peregrine.spec import LinkSpec, parse_si
 
 
+class TestRawFile(unittest.TestCase):
+    """The simulator's raw file is read a column at a time."""
+
+    def write(self, text, table, name="run.raw"):
+        import tempfile
+        d = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        path = os.path.join(d, name)
+        with open(path, "wb") as f:
+            f.write(text.encode())
+            f.write(np.asarray(table, dtype="<f8").tobytes())
+        return path
+
+    HEAD = ("Title: a run\nDate: today\nPlotname: Transient Analysis\nFlags: real\n"
+            "No. Variables: 3\nNo. Points: %s\nVariables:\n"
+            "\t0\ttime\ttime\n\t1\tn_u_chan_b\tvoltage\n\t2\tx1:flow(br)\tcurrent\nBinary:\n")
+
+    def test_columns_come_out_of_the_file_one_at_a_time(self):
+        from peregrine import rawfile
+        table = np.arange(30.0).reshape(10, 3) * 1.5
+        raw = rawfile.RawFile(self.write(self.HEAD % 10, table))
+        self.assertEqual(raw.names(), ["time", "n_u_chan_b", "x1:flow(br)"])
+        self.assertEqual(raw.points, 10)
+        for k, name in enumerate(raw.names()):
+            col = raw.column(name)
+            self.assertEqual(col.tolist(), table[:, k].tolist())
+            col[0] = -1.0                                   # a copy: the file is not written
+        self.assertEqual(raw.column("time")[0], 0.0)
+        self.assertEqual(raw.table().tolist(), table.tolist())
+        with self.assertRaises(ValueError):
+            raw.column("n_u_chan_a")
+        # Read in pieces when the file cannot be mapped: the same numbers.
+        raw._map = None
+        self.assertEqual(raw.column("n_u_chan_b").tolist(), table[:, 1].tolist())
+
+    def test_the_point_count_is_the_data_s_when_the_header_s_is_wrong(self):
+        from peregrine import rawfile
+        table = np.arange(21.0).reshape(7, 3)
+        for said in ("", "0000000000", "12", "5"):
+            raw = rawfile.RawFile(self.write(self.HEAD % said, table))
+            self.assertEqual(raw.points, 7, said)
+        # A count short of the data is right when another plot follows it.
+        two = self.write(self.HEAD % 2, table[:2])
+        with open(two, "ab") as f:
+            f.write((self.HEAD % 1).encode() + np.zeros(3).tobytes())
+        raw = rawfile.RawFile(two)
+        self.assertEqual(raw.points, 2)
+        self.assertEqual(raw.column("n_u_chan_b").tolist(), table[:2, 1].tolist())
+        # A header longer than the first piece read.
+        long = self.HEAD.replace("Title: a run", "Title: " + "x" * 200000) % 7
+        self.assertEqual(rawfile.RawFile(self.write(long, table)).column("time").tolist(),
+                         table[:, 0].tolist())
+
+    def test_another_kind_of_file_goes_to_the_reader_that_reads_all(self):
+        from peregrine import rawfile
+        ascii_file = self.write(self.HEAD.replace("Binary:", "Values:") % 1, [])
+        cplx = self.write(self.HEAD.replace("Flags: real", "Flags: complex") % 1, np.zeros(6))
+        for path in (ascii_file, cplx):
+            with self.assertRaises(rawfile.NotBinaryReal):
+                rawfile.RawFile(path)
+            with self.assertRaises(rawfile.NotBinaryReal):
+                rawfile.read(path)
+
+        class Whole:                                        # stands for vamos's reader
+            points = [(0.0, 1.0), (1.0, 3.0)]
+
+            def names(self):
+                return ["time", "v"]
+
+            def column(self, name):
+                return [p[self.names().index(name)] for p in self.points]
+
+        class Reader:
+            @staticmethod
+            def read(path):
+                return Whole()
+
+        raw = rawfile.read(ascii_file, fallback=Reader)
+        self.assertEqual(raw.column("v").tolist(), [1.0, 3.0])
+        self.assertEqual(raw.table().tolist(), [[0.0, 1.0], [1.0, 3.0]])
+        self.assertEqual(raw.points, 2)
+
+
 class TestSpec(unittest.TestCase):
     def test_parse_si(self):
         for text, unit, want in (("16G", "b/s", 16e9), ("16Gb/s", "b/s", 16e9), ("16Gbps", "", 16e9),

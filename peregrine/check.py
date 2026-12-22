@@ -20,7 +20,7 @@ import tempfile
 import numpy as np
 from scipy.signal import fftconvolve
 
-from . import __version__
+from . import __version__, rawfile
 from .engine import design_link
 from .spec import LinkSpec, eng
 
@@ -158,19 +158,19 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
                     " ".join(str(x["dubious"]) for x in per_lane)) if module else ""))
 
         raw = os.path.join(hdir, name + ".raw")
-        reader = _rawfile_reader(vamos)
-        if reader is None or not os.path.exists(raw):
+        if not os.path.exists(raw):
             verdict("waveforms", False, "could not read %s" % raw)
             return res
-        r = reader.read(raw)
+        # A column at a time: the run saved every node, and the checks read few.
+        r = rawfile.read(raw, fallback=_rawfile_reader(vamos))
         names = r.names()
-        t = np.array(r.column("time"))
+        t = r.column("time")
 
         def col(suffix):
             c = [n for n in names if n.endswith(suffix) and "flow" not in n]
             if len(c) != 1:
                 raise ValueError("node *%s: %d matches in the rawfile" % (suffix, len(c)))
-            return np.array(r.column(c[0]))
+            return r.column(c[0])
 
         # In a module the alignment controls are nets the lanes share, named
         # after one of the blocks on them.

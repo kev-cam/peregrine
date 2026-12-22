@@ -12,6 +12,7 @@ import tempfile
 
 import numpy as np
 
+from .. import rawfile
 from ..check import find_vamos, _rawfile_reader
 
 
@@ -20,8 +21,10 @@ class Waves:
 
     def __init__(self, raw):
         # Everything is read now: the run directory does not outlive the run.
+        # As one table of numbers, which is the size of the file and no more.
         self.names = raw.names()
-        self._cols = {n: np.array(raw.column(n)) for n in self.names}
+        table = raw.table()
+        self._cols = {n: table[:, k] for k, n in enumerate(self.names)}
         self.t = self._cols["time"]
 
     def col(self, suffix):
@@ -72,10 +75,7 @@ def run(files, top, prefix, timeout=600.0, keep=False):
             keep = True
             tail = "\n".join(l[:240] for l in out.strip().splitlines()[-12:])
             raise ValueError("the block simulation failed (kept in %s):\n%s" % (work, tail))
-        reader = _rawfile_reader(vamos)
-        if reader is None:
-            raise ValueError("vamos's rawfile reader was not found beside %s" % vamos)
-        return Waves(reader.read(raw))
+        return Waves(rawfile.read(raw, fallback=_rawfile_reader(vamos)))
     finally:
         if not keep:
             shutil.rmtree(work, ignore_errors=True)
