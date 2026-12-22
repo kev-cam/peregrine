@@ -300,5 +300,66 @@ class TestModuleOnVamos(unittest.TestCase):
                 check(tmp, **kw)
 
 
+@unittest.skipUnless(find_vamos(), "vamos not found")
+class TestRepairOnVamos(unittest.TestCase):
+    """Lanes that repair the least certain bit of each block of 16: the
+    parity bit sent, the blocks found from it, the margin kept by the analog
+    keeper, and the bit flipped.  The longer run takes about a minute."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.design = engine.design_link(LinkSpec(name="harrier", repair=16))
+        write_all(cls.design, cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_check(self, **kw):
+        res = check(self.tmp, **kw)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+        return res
+
+    def test_the_blocks_are_found_and_the_data_comes_out_right(self):
+        res = self.run_check()
+        r = res["repair"]
+        # 450 symbols counted: 26 whole blocks of 17, give or take the one at either end.
+        self.assertIn(r["blocks"], (25, 26, 27))
+        self.assertEqual(r["data"], 16 * r["blocks"])
+        self.assertEqual((r["raw"], r["left"], r["repairs"]), (0, 0, 0))
+        self.assertEqual(res["errors"], 0)
+        self.assertTrue(all(x["found"] == 1 for x in r["lanes"]))
+        # The line the engine expects has the parity bits in it.
+        self.assertLess(res["line_rms"], 0.01 * self.design.spec.swing)
+        self.assertEqual([c[0] for c in res["checks"]],
+                         ["blocks", "bits", "timing", "amplitude", "matchers", "lines"])
+
+    def test_bits_the_noise_gets_wrong_are_repaired(self):
+        # 62.5 mV rms on the line of a link with 0.4 V of swing: about one bit
+        # in 850 is decided wrong, nearly always the least sure of its block.
+        res = self.run_check(noise=62e-3, symbols=4100)
+        r = res["repair"]
+        self.assertAlmostEqual(r["noise"], 62.5e-3)
+        self.assertGreater(r["data"], 3000)
+        self.assertGreaterEqual(r["raw"], 1)
+        self.assertGreaterEqual(r["repairs"], 1)
+        self.assertLess(r["left"], r["raw"])
+        self.assertGreater(r["raw_expected"], 2.0)
+        self.assertLess(r["left_expected"], 0.3 * r["raw_expected"])
+
+    def test_noise_is_for_lanes_that_repair(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        write_all(engine.design_link(LinkSpec(name="plain", lanes=2)), tmp)
+        with self.assertRaises(ValueError) as e:
+            check(tmp, noise=30e-3)
+        self.assertIn("no repair", str(e.exception))
+        with self.assertRaises(ValueError) as e:
+            check(self.tmp, noise=0.5)
+        self.assertIn("goes from", str(e.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

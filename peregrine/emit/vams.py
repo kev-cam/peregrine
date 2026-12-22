@@ -436,7 +436,48 @@ endmodule
            bsel=("prev ? c[1] : c[0]" if hist else "c[0]"),
            qsel=("prev ? (ql[1] & ~qh[1]) : (ql[0] & ~qh[0])" if hist else "ql[0] & ~qh[0]"))
 
-    out[n + "_ser.v"] = _header(design, (n + "_ser", "serializer"), "Digital") + """`timescale 1fs/1fs
+    if s.repair:
+        # A parity bit after every block of words, for the receiver's repair.
+        out[n + "_ser.v"] = _header(design, (n + "_ser", "serializer"), "Digital") + """`timescale 1fs/1fs
+
+// Sends tdata bit 0 first, one bit per clock.  tnext is high for the clock
+// in which a word was taken: present the next word after it.
+// After every {nd} bits ({words} word{pl}: a block) it sends one more, their parity,
+// so that the {nb} bits of a block have an even number of ones; the words wait
+// a clock for it.  The receiver uses it to repair the block's least certain
+// bit ({n}_fix).
+module {n}_ser (clk, tdata, tnext, d);
+  input clk;
+  input [{wm1}:0] tdata;
+  output tnext, d;
+  reg tnext = 1'b0, d_r = 1'b0, par = 1'b0;
+  reg [{wm1}:0] sh = 0;
+  parameter integer NDATA = {nd};             // data bits of a block
+  integer n = 0, k = 0;
+  assign d = d_r;
+  always @(posedge clk) begin
+    if (k == NDATA) begin
+      d_r <= par;
+      par = 1'b0;
+      k = 0;
+      tnext <= 1'b0;
+    end else begin
+      if (n == 0) begin
+        sh = tdata; tnext <= 1'b1;
+      end else
+        tnext <= 1'b0;
+      d_r <= sh[0];
+      par = par ^ sh[0];
+      sh = sh >> 1;
+      n = (n == {wm1}) ? 0 : n + 1;
+      k = k + 1;
+    end
+  end
+endmodule
+""".format(n=n, wm1=s.word - 1, nd=s.repair, nb=s.block, words=s.repair // s.word,
+           pl="" if s.repair == s.word else "s")
+    else:
+        out[n + "_ser.v"] = _header(design, (n + "_ser", "serializer"), "Digital") + """`timescale 1fs/1fs
 
 // Sends tdata bit 0 first, one bit per clock.  tnext is high for the clock
 // in which a word was taken: present the next word after it.

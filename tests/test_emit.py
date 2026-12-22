@@ -666,5 +666,335 @@ class TestEmitWithNeighbours(unittest.TestCase):
         elaborate(self, self.tmp, self.texts, "harrier_tb")
 
 
+class TestEmitRepair(unittest.TestCase):
+    """Two lanes that repair the least certain bit of each block of 16."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.design = engine.design_link(LinkSpec(name="harrier", lanes=2, repair=16))
+        cls.files = write_all(cls.design, cls.tmp)
+        cls.texts = emit_blocks(cls.design)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_the_transmitter_sends_a_parity_bit_after_every_block(self):
+        ser = self.texts["harrier_ser.v"]
+        self.assertIn("parameter integer NDATA = 16;", ser)
+        self.assertIn("par = par ^ sh[0];", ser)
+        self.assertIn("d_r <= par;", ser)
+        # Without a repair the serializer is the plain one.
+        plain = emit_blocks(engine.design_link(LinkSpec(name="harrier")))["harrier_ser.v"]
+        self.assertNotIn("par", plain)
+
+    def test_each_lane_keeps_the_least_margin_and_repairs(self):
+        t = self.texts
+        for f in ("harrier_wm.vams", "harrier_fix.v", "harrier_nz.vams"):
+            self.assertIn(f, t)
+        lane, rx = t["harrier_lane.vams"], t["harrier_rx.vams"]
+        # The keeper reads the two pairs of matchers the comparators rank.
+        self.assertIn("harrier_wm  u_wm  (.p0(d00), .n0(d01), .t0(take[0]), .low0(low[0]), "
+                      ".p1(d10), .n1(d11), .t1(take[1]), .low1(low[1]));", lane)
+        self.assertIn("harrier_cmp   u_cmp0 (.p(d00), .n(d01), .out(c[0]));", lane)
+        self.assertIn("harrier_cmp   u_cmp1 (.p(d10), .n(d11), .out(c[1]));", lane)
+        self.assertEqual(lane.count("harrier_fix u_fix"), 1)
+        self.assertIn("output [15:0] fdata;", lane)
+        # The module gives each lane's block and its three flags.
+        self.assertIn("output [31:0] fdata;", rx)
+        self.assertIn("output [1:0] fvalid, fixed, flock;", rx)
+        self.assertIn(".fdata(fdata[31:16]), .fvalid(fvalid[1]), .fixed(fixed[1]), .flock(flock[1])", rx)
+        # The keeper's hold is the alignment samplers'.
+        wm = t["harrier_wm.vams"]
+        sy = self.design.blocks["sync"]
+        self.assertIn("parameter real c_h   = %.9g " % sy["c_h"], wm)
+        self.assertIn("parameter real g_s   = %.9g " % sy["g_s"], wm)
+        self.assertEqual(wm.count("V(low"), 2)
+        fix = t["harrier_fix.v"]
+        self.assertIn("parameter integer NDATA = 16;", fix)
+        self.assertIn("reg [16:0] sr = 0, map = 0, alive = {17{1'b1}};", fix)
+        self.assertIn("if (spar) fdata_r <= sr[15:0] ^ map[15:0];", fix)
+
+    def test_two_matchers_have_one_pair_to_keep(self):
+        t = emit_blocks(engine.design_link(LinkSpec(name="harrier", repair=16, history=0)))
+        self.assertIn("module harrier_wm (p0, n0, t0, low0);", t["harrier_wm.vams"])
+        self.assertIn("harrier_wm  u_wm  (.p0(d00), .n0(d01), .t0(take[0]), .low0(low[0]));", t["harrier_lane.vams"])
+        self.assertIn("b = c[0];", t["harrier_fix.v"])
+        self.assertIn("input [0:0] c, low;", t["harrier_fix.v"])
+
+    def test_a_lane_with_matcher_errors_keeps_the_margin_as_read(self):
+        t = emit_blocks(engine.design_link(LinkSpec(name="harrier", repair=16, mm_offset=3e-3, mm_trials=5)))
+        self.assertIn(".p0(r00), .n0(r01)", t["harrier_lane.vams"])
+
+    def test_the_testbench_has_a_noise_source_on_each_lane(self):
+        tb = self.texts["harrier_tb.vams"]
+        for lane in (0, 1):
+            self.assertIn("harrier_nz   u_nz%d (.a(pad_r%d), .b(pad_n%d), .n0(nz%d[0])," % (lane, lane, lane, lane), tb)
+            self.assertIn(".pad%d(pad_n%d)" % (lane, lane), tb)
+            self.assertIn('$display("PGRIN lane=%%0d blocks=%%0d data=%%0d raw=%%0d repairs=%%0d found=%%0d", %d,'
+                          % lane, tb)
+        self.assertIn("`define PGRIN_NOISE 0", tb)
+        self.assertIn(".fdata(fdata), .fvalid(fvalid), .fixed(fixed), .flock(flock),", tb)
+        nz = self.texts["harrier_nz.vams"]
+        rp = self.design.blocks["repair"]
+        self.assertIn("parameter real lsb = %.9g;" % rp["nz_lsb"], nz)
+        self.assertEqual(rp["nz_lsb"], self.design.spec.swing / 512.0)
+        self.assertEqual(nz.count("`PGRIN_S(n"), rp["nz_bits"])
+        # A design without a repair has none of it.
+        plain = emit_blocks(engine.design_link(LinkSpec(name="harrier", lanes=2)))
+        self.assertFalse([f for f in plain if f.endswith(("_wm.vams", "_fix.v", "_nz.vams"))])
+        self.assertNotIn("PGRIN_NOISE", plain["harrier_tb.vams"])
+        self.assertNotIn("fdata", plain["harrier_rx.vams"])
+
+    def test_the_harness_runs_the_new_analog_blocks_as_cells(self):
+        with open(os.path.join(self.tmp, "vamos", "vcsAD.init")) as f:
+            ctl = f.read()
+        for block in ("harrier_wm", "harrier_nz"):
+            self.assertIn("use_spice -cell %s:%s_cell;" % (block, block), ctl)
+        with open(os.path.join(self.tmp, "vamos", "run.sh")) as f:
+            self.assertIn("../vams/harrier_fix.v", f.read())
+
+    def test_the_report_gives_both_error_rates(self):
+        with open(os.path.join(self.tmp, "harrier.md")) as f:
+            text = f.read()
+        self.assertIn("| Rate | 16 Gb/s, NRZ; 15.06 Gb/s of data |", text)
+        self.assertIn("for the data after repair,", text)
+        self.assertIn("on the line (target 1e-15): met |", text)
+        self.assertIn("| Repair | Blocks of 16 bits and their parity;", text)
+        self.assertIn("for each bit of data |", text)
+        with open(os.path.join(self.tmp, "harrier.json")) as f:
+            record = json.load(f)
+        self.assertEqual(record["spec"]["repair"], 16)
+        self.assertEqual(record["report"]["repair"]["block"], 17)
+        self.assertIn("nz_lsb", record["blocks"]["repair"])
+
+    def test_cli_gen_and_swing(self):
+        out = os.path.join(self.tmp, "cli")
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(main(["gen", "--name", "harrier", "--lanes", "2", "--repair", "16", "-o", out]), 0)
+        self.assertIn("after repair", said.getvalue())
+        for f in self.files:
+            with open(os.path.join(out, f)) as a, open(os.path.join(self.tmp, f)) as b:
+                self.assertEqual(a.read(), b.read(), f)
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(main(["gen", "--name", "harrier", "--repair", "20", "-o", out]), 2)
+        self.assertIn("whole number of words", said.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(main(["swing", "--repair", "64", "--repair-common", "0"]), 0)
+        text = said.getvalue()
+        self.assertIn("least swing that meets 1e-15 without repair:", text)
+        self.assertIn("with the repair of each block of 64:", text)
+
+    @unittest.skipUnless(shutil.which("openvaf-r"), "openvaf-r not on PATH")
+    def test_analog_blocks_compile_with_openvaf(self):
+        compile_analog(self, self.tmp, self.texts)
+
+    @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
+    def test_digital_and_structural_modules_elaborate(self):
+        elaborate(self, self.tmp, self.texts, "harrier_tb")
+
+
+REPAIR_BENCH = r"""`timescale 1fs/1fs
+// The serializer and the repair logic of '%(n)s' on their own: the bits as
+// sent, some decided wrong (errm), some never seen (dropm), each with a margin
+// (mgm) that a stand-in for the keeper holds the least of.
+module t;
+  reg clk = 0, smp = 0;
+  reg [%(wm1)d:0] tdata = 0;
+  reg [6:0] lfsr = 7'h5a;
+  wire tnext, d;
+  %(n)s_ser u_ser (.clk(clk), .tdata(tdata), .tnext(tnext), .d(d));
+  reg [%(cm1)d:0] c = 0, low = 0;
+  wire [%(cm1)d:0] take;
+  wire [%(dm1)d:0] fdata;
+  wire fvalid, fixed, flock;
+  %(n)s_fix u_fix (.smp(smp), .c(c), .low(low), .take(take), .fdata(fdata), .fvalid(fvalid),
+      .fixed(fixed), .flock(flock));
+  reg errm [0:%(nm1)d];
+  reg dropm [0:%(nm1)d];
+  reg [7:0] mgm [0:%(nm1)d];
+  integer i, w, h = 255, mg = 0;
+  always @(posedge take[0]%(take1)s) h = mg;
+  task next_word;
+    begin
+      for (w = 0; w < %(word)d; w = w + 1) begin
+        tdata[w] = lfsr[6] ^ lfsr[5];
+        lfsr = {lfsr[5:0], lfsr[6] ^ lfsr[5]};
+      end
+    end
+  endtask
+  always @(posedge clk) if (tnext) next_word;
+  initial begin
+    $readmemb("err.mem", errm);
+    $readmemb("drop.mem", dropm);
+    $readmemh("mg.mem", mgm);
+    next_word;
+    for (i = 0; i < %(nbits)d; i = i + 1) begin
+      #1000 clk = 1;
+      #100;
+      mg = mgm[i];
+      c = {%(nc)d{d ^ errm[i]}};
+      low = {%(nc)d{mg < h}};
+      if (!dropm[i]) begin
+        #1000 smp = 1;
+        #(%(tstb)d);
+        $display("R %%0d %%b %%b %%b %%b %%h", i, d, flock, fvalid, fixed, fdata);
+        smp = 0;
+      end else $display("D %%0d %%b", i, d);
+      clk = 0;
+      #1000;
+    end
+    $finish;
+  end
+endmodule
+"""
+
+
+def have_vvp():
+    """True when Icarus Verilog is there to compile a module and to run it."""
+    if not (shutil.which("iverilog") and shutil.which("vvp")):
+        return False
+    try:
+        return subprocess.run(["vvp", "-V"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+@unittest.skipUnless(have_vvp(), "iverilog and a vvp that runs are not on PATH")
+class TestRepairLogic(unittest.TestCase):
+    """The generated serializer and repair logic, run on their own (Icarus
+    Verilog): the parity that is sent, the blocks found from it, and the bit
+    that is flipped."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def play(self, tag, spec, err, margin, drop=None):
+        """(bits as sent, rows): a row for each bit the logic was given:
+        (number of the bit, flock, fvalid, fixed, fdata)."""
+        design = engine.design_link(spec)
+        s = design.spec
+        work = os.path.join(self.tmp, tag)
+        write_all(design, work)
+        n = len(err)
+        drop = [0] * n if drop is None else drop
+        for name, rows in (("err.mem", ["%d" % x for x in err]), ("drop.mem", ["%d" % x for x in drop]),
+                           ("mg.mem", ["%02x" % x for x in margin])):
+            with open(os.path.join(work, name), "w") as f:
+                f.write("\n".join(rows) + "\n")
+        with open(os.path.join(work, "t.v"), "w") as f:
+            f.write(REPAIR_BENCH % dict(
+                n=s.name, wm1=s.word - 1, word=s.word, cm1=s.history, nc=s.history + 1, dm1=s.repair - 1,
+                nm1=n - 1, nbits=n, tstb=4 * int(round(0.75 * design.tick * 1e15)),
+                take1=" or posedge take[1]" if s.history else ""))
+        vams = os.path.join(work, "vams")
+        run = subprocess.run(["iverilog", "-g2005", "-o", "t.vvp", "t.v", os.path.join(vams, s.name + "_ser.v"),
+                              os.path.join(vams, s.name + "_fix.v")], cwd=work,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        out = subprocess.run(["vvp", "t.vvp"], cwd=work, check=True, stdout=subprocess.PIPE,
+                             universal_newlines=True).stdout
+        sent, rows = [], []
+        for line in out.splitlines():
+            p = line.split()
+            if p and p[0] in ("R", "D"):
+                sent.append(int(p[2]))
+            if p and p[0] == "R":
+                rows.append((int(p[1]), int(p[3]), int(p[4]), int(p[5]) if p[5] in "01" else None, int(p[6], 16)))
+        return sent, rows
+
+    def run_plan(self, history):
+        """Blocks with one wrong bit that is the least sure, one that is not,
+        two wrong bits, a wrong parity bit and three wrong bits, in turn."""
+        import numpy as np
+        spec = LinkSpec(name="rep%d" % history, repair=16, history=history)
+        nb, nd, first = 17, 16, 30
+        n = nb * 330
+        rs = np.random.RandomState(7)
+        err = np.zeros(n, int)
+        margin = rs.randint(40, 200, n)
+        for k in range(first, 320, 4):
+            base, kind = k * nb, (k // 4) % 5
+            if kind == 0:
+                i = base + rs.randint(nb)
+                err[i], margin[i] = 1, 5
+            elif kind == 1:
+                i, j = base + rs.choice(nb, 2, replace=False)
+                err[i], margin[i], margin[j] = 1, 9, 5
+            elif kind == 2:
+                i, j = base + rs.choice(nb, 2, replace=False)
+                err[i] = err[j] = 1
+                margin[i], margin[j] = 5, 6
+            elif kind == 3:
+                err[base + nd], margin[base + nd] = 1, 5
+            else:
+                i, j, l = base + rs.choice(nb, 3, replace=False)
+                err[i] = err[j] = err[l] = 1
+                margin[i], margin[j], margin[l] = 5, 7, 8
+        sent, rows = self.play("plan%d" % history, spec, err, margin)
+        sent = np.array(sent)
+        # The serializer: every 17th bit makes the ones of its block even.
+        self.assertTrue((sent.reshape(-1, nb).sum(axis=1) % 2 == 0).all())
+        # The blocks are found within a dozen of them, and kept.
+        found = next(r[0] for r in rows if r[1] == 1)
+        self.assertLess(found, 12 * nb)
+        self.assertTrue(all(r[1] == 1 for r in rows if r[0] > found))
+        given = {r[0] // nb: r for r in rows if r[2] == 1}
+        self.assertTrue(all((r[0] + 1) % nb == 0 for r in given.values()))
+        repaired = left = 0
+        for k in range(first, n // nb):
+            sl = slice(k * nb, (k + 1) * nb)
+            got = sent[sl] ^ err[sl]
+            odd = int(got.sum() % 2)
+            if odd:
+                got[int(np.argmin(margin[sl]))] ^= 1        # the first of the least
+            self.assertIn(k, given)
+            self.assertEqual(given[k][3], odd, "block %d" % k)
+            self.assertEqual(given[k][4], sum(int(b) << i for i, b in enumerate(got[:nd])), "block %d" % k)
+            repaired += odd
+            left += int((got[:nd] != sent[sl][:nd]).sum())
+        return repaired, int(err.reshape(-1, nb)[first:, :nd].sum()), left
+
+    def test_the_least_certain_bit_is_the_one_flipped(self):
+        repaired, raw, left = self.run_plan(1)
+        # Of the 73 blocks with wrong bits, the 58 with one or three of them
+        # have a bit flipped (14 + 14 with one, 15 with a wrong parity bit,
+        # 15 with three).
+        self.assertEqual(repaired, 58)
+        # Of 98 wrong bits of data, 85 are left or made: two in a block where
+        # the wrong bit was not the least sure, the two the parity does not
+        # see, and two of three.  (run_plan checks every block against the
+        # rule; these are the plan's totals.)
+        self.assertEqual((raw, left), (98, 85))
+
+    def test_the_same_with_two_matchers(self):
+        self.assertEqual(self.run_plan(0), (58, 98, 85))
+
+    def test_blocks_lost_are_found_again(self):
+        # A bit that never arrives: every block after it ends a bit late.
+        spec = LinkSpec(name="slip", repair=16)
+        nb, nd, n = 17, 16, 17 * 300
+        drop = [0] * n
+        at = nb * 100 + 5
+        drop[at] = 1
+        sent, rows = self.play("slip", spec, [0] * n, [100] * n, drop)
+        lost = next(r[0] for r in rows if r[0] > at and r[1] == 0)
+        again = next(r[0] for r in rows if r[0] > lost and r[1] == 1)
+        self.assertLess(lost - at, 20 * nb)
+        self.assertLess(again - lost, 20 * nb)
+        tail = [r for r in rows if r[2] == 1 and r[0] > again]
+        self.assertGreater(len(tail), 100)
+        for r in tail:
+            self.assertEqual(r[0] % nb, nb - 1)                 # it ends at a parity bit as sent
+            self.assertEqual(r[4], sum(b << i for i, b in enumerate(sent[r[0] - nd:r[0]])))
+            self.assertEqual(r[3], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

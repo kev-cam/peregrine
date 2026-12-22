@@ -156,6 +156,10 @@ class LinkSpec:
     rx_gm: float = 20.0              # 1/V, a matcher's noise transconductance for each ampere of
                                      # full-scale integrator current (the SG13G2 twin has 21)
     cmp_noise: float = 0.5e-3        # V rms, a comparator's noise at its input
+    repair: int = 0                  # data bits in a block that carries a parity bit, for the repair
+                                     # of its least certain bit; 0 = no repair
+    repair_common: float = 1.0       # share of the slow noise's variance that is the same for all
+                                     # the bits of a block
     word: int = 16                   # parallel word width
 
     @property
@@ -167,7 +171,17 @@ class LinkSpec:
     def is_module(self):
         """True when the receiver is lanes and what they share, not a lane
         with its own timing generator and loops."""
-        return self.lanes > 1 or self.mismatch or self.trim_steps > 0
+        return self.lanes > 1 or self.mismatch or self.trim_steps > 0 or self.repair > 0
+
+    @property
+    def block(self):
+        """Bits a repair block has on the line: its data and their parity."""
+        return self.repair + 1 if self.repair else 0
+
+    @property
+    def data_rate(self):
+        """bit/s of data: the line's rate less the parity bits of the repair."""
+        return self.rate * self.repair / (self.repair + 1.0) if self.repair else self.rate
 
     @property
     def skew_left(self):
@@ -263,6 +277,14 @@ class LinkSpec:
             raise ValueError("temperature, rx_gm and cmp_noise must not be negative")
         if self.c_int <= 0:
             raise ValueError("c_int must be positive")
+        if self.repair:
+            # A block is whole words: the transmitter sends its parity after
+            # the last of them, and the receiver gives the block back as words.
+            if self.repair < 2 or self.repair > 1024 or self.repair % self.word:
+                raise ValueError("repair must be a whole number of words (word is %d), "
+                                 "at most 1024 bits" % self.word)
+        if not 0.0 <= self.repair_common <= 1.0:
+            raise ValueError("repair_common is a share: between 0 and 1")
         if self.xtalk_c < 0 or self.xtalk_l < 0:
             raise ValueError("xtalk_c and xtalk_l must not be negative")
         if 2.0 * self.xtalk_c >= self.c_per_m or 2.0 * self.xtalk_l >= self.l_per_m:

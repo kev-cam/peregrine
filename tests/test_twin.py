@@ -132,6 +132,53 @@ class TestTwinNetlist(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
+@unittest.skipUnless(HAVE_PDK and shutil.which("klayout"), "PDK_ROOT is not set or klayout is not on PATH")
+class TestWhatTheDevicesCover(unittest.TestCase):
+    """The twin's devices drawn one by one by the PDK's cell generators."""
+
+    SIZE = dict(units=1, c_int=15e-15, w_rst=6e-6)
+
+    def test_the_devices_are_the_netlist_s(self):
+        devs = dint_sg13g2.devices("x_dint_sg13g2", self.SIZE)
+        text = dint_sg13g2.netlist("x_dint_sg13g2", self.SIZE, dialect="ngspice")
+        mos = [d for d in devs if d["kind"] == "transistors"]
+        self.assertEqual(len(mos), len(re.findall(r"^x\w+ .* sg13_lv_[np]mos ", text, re.M)))
+        # The squarer: each pair one device and eight copies of it.
+        self.assertEqual(sorted(d["count"] for d in mos if d["name"] in ("a1", "a2", "b1", "b2")), [1, 1, 8, 8])
+        # Nine unit resistors: one, and eight side by side for an eighth of it.
+        self.assertEqual(sum(d["count"] for d in devs if d["kind"] == "resistors"), 1 + dint_sg13g2.RATIO)
+        caps = {d["name"]: d["params"]["C"] for d in devs if d["kind"] == "capacitors"}
+        self.assertEqual(caps, {"cb": "40f", "cint": "15f"})
+
+    def test_what_they_cover(self):
+        c = dint_sg13g2.cover("x_dint_sg13g2", self.SIZE)
+        # About 200 square micrometres, most of it transistors.
+        self.assertGreater(c["total"], 150e-12)
+        self.assertLess(c["total"], 300e-12)
+        self.assertAlmostEqual(sum(c["kinds"].values()), c["total"])
+        self.assertGreater(c["kinds"]["transistors"], c["kinds"]["capacitors"])
+        self.assertGreater(c["kinds"]["capacitors"], c["kinds"]["resistors"])
+        # A capacitor is drawn for its value: 40 fF at 1.5 fF a square micrometre, and its plate's edge.
+        cb = next(x for x in c["cells"] if x["name"] == "cb")
+        self.assertAlmostEqual(cb["width"] * cb["height"], 40.0, delta=3.0)
+        # A larger capacitor covers more.
+        more = dint_sg13g2.cover("x_dint_sg13g2", dict(self.SIZE, c_int=60e-15))
+        self.assertGreater(more["total"], c["total"] + 20e-12)
+
+    def test_the_summary_says_it_is_no_layout(self):
+        c = dint_sg13g2.cover("x_dint_sg13g2", self.SIZE)
+        d = engine.design_link(LinkSpec(name="x", rate=4e9, process="sg13g2"))
+        rec = dict(subckt="x_dint_sg13g2", size=self.SIZE, measured=dict(
+            gain_small=1.0, gain_full=1.0, gain_vs_cm={"0.2": 1.0}, baseline=0.0, out_min=0.0, out_max=0.0,
+            level_spread=0.0, level_settling=0.0, edge_asymmetry=0.0, sign_asymmetry=0.0, reset_residue=0.0,
+            hold_droop=0.0, rms_difference=0.0, max_difference=0.0, cover=c))
+        text = dint_sg13g2.summary(rec, d)
+        self.assertIn("devices cover     %.0f um^2" % (1e12 * c["total"]), text)
+        self.assertIn("no layout, which will be larger", text)
+        rec["measured"]["cover"] = None
+        self.assertIn("devices cover     not drawn", dint_sg13g2.summary(rec, d))
+
+
 class TestPdk(unittest.TestCase):
     def test_cards_carry_the_corner(self):
         cards = sg13g2.Cards()

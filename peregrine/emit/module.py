@@ -14,12 +14,16 @@ With a skew trim each lane makes its own ticks from the module's delayed
 clock, later by a code it finds itself.  With `track` the lane goes on finding
 it: that is then its timing loop, the module has no delay control and no
 `<name>_timing`, and what the lanes share is the clock and the gain loop.
+
+With `repair` each lane keeps the least margin of the block of bits going by
+(`<name>_wm`) and flips that bit if the block's parity fails (`<name>_fix`).
 """
 
 from .. import channel
 from ..engine import timing_class
 from ..spec import eng
 from .vams import _ANALOG_TOP, _fs, _header, matcher_names, num
+from ..repair import NOISE_BITS as _NOISE_BITS
 
 
 def streams(spec):
@@ -53,9 +57,12 @@ def module_blocks(design, out):
     errors = s.mm_offset > 0 or s.mm_gain > 0
     trim = s.trim_steps > 0
     track = s.track
+    fix = s.repair > 0
     tbits = max(1, (2 * s.trim_steps).bit_length())
     for sfx in ("_sync.vams", "_rx.vams", "_chan.vams", "_tb.vams") + (("_vcdl.vams",) if track else ()):
         del out[n + sfx]
+    if fix:
+        _repair_blocks(design, out)
 
     # ------------------------------------------------- a lane's skew trim
     if trim:
@@ -268,6 +275,21 @@ endmodule
                 n, kind, kind.strip(), ctx, rd, ctx, rd, ctx,
                 {"cmp": "c", "cmpql": "ql", "cmpqh": "qh"}[kind.strip()], ctx))
     rise, fall = (rd + "01", rd + "10") if hist else (rd + "01", rd + "00")
+    fix_ports = fix_decl = fix_inst = fix_note = ""
+    if fix:
+        cs = design.contexts
+        fix_ports = ", fdata, fvalid, fixed, flock"
+        fix_decl = ("  output [%d:0] fdata;                       // a block's data, repaired\n"
+                    "  output fvalid, fixed, flock;\n  wire [%d:0] low, take;\n" % (s.repair - 1, len(cs) - 1))
+        fix_inst = ("\n  %s_wm  u_wm  (%s);\n"
+                    "  %s_fix u_fix (.smp(smp), .c(c), .low(low), .take(take),\n"
+                    "      .fdata(fdata), .fvalid(fvalid), .fixed(fixed), .flock(flock));" % (
+                        n, ", ".join(".p%d(%s%d0), .n%d(%s%d1), .t%d(take[%d]), .low%d(low[%d])"
+                                     % (c, rd, c, c, rd, c, c, c, c, c) for c in cs), n))
+        fix_note = ("\n// The lane also keeps the least margin of the block of %d bits going by (%s_wm)\n"
+                    "// and, if the block's parity fails, flips the bit that had it (%s_fix): the\n"
+                    "// block's %d bits of data come out on fdata when fvalid is high."
+                    % (s.block, n, n, s.repair))
     extra_ports = (", " + ", ".join(dnets + rnets)) if errors else ""
     extra_decl = ("  output %s;\n  input %s;\n" % (", ".join(dnets), ", ".join(rnets))) if errors else ""
     inner = ["e" + x[2] for x in m] + ([] if errors else dnets)
@@ -312,15 +334,15 @@ endmodule
 
 // {nm} matchers: an expected-waveform generator and a difference integrator
 // for each symbol{histnote}.  The comparators rank them and {n}_des decides.
-{timing_note}{errnote}
+{timing_note}{errnote}{fix_note}
 module {n}_lane (pad, {timing_ports}, init, sync_en, {ctl},
-                 bitv, {bclk_port}dub, rdata, rdub, rvalid{extra_ports});
+                 bitv, {bclk_port}dub, rdata, rdub, rvalid{fix_ports}{extra_ports});
   inout pad;
   input init, sync_en;
 {timing_decl}  inout {ctl};
   output bitv, dub, rvalid;
   output [{wm1}:0] rdata, rdub;
-{extra_decl}`ifdef __VAMS_ENABLE__
+{fix_decl}{extra_decl}`ifdef __VAMS_ENABLE__
   electrical pad, {ctl}{extra_ports};
   electrical {inner};
 `else
@@ -334,9 +356,10 @@ module {n}_lane (pad, {timing_ports}, init, sync_en, {ctl},
       .bitv(bitv), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),
       .s1p(s1p), .s1m(s1m), .s0p(s0p), .s0m(s0m), .gd(gd){des_trn});
   {n}_asmp u_asmp (.m1({rise}), .m0({fall}), .s1p(s1p), .s1m(s1m), .s0p(s0p), .s0m(s0m),
-      .init(init), {ctl_conn});{tsmp_inst}
+      .init(init), {ctl_conn});{tsmp_inst}{fix_inst}
 endmodule
 """.format(n=n, nm=len(m), wm1=s.word - 1, cm1=len(design.contexts) - 1, ctl=ctl, ctl_conn=ctl_conn,
+           fix_ports=fix_ports, fix_decl=fix_decl, fix_inst=fix_inst, fix_note=fix_note,
            des_trn=(",\n      .train(tv), .td(td), .t1p(t1p), .t1m(t1m), .t0p(t0p), .t0m(t0m)"
                     if trim else ""),
            tsmp_inst=("\n  %s_tsmp u_tsmp (.m1(%s), .m0(%s), .t1p(t1p), .t1m(t1m), .t0p(t0p), .t0m(t0m),\n"
@@ -413,6 +436,9 @@ endmodule
                       "      .bclk(bclk[%d])," % (cport, cport, (i + 1) * tbits - 1, i * tbits, i))
         else:
             timing = ".rst(rst), .en(en), .smp(smp), .ph_e(ph_e), .ph_n(ph_n), .ph_l(ph_l),"
+        if fix:
+            ext = (",\n      .fdata(fdata[%d:%d]), .fvalid(fvalid[%d]), .fixed(fixed[%d]), .flock(flock[%d])"
+                   % ((i + 1) * s.repair - 1, i * s.repair, i, i, i)) + ext
         lanes_inst.append(
             "  %s_lane u_lane%d (.pad(pad%d), %s\n"
             "      .init(init), .sync_en(sync_en), %s, .bitv(bitv[%d]),\n"
@@ -449,14 +475,14 @@ endmodule
 
 """ + about + """  Lane i
 // receives pad<i> and gives bitv[i], dub[i], word i of rdata and rdub, and
-// bclk[i], whose falling edge is when bitv[i] and dub[i] may be taken.
-module {n}_rx ({pads}, clk, init, sync_en, coarse, {trim_port}bitv, bclk, dub, rdata, rdub, rvalid, {ctl});
+// bclk[i], whose falling edge is when bitv[i] and dub[i] may be taken.{fix_about}
+module {n}_rx ({pads}, clk, init, sync_en, coarse, {trim_port}bitv, bclk, dub, rdata, rdub, rvalid,{fix_port} {ctl});
   inout {pads};
   input clk, init, sync_en;
   input [7:0] coarse;
 {trim_decl}  output [{nm1}:0] bitv, bclk, dub, rvalid;
   output [{bm1}:0] rdata, rdub;
-  output {ctl};{watch}
+{fix_decl}  output {ctl};{watch}
 `ifdef __VAMS_ENABLE__
   electrical {pads}, {ctl};{melec}
 `else{mwire}
@@ -467,6 +493,14 @@ module {n}_rx ({pads}, clk, init, sync_en, coarse, {trim_port}bitv, bclk, dub, r
 endmodule
 """).format(n=n, nl=nl, pl="" if nl == 1 else "s", tb=tbits, pads=", ".join(pads), nm1=nl - 1,
            bm1=nl * w - 1, trim_port=trim_port, trim_decl=trim_decl, ctl=ctl,
+           fix_port=" fdata, fvalid, fixed, flock," if fix else "",
+           fix_decl=("  output [%d:0] fdata;                     // %d bits a lane\n"
+                     "  output [%d:0] fvalid, fixed, flock;\n" % (nl * s.repair - 1, s.repair, nl - 1)) if fix else "",
+           fix_about=("\n// Those are the bits as decided, the parity bits among them.  The data, with\n"
+                      "// each block's least certain bit repaired if its parity failed, is on fdata\n"
+                      "// (lane i's %d bits, the first received lowest) when fvalid[i] is high, with\n"
+                      "// bclk[i]; fixed[i] says a bit of that block was flipped, and flock[i] that the\n"
+                      "// lane has found where its blocks begin." % s.repair) if fix else "",
            watch=(" " * 33 + "// the gain control, to watch" if track else
                   " " * 28 + "// the alignment voltages, to watch"),
            shared_decl=shared_decl, shared_inst=shared_inst,
@@ -686,6 +720,8 @@ def _testbench(design, own_drv):
     prbs = streams(s)
     decl, gen, tx, chk, tally = [], [], [], [], []
     trim, track = s.trim_steps > 0, s.track
+    fix, nd = s.repair > 0, s.repair
+    nzb = b["repair"]["nz_bits"] if fix else 0
     tbits = max(1, (2 * s.trim_steps).bit_length())
     for i, (order, tap, seed) in enumerate(prbs):
         fs = _fs(late.get(i, 0.0) * design.ui)
@@ -724,6 +760,11 @@ def _testbench(design, own_drv):
         if track:
             # The codes the lane's timing loop goes over while its bits count.
             decl.append("  reg [%d:0] tlo%d = %d, thi%d = 0;" % (tbits - 1, lane, 2 ** tbits - 1, lane))
+        watch = ("\n      if (%s < tlo%d) tlo%d = %s;\n      if (%s > thi%d) thi%d = %s;"
+                 % (code, lane, lane, code, code, lane, lane, code)) if track else ""
+        if fix:
+            _repair_check(s, lane, order, tap, nzb, watch, decl, chk, tally)
+            continue
         chk.append("""  always @(negedge bclk[{lane}]) if (init === 1'b0 && seen{lane} < `PGRIN_NSYM) begin
     seen{lane} = seen{lane} + 1;
     if (seen{lane} > `PGRIN_SETTLE) begin
@@ -734,8 +775,7 @@ def _testbench(design, own_drv):
     chk{lane} = {{chk{lane}[{om2}:0], bitv[{lane}]}};
     if (seen{lane} == `PGRIN_NSYM) done{lane} = 1'b1;
   end""".format(lane=lane, om1=order - 1, om2=order - 2, tm1=tap - 1,
-                watch=("\n      if (%s < tlo%d) tlo%d = %s;\n      if (%s > thi%d) thi%d = %s;"
-                       % (code, lane, lane, code, code, lane, lane, code)) if track else ""))
+                watch=watch))
         tally.append("""    $display("PGRIN lane=%0d bits=%0d errors=%0d dubious=%0d ones=%0d", {lane}, nbits, nerr{lane}, ndub{lane}, nones{lane});
     if (!(nerr{lane} == 0 && 3 * nones{lane} > nbits && 3 * nones{lane} < 2 * nbits)) bad = bad + 1;
     nerr = nerr + nerr{lane}; ndub = ndub + ndub{lane}; nones = nones + nones{lane};""".format(lane=lane))
@@ -758,7 +798,14 @@ def _testbench(design, own_drv):
     rpads = ", ".join("pad_r%d" % i for i in range(lines))
     chan_ports = ", ".join([".a%d(pad_t%d)" % (i, i) for i in range(lines)]
                            + [".b%d(pad_r%d)" % (i, i) for i in range(lines)])
-    rx_pads = ", ".join(".pad%d(pad_r%d)" % (lane, line) for lane, line in enumerate(of_lane))
+    rx_pads = ", ".join(".pad%d(pad_%s%d)" % (lane, "n" if fix else "r", lane if fix else line)
+                        for lane, line in enumerate(of_lane))
+    if fix:
+        # Each lane's line goes to the receiver through the noise source.
+        rpads += ", " + ", ".join("pad_n%d" % lane for lane in range(nl))
+        tx.append("\n".join("  %s_nz   u_nz%d (.a(pad_r%d), .b(pad_n%d), %s);" % (
+            n, lane, line, lane, ", ".join(".n%d(nz%d[%d])" % (i, lane, i) for i in range(nzb)))
+            for lane, line in enumerate(of_lane)))
     return _header(design, (n + "_tb", "module testbench"), "Testbench") + """`timescale 1fs/1fs
 
 // {lines} PRBS stream{pl} through the channel and the {nl}-lane {n}_rx, each lane
@@ -768,7 +815,7 @@ def _testbench(design, own_drv):
 //   PGRIN_NSYM      symbols to send
 //   PGRIN_SETTLE    symbols before errors count
 //   PGRIN_HOLD      defined: the alignment loops stay where they start
-{trainhelp}// Each lane's bits are taken on its own clock (bclk[i]) and the run ends
+{trainhelp}{fixhelp}// Each lane's bits are taken on its own clock (bclk[i]) and the run ends
 // when every lane has given PGRIN_NSYM of them.
 `ifndef PGRIN_SKEW_FS
  `define PGRIN_SKEW_FS 0
@@ -782,7 +829,7 @@ def _testbench(design, own_drv):
 `ifndef PGRIN_SETTLE
  `define PGRIN_SETTLE 100
 `endif
-{traindef}
+{traindef}{fixdef}
 module {n}_tb;
   reg clk_rx = 1'b0, init_r = 1'b1, sync_en = 1'b0;
   wire init;
@@ -790,7 +837,7 @@ module {n}_tb;
 {decl}
   wire [{nm1}:0] bitv, bclk, dub, rvalid;
   wire [{bm1}:0] rdata, rdub;
-  wire [7:0] coarse = `PGRIN_COARSE;
+{fix_decl}  wire [7:0] coarse = `PGRIN_COARSE;
 `ifdef __VAMS_ENABLE__
   electrical {tpads}, {rpads}, {ctl};
 `else
@@ -803,7 +850,7 @@ module {n}_tb;
 {tx}
   {n}_chan u_chan ({chan_ports});
   {n}_rx   u_rx   ({rx_pads}, .clk(clk_rx), .init(init), .sync_en(sync_en), .coarse(coarse),{trim_conn}
-      .bitv(bitv), .bclk(bclk), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),
+      .bitv(bitv), .bclk(bclk), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),{fix_conn}
       {ctl_conn});
 
 {gen}
@@ -843,6 +890,18 @@ endmodule
            half=half, ui=ui, chk="\n".join(chk), tally="\n".join(tally),
            all_done=" & ".join("done%d" % i for i in range(nl)),
            trim_conn=" .train(train), .trim(trim)," if trim else "",
+           fix_conn="\n      .fdata(fdata), .fvalid(fvalid), .fixed(fixed), .flock(flock)," if fix else "",
+           fix_decl=("  wire [%d:0] fdata;\n  wire [%d:0] fvalid, fixed, flock;\n" % (nl * nd - 1, nl - 1)
+                     if fix else ""),
+           fixhelp=("//   PGRIN_NOISE     noise put on each lane's line once the settling is over: counts of\n"
+                    "//                   %s V for each step of a number that is the sum of %d coin\n"
+                    "//                   tosses less %d, new every symbol (0: none)\n"
+                    "// The streams carry a parity bit after every %d bits (%s_ser), and what is\n"
+                    "// checked is the data the lanes give after their repair (fdata): a reference\n"
+                    "// finds the stream in it and then runs on its own.  The bits as decided are\n"
+                    "// checked against the same reference, to count what the repair had to do.\n"
+                    % (num(b["repair"]["nz_lsb"]), _NOISE_BITS, _NOISE_BITS // 2, nd, n) if fix else ""),
+           fixdef="`ifndef PGRIN_NOISE\n `define PGRIN_NOISE 0\n`endif\n" if fix else "",
            ctl=ctl, ctl_conn=".vgn(vgn)" if track else ".vph(vph), .vgn(vgn)",
            drift=" + `PGRIN_DRIFT_FS" if track else "",
            trainhelp=("//   PGRIN_DRIFT_FS  fs the receiver's clock period is longer than the transmitters':\n"
@@ -856,3 +915,230 @@ endmodule
                      "    #(6 * %d) train_r = 1'b1;\n    #(`PGRIN_TRAIN * %d) train_r = 1'b0;\n" % (ui, ui)
                      if trim else ""),
            trainsym="`PGRIN_TRAIN" if trim and not track else "0")
+
+
+def _repair_blocks(design, out):
+    """The blocks of the repair: a lane's keeper of the least margin, its
+    repair logic, and the noise the testbench puts on a lane's line."""
+    s, b = design.spec, design.blocks
+    n, rp = s.name, b["repair"]
+    cs = design.contexts
+    nd, nb = s.repair, s.block
+    ports = sum((["p%d" % c, "n%d" % c, "t%d" % c, "low%d" % c] for c in cs), [])
+    out[n + "_wm.vams"] = _header(design, (n + "_wm", "keeper of a block's least margin"), "Analog") + _ANALOG_TOP + """\
+// A decision's margin is how far apart its two matchers read (p and n).  This
+// holds the least margin of the block so far, and says for each pair of
+// matchers whether its margin now is under that (low).  The lane's repair
+// logic ({n}_fix) looks at low when a bit is decided; if the bit is the least
+// sure so far it has the margin kept (t) and notes the bit's place.
+module {n}_wm ({ports});
+  input {ins};
+  output {outs};
+  electrical {ports};
+  electrical h;                               // the least margin so far
+  parameter real vdd   = {vdd};
+  parameter real c_h   = {ch} from (0:inf);
+  parameter real g_s   = {gs} from (0:inf);
+  parameter real v_lin = {vlin} from (0:inf); // input range of the comparison
+  parameter real v_min = 1.0e-4 from (0:inf); // rounds the magnitude where it is nothing
+  parameter real g_lk  = 1.0e-9 from (0:inf); // leak: defines the node at DC
+  real {mdecl};
+  analog begin
+{meqs}
+    I(h) <+ ddt(c_h * V(h)) + g_lk * V(h)
+{takes};
+{lows}
+  end
+endmodule
+""".format(n=n, ports=", ".join(ports),
+           ins=", ".join(p for p in ports if not p.startswith("low")),
+           outs=", ".join(p for p in ports if p.startswith("low")),
+           vdd=num(s.vdd), ch=num(rp["c_h"]), gs=num(rp["g_s"]), vlin=num(rp["v_lin"]),
+           mdecl=", ".join("m%d" % c for c in cs),
+           meqs="\n".join("    m%d = sqrt(pow(V(p%d) - V(n%d), 2) + v_min * v_min);" % (c, c, c) for c in cs),
+           takes="\n".join("              + g_s * `PGRIN_S(t%d) * (V(h) - m%d)" % (c, c) for c in cs),
+           lows="\n".join("    V(low%d) <+ 0.5 * vdd * (1.0 + tanh((V(h) - m%d) / v_lin));" % (c, c) for c in cs))
+
+    hist = s.history
+    out[n + "_fix.v"] = _header(design, (n + "_fix", "repair of a block's least certain bit"), "Digital") + """`timescale 1fs/1fs
+
+// A block is {nd} bits of data and one of parity ({n}_ser sends it): an even
+// number of ones.  As a block goes by, this notes which of its bits was
+// decided with the least margin: the keeper ({n}_wm) says when a bit's margin
+// is under the least so far (low), the margin is then kept (take) and the
+// place marked in a map of the block, one bit of it set.  At the end of the
+// block, if the parity fails, the block is XORed with the map: the least
+// certain bit is flipped.  The {nd} bits of data come out on fdata, the first
+// received in bit 0, with fvalid high for one symbol; fixed says a bit was
+// flipped.{histnote}
+//
+// Where the blocks begin is found from the parity itself.  Every place a
+// block could end is tried at once: a place is dropped when the {nb} bits up to
+// it have odd parity, and when one place is left and has held for {lock} blocks
+// the blocks are found (flock).  They count as lost again when {lose} of the last
+// 16 failed their parity, which a link that works does not come near.
+module {n}_fix (smp, c, low, take, fdata, fvalid, fixed, flock);
+  input smp;
+  input [{cm1}:0] c, low;
+  output [{cm1}:0] take;
+  output [{dm1}:0] fdata;
+  output fvalid, fixed, flock;
+  parameter integer NDATA = {nd};             // data bits of a block
+  parameter integer LOCK  = {lock};
+  parameter integer LOSE  = {lose};
+  parameter integer TSTB  = {tstb};           // fs, width of the strobe that keeps a margin
+  reg [{nd}:0] sr = 0, map = 0, alive = {{{nb}{{1'b1}}}};
+  reg [{dm1}:0] fdata_r = 0;
+  reg [15:0] bad = 0;
+  reg [{cm1}:0] take_r = 0;
+  reg fvalid_r = 1'b0, fixed_r = 1'b0, lock_r = 1'b0;
+  reg prev = 1'b0, spar = 1'b0, b, l, ctx;
+  integer j = 0, k = 0, cnt = {nb}, age = 0, seen = 0, nbad, i;
+  assign take = take_r;
+  assign fdata = fdata_r;
+  assign fvalid = fvalid_r;
+  assign fixed = fixed_r;
+  assign flock = lock_r;
+  always @(posedge smp) begin
+    ctx = {ctxsel};
+    b = {bsel};
+    l = {lsel};
+    prev = b;
+    fvalid_r <= 1'b0;
+    fixed_r <= 1'b0;
+    // The last {nb} bits, the oldest in bit 0, and their parity.
+    spar = spar ^ b ^ sr[0];
+    sr = {{b, sr[{nd}:1]}};
+    if (lock_r) begin
+      if (j == 0 || l) begin
+        map = 0;
+        map[j] = 1'b1;
+        {takeset}
+      end
+      if (j == NDATA) begin
+        if (spar) fdata_r <= sr[{dm1}:0] ^ map[{dm1}:0];
+        else fdata_r <= sr[{dm1}:0];
+        fvalid_r <= 1'b1;
+        fixed_r <= spar;
+        bad = {{bad[14:0], spar}};
+        nbad = 0;
+        for (i = 0; i < 16; i = i + 1) nbad = nbad + bad[i];
+        if (nbad >= LOSE) begin
+          lock_r <= 1'b0;
+          alive = {{{nb}{{1'b1}}}}; cnt = {nb}; age = 0; k = 0;
+        end
+        j = 0;
+      end else
+        j = j + 1;
+    end else begin
+      if (seen <= NDATA) seen = seen + 1;
+      if (seen > NDATA) begin
+        if (alive[k] && spar) begin
+          alive[k] = 1'b0; cnt = cnt - 1;
+        end
+        if (cnt == 0) begin
+          alive = {{{nb}{{1'b1}}}}; cnt = {nb}; age = 0;
+        end else if (cnt == 1 && alive[k] && age >= LOCK) begin
+          lock_r <= 1'b1; j = 0; bad = 0;
+        end
+        if (k == NDATA) age = age + 1;
+      end
+      k = (k == NDATA) ? 0 : k + 1;
+    end
+    #(TSTB) take_r = 0;
+  end
+endmodule
+""".format(n=n, nd=nd, nb=nb, dm1=nd - 1, cm1=len(cs) - 1, lock=rp["lock"], lose=rp["lose"],
+           tstb=_fs(0.75 * design.tick),
+           histnote=("  The bit is decided here as {n}_des decides it: by the\n"
+                     "// comparator of the pair of matchers the bit before selects.").format(n=n) if hist else "",
+           ctxsel="prev" if hist else "1'b0",
+           bsel="ctx ? c[1] : c[0]" if hist else "c[0]",
+           lsel="ctx ? low[1] : low[0]" if hist else "low[0]",
+           takeset="if (ctx) take_r[1] = 1'b1; else take_r[0] = 1'b1;" if hist else "take_r[0] = 1'b1;")
+
+    bits = rp["nz_bits"]
+    pins = ["n%d" % i for i in range(bits)]
+    out[n + "_nz.vams"] = _header(design, (n + "_nz", "noise on a lane's line"), "Analog (testbench)") + _ANALOG_TOP + """\
+// Puts the testbench's noise on a lane's line: b follows a, the line at the
+// receiver, with {lsb} V for each count of the {bits}-bit number n above {mid}.  It
+// is not part of the IP.  The behavioral blocks have no noise of their own,
+// and a repair has nothing to do without some.
+module {n}_nz (a, b, {pins});
+  inout a, b;
+  input {pins};
+  electrical a, b, {pins};
+  parameter real vdd = {vdd};
+  parameter real lsb = {lsb};
+  analog begin
+    V(b, a) <+ lsb * ({sum}
+                      - {mid}.0);
+  end
+endmodule
+""".format(n=n, bits=bits, mid=2 ** (bits - 1), pins=", ".join(pins), vdd=num(s.vdd), lsb=num(rp["nz_lsb"]),
+           sum="\n                      + ".join("%d.0 * `PGRIN_S(n%d)" % (2 ** i, i) for i in range(bits)))
+
+
+def _repair_check(s, lane, order, tap, nzb, watch, decl, chk, tally):
+    """A lane's part of the testbench when the lanes repair: its noise, and the
+    check of the data it gives after repair and of its bits as decided."""
+    nd = s.repair
+    decl.append(
+        "  reg [%d:0] raw%d = 0;                         // the last %d bits as decided\n"
+        "  integer syn%d = 0, nblk%d = 0, ndat%d = 0, nraw%d = 0, nrep%d = 0, cj%d;\n"
+        "  reg ce%d, cx%d, cy%d;\n"
+        "  reg [30:0] nlf%d = 31'h%08x;                  // the lane's noise: x^31 + x^28 + 1\n"
+        "  reg [%d:0] nzr%d = %d;\n  wire [%d:0] nz%d;\n  assign nz%d = nzr%d;\n"
+        "  integer nsum%d, nj%d;"
+        % (nd, lane, s.block, lane, lane, lane, lane, lane, lane, lane, lane, lane,
+           lane, (0x2C0FFEE1 + 0x01234567 * lane) % 0x7FFFFFFF or 1,
+           nzb - 1, lane, 2 ** (nzb - 1), nzb - 1, lane, lane, lane, lane, lane))
+    chk.append("""  always @(negedge bclk[{lane}]) if (init === 1'b0 && seen{lane} < `PGRIN_NSYM) begin
+    seen{lane} = seen{lane} + 1;
+    raw{lane} = {{bitv[{lane}], raw{lane}[{nd}:1]}};
+    if (seen{lane} > `PGRIN_SETTLE) begin
+      if (dub[{lane}] === 1'b1) ndub{lane} = ndub{lane} + 1;
+      if (bitv[{lane}] === 1'b1) nones{lane} = nones{lane} + 1;{watch}
+    end
+    if (fvalid[{lane}] === 1'b1) begin
+      // A block: its data after repair (cx) and as decided (cy), bit by bit
+      // against what the stream gives next (ce).
+      for (cj{lane} = 0; cj{lane} < {nd}; cj{lane} = cj{lane} + 1) begin
+        cx{lane} = fdata[{base} + cj{lane}];
+        cy{lane} = raw{lane}[cj{lane}];
+        ce{lane} = chk{lane}[{om1}] ^ chk{lane}[{tm1}];
+        if (syn{lane} < {need}) begin
+          // Finding the stream: the reference follows the data.
+          if (cx{lane} === ce{lane}) syn{lane} = syn{lane} + 1; else syn{lane} = 0;
+          chk{lane} = {{chk{lane}[{om2}:0], cx{lane}}};
+        end else begin
+          if (seen{lane} > `PGRIN_SETTLE) begin
+            ndat{lane} = ndat{lane} + 1;
+            if (cx{lane} !== ce{lane}) nerr{lane} = nerr{lane} + 1;
+            if (cy{lane} !== ce{lane}) nraw{lane} = nraw{lane} + 1;
+          end
+          chk{lane} = {{chk{lane}[{om2}:0], ce{lane}}};
+        end
+      end
+      if (seen{lane} > `PGRIN_SETTLE && syn{lane} >= {need}) begin
+        nblk{lane} = nblk{lane} + 1;
+        if (fixed[{lane}] === 1'b1) nrep{lane} = nrep{lane} + 1;
+      end
+    end
+    if (seen{lane} == `PGRIN_NSYM) done{lane} = 1'b1;
+  end
+  // The lane's noise: new while its integrators are being reset.
+  always @(negedge bclk[{lane}]) begin
+    nsum{lane} = 0;
+    for (nj{lane} = 0; nj{lane} < {tosses}; nj{lane} = nj{lane} + 1) begin
+      nsum{lane} = nsum{lane} + (nlf{lane}[30] ^ nlf{lane}[27]);
+      nlf{lane} = {{nlf{lane}[29:0], nlf{lane}[30] ^ nlf{lane}[27]}};
+    end
+    if (seen{lane} >= `PGRIN_SETTLE) nzr{lane} <= {mid} + (nsum{lane} - {half}) * `PGRIN_NOISE;
+    else nzr{lane} <= {mid};
+  end""".format(lane=lane, nd=nd, base=lane * nd, om1=order - 1, om2=order - 2, tm1=tap - 1,
+                need=2 * order, watch=watch, tosses=_NOISE_BITS, half=_NOISE_BITS // 2, mid=2 ** (nzb - 1)))
+    tally.append("""    $display("PGRIN lane=%0d bits=%0d errors=%0d dubious=%0d ones=%0d", {lane}, nbits, nerr{lane}, ndub{lane}, nones{lane});
+    $display("PGRIN lane=%0d blocks=%0d data=%0d raw=%0d repairs=%0d found=%0d", {lane}, nblk{lane}, ndat{lane}, nraw{lane}, nrep{lane}, flock[{lane}]);
+    if (!(nerr{lane} == 0 && nblk{lane} > 0 && 3 * nones{lane} > nbits && 3 * nones{lane} < 2 * nbits)) bad = bad + 1;
+    nerr = nerr + nerr{lane}; ndub = ndub + ndub{lane}; nones = nones + nones{lane};""".format(lane=lane))

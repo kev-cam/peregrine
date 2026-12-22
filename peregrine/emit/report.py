@@ -54,6 +54,19 @@ def rx_noise_text(design):
                 eng(x["comparator"], "V")))
 
 
+def repair_text(design):
+    """What a repair block is, and what the repair has to reckon with."""
+    s, x = design.spec, design.report["repair"]
+    text = ("blocks of %d bits and their parity; the lane flips the block's least certain bit if the parity "
+            "fails.  %s of data" % (x["data"], eng(x["data_rate"], "b/s")))
+    text += ("; %g%% of the slow noise taken as the same for a whole block" % (100.0 * x["common"])
+             if s.noise_slow else "")
+    if x["q_next"] is not None:
+        text += ("; the bit after a wrong one is read with the other history's matchers, where the worst "
+                 "margin is %.1f sigma" % x["q_next"])
+    return text
+
+
 def tolerance_text(r):
     """How far a lane may be from where the alignment sits."""
     t, g, ui = r["timing_tolerance"], r["gain_tolerance"], r["ui"]
@@ -144,7 +157,8 @@ def report_text(design):
         "",
         "| | |",
         "|---|---|",
-        "| Rate | %s, NRZ |" % eng(s.rate, "b/s"),
+        "| Rate | %s, NRZ%s |" % (eng(s.rate, "b/s"),
+                                 "; %s of data" % eng(s.data_rate, "b/s") if s.repair else ""),
         "| Process | %s |" % (s.process or "none: ideal blocks only"),
         "| Channel | %s, %s: %s, %s, %s per metre |" % (
             s.channel, eng(s.length, "m"), eng(s.r_per_m, "ohm"), eng(s.l_per_m, "H"),
@@ -171,7 +185,9 @@ def report_text(design):
         "| Worst margin | %s at the integrator outputs, %.1f sigma |" % (
             eng(r["v_margin_min"], "V"), r["q_min"]),
         "| Estimated BER | %s (target %.3g): %s |" % (
-            ber_text(r["ber"]), r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
+            (ber_text(r["ber"]) + " for the data after repair, %s on the line" % ber_text(r["ber_raw"]))
+            if s.repair else ber_text(r["ber"]), r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
+    ] + (["| Repair | %s |" % (repair_text(design)[0].upper() + repair_text(design)[1:])] if s.repair else []) + [
         "| Receiver noise | %s |" % rx_noise_text(design),
         "| Timing lock | %+.2f%% of a symbol from the designed window |" % (
             100.0 * r["lock_offset"] / r["ui"]),
@@ -188,7 +204,9 @@ def report_text(design):
         "| %s | %s |" % ("Module" if i == 0 else "", x[0].upper() + x[1:])
         for i, x in enumerate(module_lines(design))] + [
         "| Alignment loops | time constant %g symbols |" % s.sync_tc,
-        "| Line energy | %s per bit |" % eng(r["energy_line"], "J"),
+        "| Line energy | %s per bit%s |" % (
+            eng(r["energy_line"], "J"),
+            ", %s for each bit of data" % eng(r["repair"]["energy_data"], "J") if s.repair else ""),
         "",
         "The BER is an estimate from the listed noise (%s/sqrt(Hz) white, %s slow, "
         "%g UI jitter), the" % (eng(s.noise_density, "V"), eng(s.noise_slow, "V"), s.jitter),

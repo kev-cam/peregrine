@@ -40,13 +40,15 @@ import math
 import numpy as np
 from scipy.signal import fftconvolve
 
-from . import channel
+from . import channel, repair
 from .engine import _Eval, _margins, _used_templates, qfunc, receiver_noise
 
 STEP = 2                # samples between tabulated window positions
 KEEP = 16               # patterns kept for each matcher at each position: the least margins
 READ_SYMBOLS = 8192     # random symbols a lane's readings are measured over
 READ_SEED = 20261222    # their stream: a design's figures do not move with mm_seed
+PAIR_ALONE = 16         # patterns of a lane whose pairs a repair counts one by one,
+PAIR_GROUPS = 16        # and groups the others it keeps are put in
 
 
 def matcher_index(history, ctx, sym):
@@ -83,16 +85,33 @@ class Tables:
         uw = np.stack([unit[(c, 1 - y)] for c, y in zip(ctx, cur)])
         c_r = (w * ur * ur).sum(axis=1) * dt
         c_w = (w * uw * uw).sum(axis=1) * dt
-        a, b_r, b_w, sig, xt = [], [], [], [], []
+        # With repair, the bit after a wrong one counts as well: it is read
+        # with the matchers of the other history (`o`: the same tables for them).
+        other = bool(s.repair and s.history)
+        if other:
+            uro = np.stack([unit[(1 - c, y)] for c, y in zip(ctx, cur)])
+            uwo = np.stack([unit[(1 - c, 1 - y)] for c, y in zip(ctx, cur)])
+            c_ro = (w * uro * uro).sum(axis=1) * dt
+            c_wo = (w * uwo * uwo).sum(axis=1) * dt
+        a, b_r, b_w, sig, xt, lev = [], [], [], [], [], []
+        b_ro, b_wo, sig_o, xt_o, lev_o = [], [], [], [], []
         for k in self.shifts:
             rows, _ = ev.rows(lock_shift + int(k))
             a.append((w * rows * rows).sum(axis=1) * dt)
             b_r.append((w * rows * ur).sum(axis=1) * dt)
             b_w.append((w * rows * uw).sum(axis=1) * dt)
-            _, sg, _, x = _margins(ev, d, unit, lock_shift + int(k))
+            _, sg, _, x, lv = _margins(ev, d, unit, lock_shift + int(k))
             sig.append(sg)
             xt.append(x)
-        a, b_r, b_w, sig, xt = (np.array(v) for v in (a, b_r, b_w, sig, xt))
+            lev.append(lv)
+            if other:
+                b_ro.append((w * rows * uro).sum(axis=1) * dt)
+                b_wo.append((w * rows * uwo).sum(axis=1) * dt)
+                _, sg, _, x, lv = _margins(ev, d, unit, lock_shift + int(k), other=True)
+                sig_o.append(sg)
+                xt_o.append(x)
+                lev_o.append(lv)
+        a, b_r, b_w, sig, xt, lev = (np.array(v) for v in (a, b_r, b_w, sig, xt, lev))
 
         # The timing and gain detectors: the mean mismatch of the falling and
         # of the rising edges, each against its own matcher's template.
@@ -105,18 +124,31 @@ class Tables:
 
         # The decision: only the patterns that can come out worst are kept.
         q0 = (a - 2 * b_w + c_w - (a - 2 * b_r + c_r) - xt) / np.maximum(sig, 1e-300)
+        ranked = [q0]
+        if other:
+            b_ro, b_wo, sig_o, xt_o, lev_o = (np.array(v) for v in (b_ro, b_wo, sig_o, xt_o, lev_o))
+            ranked.append((a - 2 * b_wo + c_wo - (a - 2 * b_ro + c_ro) - xt_o) / np.maximum(sig_o, 1e-300))
         keep = set()
-        for c in sorted(set(ctx)):
-            for y in (0, 1):
-                idx = np.nonzero((ctx == c) & (cur == y))[0]
-                for row in q0[:, idx]:
-                    keep.update(idx[np.argsort(row)[:KEEP]].tolist())
+        for q in ranked:
+            for c in sorted(set(ctx)):
+                for y in (0, 1):
+                    idx = np.nonzero((ctx == c) & (cur == y))[0]
+                    for row in q[:, idx]:
+                        keep.update(idx[np.argsort(row)[:KEEP]].tolist())
         keep = np.array(sorted(keep))
         self.npat = npat
-        self.a, self.b_r, self.b_w, self.sig, self.xt = (v[:, keep] for v in (a, b_r, b_w, sig, xt))
+        self.a, self.b_r, self.b_w, self.sig, self.xt, self.lev = (
+            v[:, keep] for v in (a, b_r, b_w, sig, xt, lev))
         self.c_r, self.c_w = c_r[keep], c_w[keep]
         self.m_r = np.array([matcher_index(s.history, c, y) for c, y in zip(ctx[keep], cur[keep])])
         self.m_w = np.array([matcher_index(s.history, c, 1 - y) for c, y in zip(ctx[keep], cur[keep])])
+        self.o = None
+        if other:
+            self.o = dict(
+                b_r=b_ro[:, keep], b_w=b_wo[:, keep], sig=sig_o[:, keep], xt=xt_o[:, keep],
+                lev=lev_o[:, keep], c_r=c_ro[keep], c_w=c_wo[keep],
+                m_r=np.array([matcher_index(s.history, 1 - c, y) for c, y in zip(ctx[keep], cur[keep])]),
+                m_w=np.array([matcher_index(s.history, 1 - c, 1 - y) for c, y in zip(ctx[keep], cur[keep])]))
         self._line = (d, unit, tau_idx + lock_shift, f_key, r_key)
         self.read = None
 
@@ -318,6 +350,8 @@ class Module:
         self.rx = receiver_noise(s)
         if noiseless:
             self.rx = dict.fromkeys(self.rx, 0.0)
+        # Of the slow noise on the line, what all the bits of a repair block share.
+        self.v_common = s.repair_common * s.noise_slow ** 2
         if self.trim_n:
             # What a lane's trim detector has to tell late from early through.
             for t in set(tabs.values()):
@@ -490,24 +524,50 @@ class Module:
 
     # -- decisions ---------------------------------------------------------
     def margins(self, err, z, gain):
-        """(worst margin in sigma, BER) of each lane with its window at z and
-        its templates at gain, at the worse end of the amplitude dither."""
+        """(worst margin in sigma, BER, BER on the line) of each lane with its
+        window at z and its templates at gain, at the worse end of the
+        amplitude dither.  With repair the BER is the data's, after the
+        repair of each block's least certain bit (repair.py); without, it is
+        the line's."""
         n = self.n
-        q_min, ber = np.full(n, np.inf), np.zeros(n)
+        q_min, ber, raw = np.full(n, np.inf), np.zeros(n), np.zeros(n)
         for tab, lanes in self.groups:
             a, b_r, b_w, sig, xt = (tab.at(t, z[lanes]) for t in (tab.a, tab.b_r, tab.b_w, tab.sig, tab.xt))
             swing = err["swing"][lanes][:, None]
-            k_r, k_w = 1.0 + err["gam"][lanes][:, tab.m_r], 1.0 + err["gam"][lanes][:, tab.m_w]
-            o_r, o_w = err["off"][lanes][:, tab.m_r], err["off"][lanes][:, tab.m_w]
+
+            def read(c_r, c_w, b_r, b_w, sig, xt, m_r, m_w, g):
+                """Margin in volts and its variance, for the matchers m_r
+                (the right symbol's) and m_w."""
+                d_r = swing ** 2 * a - 2.0 * swing * g * b_r + g * g * c_r
+                d_w = swing ** 2 * a - 2.0 * swing * g * b_w + g * g * c_w
+                k_r, k_w = 1.0 + err["gam"][lanes][:, m_r], 1.0 + err["gam"][lanes][:, m_w]
+                o_r, o_w = err["off"][lanes][:, m_r], err["off"][lanes][:, m_w]
+                m = self.k_int * (k_w * d_w - k_r * d_r - g * xt) + (o_w - o_r)
+                return m, (self.k_int * g * sig) ** 2 + self.rx["decision"]
+
             for sign in (+1.0, -1.0):
                 g = (gain[lanes] * (1.0 + sign * self.eps))[:, None]
-                d_r = swing ** 2 * a - 2.0 * swing * g * b_r + g * g * tab.c_r
-                d_w = swing ** 2 * a - 2.0 * swing * g * b_w + g * g * tab.c_w
-                m = self.k_int * (k_w * d_w - k_r * d_r - g * xt) + (o_w - o_r)
-                q = m / np.maximum(np.sqrt((self.k_int * g * sig) ** 2 + self.rx["decision"]), 1e-300)
+                m, var = read(tab.c_r, tab.c_w, b_r, b_w, sig, xt, tab.m_r, tab.m_w, g)
+                q = m / np.maximum(np.sqrt(var), 1e-300)
                 q_min[lanes] = np.minimum(q_min[lanes], q.min(axis=1))
-                ber[lanes] = np.maximum(ber[lanes], qfunc(q).sum(axis=1) / tab.npat)
-        return q_min, ber
+                line = qfunc(q).sum(axis=1) / tab.npat
+                raw[lanes] = np.maximum(raw[lanes], line)
+                if self.spec.repair:
+                    own = repair.reduce(m, var, self.k_int * g * tab.at(tab.lev, z[lanes]), tab.npat,
+                                        PAIR_ALONE, PAIR_GROUPS)
+                    same = repair.pairs(own, own, self.v_common, self.rx["keep"])
+                    nxt = None
+                    if tab.o:
+                        o = tab.o
+                        m2, var2 = read(o["c_r"], o["c_w"], tab.at(o["b_r"], z[lanes]), tab.at(o["b_w"], z[lanes]),
+                                        tab.at(o["sig"], z[lanes]), tab.at(o["xt"], z[lanes]),
+                                        o["m_r"], o["m_w"], g)
+                        nxt = repair.wrong_then_next(own, repair.reduce(
+                            m2, var2, self.k_int * g * tab.at(o["lev"], z[lanes]), tab.npat,
+                            PAIR_ALONE, PAIR_GROUPS), self.v_common, self.rx["keep"])
+                    line = repair.after(self.spec.block, line, same, nxt)
+                ber[lanes] = np.maximum(ber[lanes], line)
+        return q_min, ber, raw
 
     def run(self, err, how="shared"):
         """Lock and margins of one module: dict of per-lane arrays.
@@ -529,7 +589,7 @@ class Module:
             dth = self.spec.trim_dither
             codes, best, pi, gain, base = self.follow(err)
             _, _, ref_pi, _, ref_base = self.follow(clean)
-            q, ber = np.full(self.n, np.inf), np.zeros(self.n)
+            q, ber, raw = np.full(self.n, np.inf), np.zeros(self.n), np.zeros(self.n)
             for j in range(-dth, len(codes) + dth):
                 # Place j: of the code dth before it, late, and of the one dth after, early.
                 share = np.zeros(self.n)
@@ -538,26 +598,29 @@ class Module:
                         share += 0.5 * pi[:, k]
                 if share.max() < 1e-30:
                     continue
-                q1, b1 = self.margins(err, base + (codes[0] + j) * self.trim_step, gain)
+                q1, b1, r1 = self.margins(err, base + (codes[0] + j) * self.trim_step, gain)
                 ber += share * b1
+                raw += share * r1
                 q = np.where(share >= 1e-3, np.minimum(q, q1), q)
             lo, hi = self.spread(codes, pi)
             z = base + (pi * codes).sum(axis=1) * self.trim_step
             z_ref = ref_base + (ref_pi * codes).sum(axis=1) * self.trim_step
-            return dict(z=z, gain=gain, locked=np.ones(self.n, bool), q=q, ber=ber, moved=z - z_ref,
-                        code=best, lo=lo, hi=hi)
+            return dict(z=z, gain=gain, locked=np.ones(self.n, bool), q=q, ber=ber, raw=raw,
+                        moved=z - z_ref, code=best, lo=lo, hi=hi)
         code = self.train(err) if how == "trim" else np.zeros(self.n, int)
         ref_code = self.train(clean) if how == "trim" else code
         z, gain, ok = self.lock(err, shared, code * self.trim_step)
-        q, ber = self.margins(err, z, gain)
+        q, ber, raw = self.margins(err, z, gain)
         q = np.where(ok, q, -np.inf)
         ber = np.where(ok, ber, 1.0)
+        raw = np.where(ok, raw, 1.0)
         z_ref, _, _ = self.lock(clean, shared, ref_code * self.trim_step)
         lo = hi = code
         if how == "trim":
             codes, _, pi, _, _ = self._walk(err, np.full(self.n, self.g_lock), -err["late"] * self.design.osr)
             lo, hi = self.spread(codes, pi)
-        return dict(z=z, gain=gain, locked=ok, q=q, ber=ber, moved=z - z_ref, code=code, lo=lo, hi=hi)
+        return dict(z=z, gain=gain, locked=ok, q=q, ber=ber, raw=raw, moved=z - z_ref, code=code,
+                    lo=lo, hi=hi)
 
 
 def settle(design, codes):
@@ -586,6 +649,62 @@ def trained(design, noiseless=False):
     mod, err = _written(design, noiseless)
     res = mod.run(err, "trim")
     return [int(c) for c in res["code"]], [int(c) for c in res["lo"]], [int(c) for c in res["hi"]]
+
+
+def bench_rates(design, count):
+    """(error rate on the line, rate after repair) of each lane of the module
+    that was written out, as its testbench simulates it with `count` counts of
+    its noise source a step: the only noise the simulated blocks have.
+
+    Every pattern's decision statistic is worked out at each value the noise
+    can take, with the alignment where it starts (the run holds it there:
+    the window as designed, each lane off it by its own skew), and with the
+    lane's own matcher errors and swing; the two halves of the amplitude
+    dither count alike.  The other lines' crosstalk is not in it: in the
+    simulation that is whatever their data makes it.
+    """
+    s = design.spec
+    mod, err = _written(design, noiseless=True)
+    res = dict(z=-err["late"] * design.osr, gain=np.full(mod.n, mod.g_lock))
+    values, _ = repair.bench_noise()
+    delta = count * design.blocks["repair"]["nz_lsb"] * values
+    out = []
+    for i in range(mod.n):
+        d, unit, start, _, _ = mod.tabs[mod.lane_tab[i]]._line
+        ev = _Eval(d, start)
+        rows, _ = ev.rows(int(round(float(res["z"][i]))))
+        w, dt = d.weights, d.dt
+        ctx = ev.prev if s.history else np.zeros(len(ev.cur), int)
+        sw = float(err["swing"][i])
+        a = (w * rows * rows).sum(axis=1) * dt * sw * sw
+        r = (w * rows).sum(axis=1) * dt * sw
+        area = w.sum() * dt
+
+        def stat(other):
+            both = []
+            for sign in (+1.0, -1.0):
+                g = float(res["gain"][i]) * (1.0 + sign * mod.eps)
+                x = np.zeros((len(rows), len(delta)))
+                for c in sorted(set(ctx)):
+                    for y in (0, 1):
+                        sel = (ctx == c) & (ev.cur == y)
+                        read = []
+                        for sym in (1 - y, y):                  # the wrong symbol's matcher, the right one's
+                            key = ((1 - c) if other else c, sym)
+                            u = unit[key]
+                            d0 = a[sel] - 2.0 * g * sw * (w * rows[sel] * u).sum(axis=1) * dt \
+                                + g * g * (w * u * u).sum() * dt
+                            e = r[sel] - g * (w * u).sum() * dt
+                            mi = matcher_index(s.history, *key)
+                            read.append((1.0 + err["gam"][i, mi])
+                                        * (d0[:, None] + 2.0 * delta[None, :] * e[:, None] + delta[None, :] ** 2 * area)
+                                        * mod.k_int + err["off"][i, mi])
+                        x[sel] = read[0] - read[1]
+                both.append(x)
+            return np.concatenate(both)
+
+        out.append(repair.with_bench_noise(s.block, stat(False), stat(True) if s.history else None))
+    return out
 
 
 def _written(design, noiseless=False):
@@ -620,10 +739,10 @@ def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0=0
     nominal = {}
     for sign in (0.0, +1.0, -1.0):
         z = np.full(mod.n, sign * mod.k_skew)
-        q, ber = mod.margins(clean, z, np.full(mod.n, g_lock))
+        q, ber, raw = mod.margins(clean, z, np.full(mod.n, g_lock))
         for i in range(mod.n):
             if i not in nominal or q[i] < nominal[i][0]:
-                nominal[i] = (float(q[i]), float(ber[i]))
+                nominal[i] = (float(q[i]), float(ber[i]), float(raw[i]))
 
     # --- many modules ----------------------------------------------------------
     # The legacy generator: its stream is fixed, so a record gives the same
@@ -676,13 +795,16 @@ def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0=0
         gain_lock=float(res["gain"][0]),
         locked=bool(res["locked"].all()),
         q=[float(v) for v in res["q"]],
-        ber=[float(v) for v in res["ber"]])
+        ber=[float(v) for v in res["ber"]],
+        raw=[float(v) for v in res["raw"]])
     report = dict(
         lanes=s.lanes,
         nominal_q=[nominal[i][0] for i in range(mod.n)],
         nominal_ber=[nominal[i][1] for i in range(mod.n)],
+        nominal_raw=[nominal[i][2] for i in range(mod.n)],
         trials=trials,
         instance=dict(lock_shift=block["lock_shift"], gain_lock=block["gain_lock"],
                       locked=block["locked"], q_min=float(min(block["q"])), ber=float(max(block["ber"])),
+                      ber_raw=float(max(block["raw"])),
                       meets_ber=bool(block["locked"] and max(block["ber"]) <= target)))
     return report, block

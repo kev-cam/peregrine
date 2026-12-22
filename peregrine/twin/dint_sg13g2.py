@@ -36,6 +36,7 @@ several symbols.
 import json
 import math
 import os
+import re
 import shutil
 
 import numpy as np
@@ -43,7 +44,7 @@ import numpy as np
 from ..engine import K_B, receiver_noise
 from ..pdk import sg13g2
 from ..spec import eng
-from . import bench, ngspice, twin_paths
+from . import bench, cells, ngspice, twin_paths
 from .. import license_lines
 
 PROCESS = "sg13g2"
@@ -157,6 +158,46 @@ def netlist(sub, size, note="", dialect="vamos", cards=None, pdk_root=None):
                  '.hdl "%s"' % os.path.join(psp, "psp103_nqs.va"),
                  '.lib "%s" mos_tt' % os.path.join(tech, "ngspice", "models", "cornerMOSlv.lib")]
     return "\n".join(head + lines)
+
+
+RES_WIDTH = 0.5e-6            # m, width a resistor is drawn at for the estimate of what it covers
+
+
+def devices(sub, size):
+    """The twin's devices as the PDK's cell generators take them:
+    [dict(name, kind, cell, params, count)], read from the twin's own
+    netlist so that the two cannot differ.  The resistors and capacitors are
+    ideal elements in the twin; here the resistors are unit ones of polysilicon
+    (the large devices' load is %d of them side by side, as the large devices
+    are %d copies of the small one) and the capacitors are metal-insulator-metal.
+    The supply and the two bias currents, ideal sources in the twin, are not
+    in it.""" % (RATIO, RATIO)
+    out = []
+    for line in netlist(sub, size, dialect="ngspice").splitlines():
+        m = re.match(r"x(\w+) \S+ \S+ \S+ \S+ sg13_lv_([np])mos w=(\S+) l=(\S+) ng=(\d+) m=(\d+)$", line)
+        if m:
+            name, kind, w, l, ng, mult = m.groups()
+            out.append(dict(name=name, kind="transistors", cell=kind + "mos", count=int(mult),
+                            params=dict(w="%.6gu" % (1e6 * float(w)), l="%.6gu" % (1e6 * float(l)), ng=ng)))
+        m = re.match(r"(r[sb]) \S+ 0 (\S+)$", line)
+        if m:
+            out.append(dict(name=m.group(1), kind="resistors", cell="rppd",
+                            count=int(round(UNIT_RS / float(m.group(2)))),
+                            params=dict(R=UNIT_RS, w="%.6gu" % (1e6 * RES_WIDTH))))
+        m = re.match(r"(cb|cint) \S+ 0 (\S+)$", line)
+        if m:
+            out.append(dict(name=m.group(1), kind="capacitors", cell="cmim", count=1,
+                            params=dict(C="%.6gf" % (1e15 * float(m.group(2))))))
+    return out
+
+
+def cover(sub, size, pdk_root=None):
+    """What the twin's devices cover, drawn one by one by the PDK's cell
+    generators (cells.py): dict(total, kinds), in m^2.  Not a layout."""
+    got = cells.cover(devices(sub, size), pdk_root)
+    return dict(total=got["total"], kinds=got["kinds"],
+                cells=[dict(name=c["name"], cell=c["cell"], count=c["count"], width=c["width"], height=c["height"])
+                       for c in got["cells"]])
 
 
 def _pwl(levels, ui, edge, at=0.0):
@@ -485,6 +526,12 @@ def build(ip_dir, name, design, pdk_root=None, log=print):
             meas["noise"] = noise(design, twins_dir, sub, size, c_par, pdk_root)
         except ValueError as e:
             log("  noise analysis failed: %s" % str(e).splitlines()[0])
+    meas["cover"] = None
+    if cells.available(pdk_root):
+        try:
+            meas["cover"] = cover(sub, size, pdk_root)
+        except ValueError as e:
+            log("  the devices were not drawn: %s" % str(e).splitlines()[0])
     note = ("* Sized for '%s': %d unit%s (squarer tails %s each), capacitor %s, reset switch %s.\n"
             "* Measured: %s/V^2 from the inputs to the capacitor, own capacitance %s.\n"
             % (name, size["units"], "" if size["units"] == 1 else "s",
@@ -530,6 +577,14 @@ def summary(record, design):
     if m.get("supply_current") is not None:
         lines.append("  supply            %s, %s" % (eng(m["supply_current"], "A"),
                                                    eng(m["supply_current"] * sg13g2.VDD, "W")))
+    if m.get("cover"):
+        c = m["cover"]
+        lines.append("  devices cover     %.0f um^2 as the PDK's cell generators draw them, one beside another"
+                     % (1e12 * c["total"]))
+        lines.append("                    (%s): no layout, which will be larger"
+                     % ", ".join("%s %.0f" % (k, 1e12 * v) for k, v in sorted(c["kinds"].items(), reverse=True)))
+    else:
+        lines.append("  devices cover     not drawn (that needs klayout and the PDK's cell generators)")
     if m.get("noise"):
         n = m["noise"]
         lines.append("  own noise         %s rms on a reading: %s of reset on its %s, %s from its bias"

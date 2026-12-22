@@ -50,6 +50,11 @@ taken from the system clock generator.
             --mm-offset 5m                      # each lane keeping its own timing: no shared timing loop
 ./pgrin check kite --drift 3f  # the receiver's clock going later all the time, the lanes following
 
+./pgrin gen --name harrier --lanes 4 --repair 64       # a parity bit after every 64: each lane repairs
+                                                       # the least certain bit of a block whose parity fails
+./pgrin check harrier --noise 62m   # noise on the lines: the bits wrong before the repair and after it
+./pgrin swing --channel ucie-a --repair 64             # the least swing that meets the BER target, with and without
+
 ./pgrin gen --name gyr --rate 4G --process sg13g2     # a link meant for IHP SG13G2
 ./pgrin twin gyr dint          # build the transistor twin of its difference integrator
 ./pgrin check gyr --twin dint  # the link again, with the twin in place of the block
@@ -78,7 +83,9 @@ with nvc, VACASK and OpenVAF-r: put `vamos` on `PATH` or set `VAMOS`, and set
 should use are not the ones on `PATH`. `pgrin twin` reads the process's
 device models from your own copy of the PDK: set `PDK_ROOT` to the directory
 that holds `ihp-sg13g2`. With ngspice and openvaf-r on `PATH` it also runs
-each twin on ngspice with the PDK's own library.
+each twin on ngspice with the PDK's own library, and with KLayout on `PATH`
+it has the PDK's cell generators draw the twin's devices, to say what they
+cover.
 
 ## The model
 
@@ -118,12 +125,18 @@ With `--lanes N`, or with matcher errors (`--mm-offset`, `--mm-gain`,
 | `<name>_tsmp` | analog | a lane's trim detector: late minus early of the same matcher's mismatch, gathered on a capacitor |
 | `<name>_rx` | structural | `N` lanes, their error blocks and one `_timing` |
 | `<name>_chan` | analog, testbench | `N` lines in a row, each coupled to the next |
+| `<name>_wm` | analog | with `--repair`: a lane's keeper of the least margin of the block going by |
+| `<name>_fix` | digital | a lane's repair logic: finds the blocks from their parity, marks the least certain bit, flips it if the parity fails |
+| `<name>_nz` | analog, testbench | noise on a lane's line, for runs that give the repair something to do |
 
 `<name>_sync` is then not used: `_asmp` and `_loop` are its two halves. With
 `--trim-steps` every lane has its own `_tgen` behind its `_tdly`, its own
 `_trn` and `_tsmp`, and `_timing` is the delay line and the loops alone. With
 `--track` as well there is no `_timing` and no `_vcdl`: the clock goes to
-every lane's `_tdly`, and `_asmp` and `_loop` are of the gain alone.
+every lane's `_tdly`, and `_asmp` and `_loop` are of the gain alone. With
+`--repair` the receiver is always written as a module (of one lane, if it
+has one), `_ser` sends a parity bit after every block, and each lane has a
+`_wm` and a `_fix`.
 
 ## The receiver's own noise
 
@@ -188,6 +201,132 @@ average it over their time constant). `pgrin check` compares simulations
 with the engine's figures without this noise, since the simulated blocks
 have none.
 
+## Repairing the least certain bit
+
+A receiver that compares two matchers knows more than which of them read
+less: it knows by how much. `--repair N` uses that. The transmitter sends,
+after every N bits of data (a whole number of words), one more: their
+parity. As a block goes by, each lane keeps the place of the bit whose two
+matchers read most alike, in a map of the block with one bit set. If the
+parity fails at the end of the block, the block is XORed with the map: the
+least certain bit is flipped. The line may then carry errors that the data
+does not, and the swing can be set for the data's error rate, not the
+line's.
+
+In the model, `<name>_wm` holds the least margin so far on a capacitor (a
+hold like the alignment samplers') and compares each new margin with it;
+`<name>_fix` marks the place, finds where the blocks begin from the parity
+itself (every place a block could end is tried at once, and the one that
+holds for 8 blocks is taken), and gives each block's data on `fdata` with
+`fvalid`. The bits as decided, the parity bits among them, still come out on
+`bitv`. The data arrives a block late and at N/(N+1) of the line's rate.
+
+**What it buys.** Call a bit's decision statistic x: positive when the bit
+is right, and as large as its margin. One wrong bit is repaired when it is
+also the least certain of its block. So a block comes out wrong only when
+two of its bits are bad together, x_i + x_j < 0 for some pair, and it then
+has two wrong bits. A pair's sum has twice the margin and, for noise that is
+new with every bit, only root two times the noise: where the line's error
+rate is Q(q), the data's is near (n - 1) Q(1.41 q) for blocks of n. For one
+wrong bit in 1e15 that is a margin of 6.0 sigma with blocks of 65, where 7.9
+are needed without, and one bit in 1e9 wrong on the line. The engine works
+it out pattern by pattern (`peregrine/repair.py`), and counts three things
+that take from it:
+
+- **Noise the whole block shares.** Noise that is the same for every bit of
+  a block does not average in a pair's sum. It moves each bit by that bit's
+  own sensitivity to the line's level, one way for a one and the other for a
+  zero, so it cancels between unlike bits and adds between like ones.
+  `--repair-common` is the share of the slow noise (`--noise-slow`: supply
+  noise, in the UCIe scenario) taken as common to a block. The default is
+  all of it, the cautious end; what it is in a real system depends on how
+  fast that noise is against a block's 4 ns.
+- **The bit after a wrong one.** A lane whose templates know the symbol
+  before reads the next bit with the other history's pair of matchers. That
+  pair fails when the first bit is wrong and the second, read that way, is
+  wrong too (two wrong bits pass the parity) or less sure than the first
+  (the wrong one is flipped). The second bit's margin there is nine tenths
+  of the right pair's at 16 Gb/s; at 32 Gb/s, with the window at the early
+  end of the lane skew, it is two thirds, and then this pair is the one
+  that counts. The report gives that margin.
+- **The keeper.** The held margin has its capacitor's kT/C and the
+  comparator's noise in every comparison: 1 mV rms.
+
+`pgrin gen` then reports both rates, judges the target on the data's, and
+does the same for every lane of a module. `pgrin swing` walks the swing down
+and gives the least one that meets the target each way. For the UCIe
+scenarios below (blocks of 64, target 1e-15, everything else as in "The
+scenario"):
+
+| least swing for 1e-15, and the line's energy for a bit of data | no repair | repair, all the slow noise shared by a block | half of it shared | none of it shared |
+|---|---|---|---|---|
+| advanced package, 16 Gb/s | 52 mV, 0.51 fJ | 52 mV, x1.02 | 48 mV, x0.85 | 39 mV, x0.55 |
+| advanced package, 32 Gb/s | 59 mV, 0.66 fJ | 59 mV, x1.02 | 55 mV, x0.85 | 48 mV, x0.66 |
+| standard package, 16 Gb/s | 100 mV, 9.1 fJ | 100 mV, x1.02 | 88 mV, x0.78 | 71 mV, x0.51 |
+| standard package, 32 Gb/s | 161 mV, 17.9 fJ | 119 mV, x0.55 | 104 mV, x0.43 | 88 mV, x0.30 |
+
+(Swings in steps of 4.4%; the energies count the parity bit, which is the
+2% where the repair buys nothing.) At 16 Gb/s the supply noise is most of
+the noise at such a swing, so the answer turns on how much of it a block
+shares: nothing saved if all of it, about half the line's energy if none.
+At 32 Gb/s on the standard package jitter and the line's own noise count
+for more, and the repair is worth 45% of the energy even at the cautious
+end. With none of the slow noise shared the line there has a wrong bit in
+5e9 where the data has one in 1e15.
+
+These are the line's energy only, and the swing is taken down with nothing
+else changed. They are with the alignment where it locks (see below), and
+without matcher offsets, which do not shrink with the swing.
+
+**How it was checked.**
+
+- *The rule.* Blocks played out bit by bit (random patterns of unlike
+  margin, noise new for each bit and noise shared by the block, the least
+  certain bit flipped when the parity fails) against the rule: the rule has
+  1.06 to 1.2 times what is counted where the noise is new for each bit, and
+  1.8 times where half of it is shared (it counts pairs as if no two failed
+  together, which with shared noise they do). Against a sum over every pair
+  of the UCIe scenarios' patterns, the few patterns the engine lets stand
+  for the rest give 1.0 to 1.4 times as much. All of that is on the safe
+  side.
+- *The logic.* The generated `_ser` and `_fix` run on their own (Icarus
+  Verilog) with planted errors and margins: 300 blocks, each compared with
+  the rule, for one wrong bit that is the least sure (repaired), one that is
+  not (the wrong bit flipped: two wrong), two wrong bits (the parity holds),
+  a wrong parity bit, and three. A bit dropped on the way loses the blocks
+  after 8 of them and they are found again 9 later.
+- *The model.* On vamos a lane finds its blocks and gives its data with none
+  wrong. The behavioral blocks have no noise, so the testbench has a noise
+  source on each line (`pgrin check --noise`): a new level every symbol, the
+  sum of 16 coin tosses. For that noise the engine gives the two counts
+  exactly, pattern by pattern. Three lanes, 17,088 bits of data each run,
+  0.4 V swing, blocks of 16:
+
+  | noise on each line | wrong as decided | the engine has | wrong after repair | the engine has | blocks repaired |
+  |---|---|---|---|---|---|
+  | 62.5 mV rms | 20 | 20.1 | 6 | 2.2 | 20 |
+  | 68.8 mV rms | 37 | 35.7 | 14 | 12.9 | 33 |
+
+  Noise large enough to make errors in a few thousand bits is a sixth of the
+  swing, and the repair is worth less there than at the rates a link runs
+  at: that is the rule, not a fault of the model.
+
+**What the simulation showed besides.** With that much noise on the line the
+shared alignment loops do not stay put. At 31 mV rms, where no bit was
+wrong, the delay control wandered over 3.3% of a symbol and its average sat
+2.6% early; at 47 mV, 8% and 6.4%; at 62 mV the loops walked off, the errors
+they caused feeding them. A loop time constant of 150 symbols is too fast
+for a link that runs this near its noise. The runs above therefore hold the
+loops where they start (`--noise` does), and the engine's figures, here and
+from `pgrin swing`, take the alignment to sit where it locks. What the
+line's noise does to the loops is not modelled.
+
+**Not in it.** Errors that come in bursts (a pair of them passes the
+parity). The keeper's own offsets, between its two pairs of matchers and
+between a positive and a negative difference. Finding the blocks during
+training, and telling the far end that they are lost: the logic finds them
+from the parity of running data alone. A transistor keeper.
+
 ## Transistor twins
 
 A twin is a SPICE subckt with the ports of the block it stands in for, built
@@ -237,6 +376,7 @@ block:
 | twin minus block over all tested points | 8 mV rms, 37 mV at the full swing |
 | the same run on ngspice with the PDK's own library | 2 mV apart on average, 0.8 mV rms about that |
 | its own noise on a reading (noise analysis on ngspice) | 1.0 mV rms: 0.4 mV of reset on its 26 fF, 0.9 mV from its bias currents |
+| what its devices cover, each drawn alone by the PDK's cell generators | 209 um2: transistors 112, resistors 39, capacitors 58 |
 
 In the link, with all four integrators replaced: 450 bits checked and none
 wrong. The alignment loops stay in range but do not sit where they do with
@@ -266,6 +406,13 @@ two together.
 Not circuits yet inside this twin: the supply and the two bias currents are
 ideal sources, and the resistors and capacitors are ideal elements. The
 blocks have no supply pins, so each twin carries its own supply.
+
+There is no layout. What the devices cover is the sum of their cells as
+KLayout draws them from the PDK's generators (polysilicon unit resistors,
+metal-insulator-metal capacitors), with nothing placed, shared or wired: the
+least the twin could be. A layout will be larger, by an amount not known
+until one is made. A lane has four of these integrators: 1.9 mW and at
+least 840 um2 at 4 Gb/s, for that one block.
 
 ### What the twin showed
 
@@ -775,8 +922,16 @@ Not in this:
   at 32 Gb/s. With 8 ticks the margins are about the same (25 sigma for 23
   at 32 Gb/s on the advanced package), and a tick is still 3.9 ps there.
   Making and distributing those phases to 64 lanes is not designed.
+- **Running nearer the noise.** With a parity bit to a block and the least
+  certain bit flipped when it fails, the line can carry a wrong bit in a
+  thousand million where the data has one in 1e15. How much swing that saves
+  depends on how much of the noise a whole block shares: at UCIe's 16 Gb/s
+  conditions nothing if the supply noise is the same for a whole block of
+  65 bits, 15% to 22% of the line's energy if half of it is, and half if
+  none is. The alignment loops would have to be slower than they are here
+  to stay put at such a swing.
 - **Power and area** of the receiver in a process UCIe is built in are not
-  known. One block exists as transistors, in 130 nm.
+  known. One block exists as transistors, in 130 nm, with no layout.
 
 ## Design notes
 
@@ -815,8 +970,10 @@ which `pgrin twin` puts in the `twins` directory).
 - Acquisition. The coarse window position is the generator's value; the loop
   then pulls in about a sixth of a symbol either way. A receiver that has to
   find the window itself needs the ranking search of the provisional.
-- The sub-channel, resend requests, power control and repair of dubious bits.
-  The dubious tags are produced but nothing uses them.
+- The sub-channel, resend requests and power control. The dubious tags are
+  produced but nothing uses them: the repair (`--repair`) keeps its own
+  measure of the least certain bit, and nothing asks for a block again when
+  the repair cannot have been enough.
 - Expected waveforms set at run time from a down-sampled capture: here they
   are fixed when the IP is generated.
 - Channel detail: the line is a lumped ladder with constant R, L and C. There
@@ -837,7 +994,10 @@ which `pgrin twin` puts in the `twins` directory).
   channel's own interference and the thermal noise of the matchers and
   comparators as modelled. It leaves out offsets and mismatch unless they
   are given, and flicker noise, the noise of the expected-waveform and
-  timing generators, and what comes in on the receiver's supply.
+  timing generators, and what comes in on the receiver's supply. It takes
+  the alignment to sit where it locks: how far the line's noise moves the
+  shared loops about is not modelled, and at a swing trimmed towards the
+  noise that is no longer small.
 - The model has been simulated on vamos only, not on a commercial Verilog-AMS
   simulator.
 - Twins of the other blocks, corners and mismatch for the one that exists,

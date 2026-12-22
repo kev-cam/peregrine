@@ -107,7 +107,7 @@ def load(ip_dir):
 
 
 def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, keep=False,
-          timeout=900.0, xskew=0.0, hold=False, drift=0.0):
+          timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0):
     """Run the link testbench of an IP and compare it with the design.
 
     symbols, settle: symbols to send, and how many of them pass before errors
@@ -121,6 +121,14 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
     hold: leave the alignment loops where they start, as in a lane whose
         alignment is set by another's; a clock offset then stays in.
     swing: the testbench driver's swing, volts (default: the design's).
+    noise: volts rms of noise the testbench puts on each lane's line once the
+        settling is over, for lanes that repair (--repair): the blocks of the
+        model have none of their own, and a repair nothing to do without.  The
+        bits are then not all right, and the count of them, before the repair
+        and after, is compared with what the engine has for that noise.  The
+        alignment loops are left where they start (as with hold): noise of
+        the size that makes errors in a short run moves them about, which
+        the engine's figures do not have in them.
     twins: {block: (spice file, subckt)}: simulate a block as that subckt.
     timeout: seconds of wall-clock time the simulation may take.
     Returns a dict; res["ok"] is the verdict.
@@ -140,15 +148,39 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         raise ValueError("%s's lanes keep their own timing: there is no shared alignment to hold" % name)
     if drift and not track:
         raise ValueError("%s has no lanes that keep their own timing (--track) to follow a drift" % name)
+    fix = b.get("repair") if s.repair else None
+    count = 0
+    if noise:
+        if not fix:
+            raise ValueError("%s has no repair (--repair): its testbench has no noise source" % name)
+        # The source gives a number of counts for each step of its noise,
+        # whose rms is half the root of the coin tosses in steps.
+        from . import repair
+        per_step = 0.5 * repair.NOISE_BITS ** 0.5 * fix["nz_lsb"]
+        count = int(round(noise / per_step))
+        most = (2 ** (fix["nz_bits"] - 1) - 1) // (repair.NOISE_BITS // 2)
+        if not 1 <= count <= most:
+            raise ValueError("the testbench's noise goes from %s to %s rms in steps of %s"
+                             % (eng(per_step, "V"), eng(most * per_step, "V"), eng(per_step, "V")))
+        noise = count * per_step
+        if track or s.trim_steps:
+            raise ValueError("%s's lanes set their own timing: the run with noise is for lanes on one "
+                             "alignment, which it holds where it starts" % name)
+        hold = True
     if track:
         from . import lanes
         # Each lane's loop comes in from the middle code, trim_votes verdicts
         # a code while it is far off.
         far = max(abs(c) for c in lanes.followed(design, skew, noiseless=True)[0]) + 3
-        if settle is None:
-            settle = far * s.trim_votes * s.trim_avg
-    settle = 450 if settle is None else settle
-    symbols = settle + 450 if symbols is None else symbols
+        settle_track = far * s.trim_votes * s.trim_avg
+    if settle is None:
+        settle = 450 if not track else settle_track
+        if fix:
+            # The lanes find their blocks once their bits are right: `lock`
+            # blocks in a row, and a few more for the check to find the stream.
+            settle += (fix["lock"] + 4) * s.block
+    if symbols is None:
+        symbols = settle + (450 if not fix else max(450, 12 * s.block))
     vamos = find_vamos()
     if not vamos:
         raise ValueError("vamos not found: put it on PATH or set VAMOS")
@@ -180,6 +212,8 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
             cmd.append("+define+PGRIN_HOLD=1")
         if track:
             cmd.append("+define+PGRIN_DRIFT_FS=%d" % int(round(drift * 1e15)))
+        if count:
+            cmd.append("+define+PGRIN_NOISE=%d" % count)
         # The simulator's plain raw file, in the run directory: the checks
         # read columns of it where it lies (see rawfile.py).  Its other form,
         # a store read through a file system of its own, is made whole in
@@ -256,12 +290,15 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                         "codes %s; the engine has them within %s (%s)" % (
                             signed(got), " ".join("%+d..%+d" % (a, b) for a, b in zip(lo, hi)), a_code))
                 lock_shift, gain_lock, _ = lanes.settle(design, got)
-        verdict("bits", bits == nl * (symbols - settle) and errors == 0 and "PGRIN PASS" in out
-                and len(per_lane) == (nl if module else 0),
-                "%d checked, %d wrong, %d tagged dubious, %d ones" % (bits, errors, dubious, ones)
-                + ("; by lane, wrong: %s, dubious: %s" % (
-                    " ".join(str(x["errors"]) for x in per_lane),
-                    " ".join(str(x["dubious"]) for x in per_lane)) if module else ""))
+        if fix:
+            _repair_verdicts(design, out, res, verdict, symbols - settle, count, noise, bits, per_lane)
+        else:
+            verdict("bits", bits == nl * (symbols - settle) and errors == 0 and "PGRIN PASS" in out
+                    and len(per_lane) == (nl if module else 0),
+                    "%d checked, %d wrong, %d tagged dubious, %d ones" % (bits, errors, dubious, ones)
+                    + ("; by lane, wrong: %s, dubious: %s" % (
+                        " ".join(str(x["errors"]) for x in per_lane),
+                        " ".join(str(x["dubious"]) for x in per_lane)) if module else ""))
 
         raw = os.path.join(hdir, name + ".raw")
         if not os.path.exists(raw):
@@ -272,11 +309,14 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         names = r.names()
         t = r.column("time")
 
-        def col(suffix):
-            c = [n for n in names if n.endswith(suffix) and "flow" not in n]
-            if len(c) != 1:
-                raise ValueError("node *%s: %d matches in the rawfile" % (suffix, len(c)))
-            return r.column(c[0])
+        def col(*suffixes):
+            """The node whose name ends as given.  A net is named after one
+            of the block ports on it: with several endings, the first found."""
+            for suffix in suffixes:
+                c = [n for n in names if n.endswith(suffix) and "flow" not in n]
+                if len(c) == 1:
+                    return r.column(c[0])
+            raise ValueError("node *%s: %d matches in the rawfile" % (suffixes[0], len(c)))
 
         # In a module the alignment controls are nets the lanes share, named
         # after one of the blocks on them.
@@ -370,6 +410,53 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
             res["kept"] = False
 
 
+def _repair_verdicts(design, out, res, verdict, counted, count, noise, bits, per_lane):
+    """The verdicts of a run of lanes that repair: on the blocks they found,
+    and on the bits before the repair and after it."""
+    s = design.spec
+    nl, nb, nd = s.lanes, s.block, s.repair
+    rows = [dict(zip(("lane", "blocks", "data", "raw", "repairs", "found"), (int(x) for x in g)))
+            for g in re.findall(r"^PGRIN lane=(\d+) blocks=(\d+) data=(\d+) raw=(\d+) repairs=(\d+) found=(\d+)$",
+                                out, re.M)]
+    if bits != nl * counted or len(rows) != nl or len(per_lane) != nl:
+        verdict("bits", False, "the run did not give every lane's counts (%d bits for %d lanes)" % (bits, nl))
+        return
+    data, raw, repairs = (sum(r[k] for r in rows) for k in ("data", "raw", "repairs"))
+    left = sum(x["errors"] for x in per_lane)
+    blocks = [r["blocks"] for r in rows]
+    res.update(repair=dict(lanes=rows, blocks=sum(blocks), data=data, raw=raw, left=left, repairs=repairs,
+                           noise=noise))
+    # A lane has its blocks from before the count began: all of them but the
+    # one the count begins in or ends in.
+    whole = counted // nb
+    found = all(r["found"] == 1 and whole - 1 <= r["blocks"] <= whole + 1 and r["data"] == nd * r["blocks"]
+                for r in rows)
+    verdict("blocks", found, "%s blocks (%d bits and their parity) found and checked on each lane; %d whole "
+            "ones went by in the count" % (
+                "%d" % blocks[0] if len(set(blocks)) == 1 else "%d to %d" % (min(blocks), max(blocks)),
+                nd, whole))
+    ones_ok = all(3 * x["ones"] > x["bits"] and 3 * x["ones"] < 2 * x["bits"] for x in per_lane)
+    if not count:
+        verdict("bits", raw == 0 and left == 0 and repairs == 0 and ones_ok and "PGRIN PASS" in out,
+                "%d of data checked: %d wrong as decided, %d after repair, %d blocks repaired; %d tagged dubious"
+                % (data, raw, left, repairs, res["dubious"]))
+        return
+    from . import lanes
+    # The loops were held where they start: the window as designed.
+    rates = lanes.bench_rates(design, count)
+    want_raw = sum(r[0] * row["data"] for r, row in zip(rates, rows))
+    want_left = sum(r[1] * row["data"] for r, row in zip(rates, rows))
+    res["repair"].update(raw_expected=want_raw, left_expected=want_left)
+    # Counts of rare things: within three standard deviations of what is
+    # expected, and one more.  The bits left wrong come two to a block.
+    near = lambda got, want, each=1.0: abs(got - want) <= 3.0 * (each * max(want, 0.0)) ** 0.5 + each
+    verdict("bits", near(raw, want_raw) and left <= want_left + 3.0 * (2.0 * want_left) ** 0.5 + 2.0
+            and left <= raw and ones_ok,
+            "with %s rms of noise on each line and the loops held, %d of data checked: %d wrong as decided "
+            "(the engine has %.1f), %d after repair (%.1f); %d blocks repaired" % (
+                eng(noise, "V"), data, raw, want_raw, left, want_left, repairs))
+
+
 def _matchers(design, t, col, windows=200, lane=None):
     """Compare the integrators with the waveforms they integrate.
 
@@ -382,21 +469,27 @@ def _matchers(design, t, col, windows=200, lane=None):
     ui, tick = design.ui, design.tick
     k_int = design.blocks["dint"]["k_int"]
     sfx = ["%d%d" % (c, a) for c in design.contexts for a in (0, 1)]
+    r_key, f_key = ("01", "10") if s.history else ("01", "00")
     if lane is None:
-        pre, pad = "", "chan_b"
-        outs = {x: "cmp%s_%s" % (x[0], "p" if x[1] == "0" else "n") for x in sfx}
+        pre, pad = "", ("chan_b",)
+        outs = {x: ("cmp%s_%s" % (x[0], "p" if x[1] == "0" else "n"),) for x in sfx}
     else:
         from .emit.module import lane_lines
-        pre, pad = "u_lane%d_u_" % lane, "chan_b%d" % lane_lines(s)[lane]
-        # The integrators' outputs, before the lane's matcher errors if it has any.
-        outs = {x: ("u_mis%d_i%s" % (lane, x)) if (s.mm_offset > 0 or s.mm_gain > 0)
-                else pre + "cmp%s_%s" % (x[0], "p" if x[1] == "0" else "n") for x in sfx}
+        # With a repair the line comes to the lane through the testbench's noise source.
+        pre, pad = "u_lane%d_u_" % lane, ("u_nz%d_b" % lane, "chan_b%d" % lane_lines(s)[lane])
+        # The integrators' outputs, before the lane's matcher errors if it
+        # has any.  The net of an edge's matcher also goes to the lane's
+        # alignment sampler, and may have its name from there.
+        outs = {x: ("u_mis%d_i%s" % (lane, x),) if (s.mm_offset > 0 or s.mm_gain > 0)
+                else (pre + "cmp%s_%s" % (x[0], "p" if x[1] == "0" else "n"),)
+                + ((pre + "asmp_m1",) if x == r_key else (pre + "asmp_m0",) if x == f_key else ())
+                for x in sfx}
     en = col(pre + "dint00_en")
     rise = np.nonzero((en[1:] > 0.5 * s.vdd) & (en[:-1] <= 0.5 * s.vdd))[0]
     starts = t[rise] - s.reset_ticks * tick
     starts = starts[starts + ui < t[-1]][-windows:]
-    rx = col(pad)
-    out = {x: col(outs[x]) for x in sfx}
+    rx = col(*pad)
+    out = {x: col(*outs[x]) for x in sfx}
     tpl = {x: col(pre + "dint%s_tpl" % x) for x in sfx}
     ideal = {x: [] for x in sfx}
     got = {x: [] for x in sfx}
@@ -423,7 +516,6 @@ def _matchers(design, t, col, windows=200, lane=None):
     bits = np.array(bits)
     before = np.r_[bits[0], bits[:-1]]
     up, down = (before == 0) & (bits == 1), (before == 1) & (bits == 0)
-    r_key, f_key = ("01", "10") if s.history else ("01", "00")
     edge = lambda v: float(v[r_key][up].mean() - v[f_key][down].mean()) if up.any() and down.any() else 0.0
     return dict(gain=float(gain), offset=float(offset), rms=rms, edge_twin=edge(got),
                 edge_ideal=edge(ideal), windows=int(len(starts)))
@@ -445,7 +537,7 @@ def _module_lines(design, nsym, t, col, half):
     sent = {}
     for line, (order, tap, seed) in enumerate(streams(s)):
         up = np.zeros(nsym * osr)
-        up[::osr] = 2.0 * _prbs(nsym, order, tap, seed) - 1.0
+        up[::osr] = 2.0 * _line_bits(s, nsym, order, tap, seed) - 1.0
         sent[line] = up
     skip = tt > 30 * ui
 
@@ -480,6 +572,15 @@ def _prbs(n, order, tap, seed):
         out.append(bit)
         state = ((state << 1) | bit) & ((1 << order) - 1)
     return np.array(out, dtype=float)
+
+
+def _line_bits(spec, n, order, tap, seed):
+    """The first n bits a line carries: the stream, and with a repair the
+    parity bit the serializer sends after every block of it."""
+    if not spec.repair:
+        return _prbs(n, order, tap, seed)
+    data = _prbs(n, order, tap, seed)[:n // spec.block * spec.repair + spec.repair].reshape(-1, spec.repair)
+    return np.concatenate([data, data.sum(axis=1, keepdims=True) % 2], axis=1).ravel()[:n]
 
 
 def _prbs7(n):

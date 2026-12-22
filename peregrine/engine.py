@@ -54,7 +54,9 @@ def receiver_noise(spec):
 
     A decision compares two readings and adds its comparator's own noise.
     A hold of the alignment samplers adds kT/C of its own capacitor to what
-    it keeps.  Slow (flicker) noise is not here: from one symbol to the next
+    it keeps.  The keeper of a repair block's least margin is such a hold
+    and a comparator: `keep` is what they add to the comparison of two
+    margins.  Slow (flicker) noise is not here: from one symbol to the next
     it is an offset, and belongs with the matchers' offsets.
     """
     kt = K_B * spec.temperature
@@ -62,7 +64,8 @@ def receiver_noise(spec):
     bias = reset * 2.0 * spec.rx_gm * spec.int_range
     comparator = spec.cmp_noise ** 2 if spec.temperature > 0 else 0.0
     return dict(reset=reset, bias=bias, matcher=reset + bias, hold=kt / C_HOLD,
-                comparator=comparator, decision=2.0 * (reset + bias) + comparator)
+                comparator=comparator, decision=2.0 * (reset + bias) + comparator,
+                keep=kt / C_HOLD + comparator)
 
 
 def timing_class(history, ctx, sym):
@@ -97,6 +100,7 @@ class Design:
     levels: dict = field(default_factory=dict)     # (ctx, sym) -> template levels
     weights: np.ndarray = None      # integration weight over the window
     v_rx: float = 0.0               # variance the receiver's own noise gives a decision, (V^2 s)^2
+    v_keep: float = 0.0             # and the keeper of the least margin a comparison of two
     report: dict = field(default_factory=dict)
     blocks: dict = field(default_factory=dict)
 
@@ -262,26 +266,33 @@ def _used_templates(design, levels, gain=1.0):
     return out
 
 
-def _mismatch(ev, design, used, shift=0):
-    """(D[pattern, sym], rows): integrated squared mismatch for both symbols."""
+def _mismatch(ev, design, used, shift=0, other=False):
+    """(D[pattern, sym], rows): integrated squared mismatch for both symbols.
+
+    other: as the pair of matchers of the other history reads them, which is
+    what decides the symbol after one that was decided wrong."""
     rows, _ = ev.rows(shift)
     w = design.weights
     dd = np.zeros((len(rows), 2))
     for ctx in design.contexts:
         sel = (ev.prev == ctx) if design.spec.history else slice(None)
         for sym in (0, 1):
-            diff = rows[sel] - used[(ctx, sym)][None, :]
+            diff = rows[sel] - used[((1 - ctx) if other else ctx, sym)][None, :]
             dd[sel, sym] = (w[None, :] * diff ** 2).sum(axis=1) * design.dt
     return dd, rows
 
 
-def _margins(ev, design, used, shift=0):
-    """Per pattern: margin D_wrong - D_right, its noise sigma, the mismatches
-    and the most the neighbours' crosstalk can take from the margin.  The
-    sigma has the receiver's own noise in it once the design has its
-    integrator gain (design.v_rx)."""
+def _margins(ev, design, used, shift=0, other=False):
+    """Per pattern: margin D_wrong - D_right, its noise sigma, the mismatches,
+    the most the neighbours' crosstalk can take from the margin, and how far
+    a volt on the line's level moves the margin (with its sign).  The sigma
+    has the receiver's own noise in it once the design has its integrator
+    gain (design.v_rx).
+
+    other: the same for the pair of matchers of the other history, which
+    decides the symbol after one that was decided wrong."""
     s, d = design.spec, design
-    dd, rows = _mismatch(ev, d, used, shift)
+    dd, rows = _mismatch(ev, d, used, shift, other)
     idx = np.arange(len(rows))
     margin = dd[idx, 1 - ev.cur] - dd[idx, ev.cur]
     w = d.weights
@@ -289,13 +300,16 @@ def _margins(ev, design, used, shift=0):
     slope = np.gradient(rows, d.dt, axis=1)
     var = np.zeros(len(rows))
     xt = np.zeros(len(rows))
+    lev = np.zeros(len(rows))
     for ctx in d.contexts:
         sel = (ev.prev == ctx) if s.history else np.ones(len(rows), bool)
+        tc = (1 - ctx) if other else ctx
         for sym in (0, 1):
             m = sel & (ev.cur == sym)
-            dif = used[(ctx, sym)] - used[(ctx, 1 - sym)]     # right - wrong
+            dif = used[(tc, sym)] - used[(tc, 1 - sym)]       # right - wrong
             wd = w * dif
             # The decision statistic moves by 2 * integral(w * dif * noise).
+            lev[m] = 2.0 * wd.sum() * d.dt
             v_white = 2.0 * s.noise_density ** 2 * (w * w * dif * dif).sum() * d.dt
             v_slow = 4.0 * s.noise_slow ** 2 * (wd.sum() * d.dt) ** 2
             v_isi = 4.0 * ((wd * resid).sum() * d.dt) ** 2
@@ -303,19 +317,40 @@ def _margins(ev, design, used, shift=0):
             var[m] = v_white + v_slow + v_isi + v_jit + d.v_rx
             if d.xpulses:
                 xt[m] = ev.xtalk(wd[None, :], shift)[0]
-    return margin, np.sqrt(var), dd, xt
+    return margin, np.sqrt(var), dd, xt, lev
 
 
-def _figure(ev, design, used, shift=0):
-    """(worst margin in sigma, BER, margins, sigmas, mismatches, crosstalk).
+def _figure(ev, design, used, shift=0, quick=False):
+    """(worst margin in sigma, BER, margins, sigmas, mismatches, crosstalk,
+    BER on the line, worst margin in sigma of the bit after a wrong one).
 
     The margins are what the worst neighbours leave: crosstalk is bounded
     and its worst pattern is common, so it is taken off the margin and not
-    counted as noise.  The last item is how much was taken off.
+    counted as noise.  The sixth item is how much was taken off.
+
+    With repair the BER is the data's, after the repair, and the one on the
+    line is given as well (they are the same without).  The last item is
+    None unless a repair has to reckon with it.  quick: the margins only,
+    the BER as on the line.
     """
-    margin, sigma, dd, xt = _margins(ev, design, used, shift)
-    q = (margin - xt) / np.maximum(sigma, 1e-300)
-    return float(q.min()), float(qfunc(q).mean()), margin - xt, sigma, dd, xt
+    margin, sigma, dd, xt, lev = _margins(ev, design, used, shift)
+    left = margin - xt
+    q = left / np.maximum(sigma, 1e-300)
+    raw = float(qfunc(q).mean())
+    ber, q_next = raw, None
+    s = design.spec
+    if s.repair and not quick:
+        from . import repair
+        v_common = s.repair_common * s.noise_slow ** 2
+        own = repair.reduce(left, sigma ** 2, lev)
+        same = repair.pairs(own, own, v_common, design.v_keep)
+        nxt = None
+        if s.history:
+            m2, s2, _, x2, l2 = _margins(ev, design, used, shift, other=True)
+            nxt = repair.wrong_then_next(own, repair.reduce(m2 - x2, s2 ** 2, l2), v_common, design.v_keep)
+            q_next = float(((m2 - x2) / np.maximum(s2, 1e-300)).min())
+        ber = float(repair.after(s.block, raw, same, nxt))
+    return float(q.min()), ber, left, sigma, dd, xt, raw, q_next
 
 
 def design_link(spec):
@@ -343,7 +378,7 @@ def design_link(spec):
         ev = _Eval(d, tau_idx)
         levels = {k: _levels(v, d.weights, s, osr)
                   for k, v in _ideal_templates(ev, s, v_dc).items()}
-        _, _, left, sig, dd0, _ = _figure(ev, d, _used_templates(d, levels))
+        _, _, left, sig, dd0 = _figure(ev, d, _used_templates(d, levels), quick=True)[:5]
         v_rx = rx["decision"] * (float(dd0.max()) / s.int_range) ** 2
         qmin = float((left / np.sqrt(sig ** 2 + v_rx)).min())
         if best is None or qmin > best[0]:
@@ -431,13 +466,16 @@ def design_link(spec):
                                         lock_shift + k)[0].max())
                         for sign in (+1, -1) for k in sorted({0, -k_skew, k_skew}))
     d.v_rx = rx["decision"] / k_int ** 2
+    d.v_keep = rx["keep"] / k_int ** 2
     margin = sigma = dd = None
     qmin, ber, q_quiet, xt_max = math.inf, 0.0, math.inf, 0.0
+    raw, q_next = 0.0, math.inf
     for sign in (+1, -1):
         u = _used_templates(d, levels, g_lock * (1 + sign * eps))
         for k in sorted({0, -k_skew, k_skew}):
-            q1, b1, m1, s1, d1, x1 = _figure(ev, d, u, lock_shift + k)
-            qmin, ber = min(qmin, q1), max(ber, b1)
+            q1, b1, m1, s1, d1, x1, r1, n1 = _figure(ev, d, u, lock_shift + k)
+            qmin, ber, raw = min(qmin, q1), max(ber, b1), max(raw, r1)
+            q_next = q_next if n1 is None else min(q_next, n1)
             q_quiet = min(q_quiet, float(((m1 + x1) / np.maximum(s1, 1e-300)).min()))
             xt_max = max(xt_max, float(x1.max()))
             if margin is None or m1.min() < margin.min():
@@ -507,6 +545,14 @@ def design_link(spec):
                      vph0=vph0, vgn0=vgn0 * g_lock, vgn_unit=vgn0,
                      g_init=20.0 * c_loop / ui)
     b["pred"] = dict(eps=eps, vgn_unit=vgn0)
+    if s.repair:
+        # The keeper of a block's least margin is a hold like the alignment
+        # samplers'.  The repair logic takes the blocks as found after `lock`
+        # of them in a row with good parity, and as lost when `lose` of the
+        # last 16 had bad.  The testbench's noise source: its bits and the
+        # volts of one count.
+        b["repair"] = dict(c_h=c_h, g_s=6.0 * c_h / tick, v_lin=1e-3, lock=8, lose=8,
+                           nz_bits=10, nz_lsb=s.swing / 512.0)
     n_seg, r_seg, l_seg, c_seg = channel.segment_values(s)
     b["chan"] = dict(n=n_seg, r=r_seg, l=l_seg, c=c_seg,
                      cm=s.xtalk_c * s.length / n_seg, lm=s.xtalk_l * s.length / n_seg)
@@ -522,6 +568,7 @@ def design_link(spec):
         # Every lane has to meet the target, not only the one designed on.
         qmin = min([qmin] + module["nominal_q"])
         ber = max([ber] + module["nominal_ber"])
+        raw = max([raw] + module["nominal_raw"])
     d.blocks = b
 
     notes = []
@@ -534,7 +581,14 @@ def design_link(spec):
         notes=notes,
         ui=ui, tick=tick, t_ctl=t_ctl, tau=d.tau, n_post=d.n_post,
         lock_offset=z, gain_lock=g_lock, k_pd=k_pd, k_g=k_g,
-        q_min=qmin, ber=ber, ber_target=s.ber, meets_ber=bool(ber <= s.ber),
+        q_min=qmin, ber=ber, ber_raw=raw, ber_target=s.ber, meets_ber=bool(ber <= s.ber),
+        # The repair of each block's least certain bit: what a block is, and
+        # the margin in sigma of the bit after a wrong one, which the other
+        # history's matchers decide (None: the templates know no history).
+        repair=(dict(data=s.repair, block=s.block, data_rate=s.data_rate, common=s.repair_common,
+                     q_next=None if math.isinf(q_next) else q_next,
+                     energy_data=channel.line_energy_per_bit(s) * s.block / s.repair)
+                if s.repair else None),
         vtf=channel.vtf(s),
         xtalk=(dict(k_c=s.xtalk_c / s.c_per_m, k_l=s.xtalk_l / s.l_per_m, q_quiet=q_quiet,
                     v_worst=k_int * xt_max, peak=float(max(np.abs(x).max() for x in xpulses)))
@@ -599,3 +653,47 @@ def max_rate(spec, lo=None, hi=None, steps=24):
             break
         best = float(r)
     return best, table
+
+
+def least_swing(spec, per_octave=8, each=None):
+    """The least driver swing that still meets the BER target on this
+    channel, with the specification's repair and without it.
+
+    Returns ((without repair, with it), rows): each a row of `rows` or None,
+    and rows = [dict(swing, ber_raw, ber, energy_line, energy_data, q_min)],
+    from the specification's swing down in steps of `per_octave` to the
+    octave, as far as the line's own error rate stays under one in a
+    thousand.  `each` is called with every row as it is worked out.
+
+    This is what running nearer the noise buys: the swing, and with it the
+    line's energy, is set by the error rate, and a repair lets the line's
+    own rate be far higher than the data's.  The figures are with the
+    alignment where it locks.  Lower swings leave the timing and gain loops
+    less to go by; what the line's noise does to them is not in the model.
+    Without a repair in the specification both results are the same row.
+    """
+    s = spec.resolved()
+    rows, best = [], [None, None]
+    k = 0
+    while True:
+        swing = s.swing * 2.0 ** (-k / float(per_octave))
+        # A termination returned to mid-swing follows the swing; the module's
+        # yield estimate is not wanted here.
+        trial = LinkSpec(**{**s.__dict__, "swing": swing, "v_term": spec.v_term, "mm_trials": 1})
+        try:
+            rep = design_link(trial).report
+        except ValueError:
+            break
+        row = dict(swing=swing, ber_raw=rep["ber_raw"], ber=rep["ber"], q_min=rep["q_min"],
+                   energy_line=rep["energy_line"],
+                   energy_data=rep["repair"]["energy_data"] if rep["repair"] else rep["energy_line"])
+        rows.append(row)
+        if each:
+            each(row)
+        for i, key in enumerate(("ber_raw", "ber")):
+            if row[key] <= s.ber and (best[i] is None or best[i] is rows[-2]):
+                best[i] = row
+        if row["ber_raw"] > 1e-3 or k >= 12 * per_octave:
+            break
+        k += 1
+    return tuple(best), rows

@@ -12,7 +12,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from peregrine import channel, engine, lanes
+from peregrine import channel, engine, lanes, repair
 from peregrine.spec import LinkSpec, parse_si
 
 
@@ -334,7 +334,7 @@ class TestDesignWithNeighbours(unittest.TestCase):
         tau_idx = int(round(d.tau / d.dt))
         ev = engine._Eval(d, tau_idx)
         used = engine._used_templates(d, d.levels)
-        margin, _, _, xt = engine._margins(ev, d, used)
+        margin, _, _, xt, _ = engine._margins(ev, d, used)
         rows, _ = ev.rows()
         w, osr, x = d.weights, d.osr, d.xpulses[0]
         worst = int(np.argmax(xt))
@@ -454,13 +454,13 @@ class TestModule(unittest.TestCase):
         for sign in (+1, -1):
             g = gain * (1 + sign * s.gain_dither)
             used = engine._used_templates(d, d.levels, g)
-            _, sigma, dd, xt = engine._margins(ev, d, used, lock + int(z))
+            _, sigma, dd, xt, _ = engine._margins(ev, d, used, lock + int(z))
             idx = np.arange(len(dd))
             right, wrong = 2 * ev.prev + ev.cur, 2 * ev.prev + 1 - ev.cur
             read = lambda m_, sym: (1 + err["gam"][0][m_]) * k_int * dd[idx, sym] + err["off"][0][m_]
             margin = read(wrong, 1 - ev.cur) - read(right, ev.cur) - k_int * xt
             want = min(want, float((margin / (k_int * sigma)).min()))
-        got, _ = mod.margins(err, np.array([z]), np.array([gain]))
+        got, _, _ = mod.margins(err, np.array([z]), np.array([gain]))
         self.assertAlmostEqual(got[0] / want, 1.0, places=6)
 
     def test_an_offset_between_the_edge_matchers_moves_the_timing(self):
@@ -913,8 +913,8 @@ class TestReceiverNoise(unittest.TestCase):
         still, _ = lanes._written(d, noiseless=True)
         self.assertEqual(set(still.rx.values()), {0.0})
         z, gain = np.zeros(3), np.full(3, mod.g_lock)
-        q, _ = mod.margins(err, z, gain)
-        q0, _ = still.margins(err, z, gain)
+        q, _, _ = mod.margins(err, z, gain)
+        q0, _, _ = still.margins(err, z, gain)
         self.assertTrue((q < q0).all())
         # A decision's noise in volts: the line's and the receiver's together.
         lane = int(mod.groups[0][1][0])
@@ -927,6 +927,206 @@ class TestReceiverNoise(unittest.TestCase):
         self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(best, best0)))
         b_t, lo_t, hi_t = lanes.trained(d, noiseless=True)
         self.assertTrue(all(l <= c <= h for c, l, h in zip(b_t, lo_t, hi_t)))
+
+
+def play_blocks(n, margin, lev, v_own, v_common, blocks, seed=1):
+    """Blocks of n bits played out: each bit a pattern drawn from (margin,
+    lev), its statistic the margin and noise, new for every bit (variance
+    v_own) and one draw for the whole block (v_common, times the bit's lev).
+    The least certain bit is flipped when the parity fails.
+    Returns (error rate before, after)."""
+    rs = np.random.RandomState(seed)
+    margin, lev = np.asarray(margin, float), np.asarray(lev, float)
+    raw = left = total = 0
+    for _ in range(blocks // 20000):
+        pat = rs.randint(0, len(margin), (20000, n))
+        x = (margin[pat] + math.sqrt(v_own) * rs.normal(size=(20000, n))
+             + math.sqrt(v_common) * lev[pat] * rs.normal(size=(20000, 1)))
+        err = x < 0
+        raw += int(err.sum())
+        odd = np.nonzero(err.sum(axis=1) % 2 == 1)[0]
+        err[odd, np.argmin(np.abs(x[odd]), axis=1)] ^= True
+        left += int(err.sum())
+        total += 20000 * n
+    return raw / total, left / total
+
+
+class TestRepair(unittest.TestCase):
+    """The repair of each block's least certain bit (repair.py)."""
+
+    def rates(self, n, margin, lev, v_own, v_common):
+        margin, lev = np.asarray(margin, float), np.asarray(lev, float)
+        var = v_own + v_common * lev ** 2
+        raw = float(repair.qfunc(margin / np.sqrt(var)).mean())
+        own = repair.reduce(margin, var, lev)
+        return raw, float(repair.after(n, raw, repair.pairs(own, own, v_common)))
+
+    def test_noise_new_for_every_bit(self):
+        # One kind of bit, 3 sigma of margin, blocks of 17: where one bit in
+        # 740 is wrong on the line, the repair leaves one in about 5500.
+        raw, left = self.rates(17, [3.0], [1.0], 1.0, 0.0)
+        self.assertAlmostEqual(raw, 1.35e-3, delta=1e-5)
+        self.assertAlmostEqual(left / (16 * float(repair.qfunc(3.0 * math.sqrt(2.0)))), 1.0, delta=1e-9)
+        got_raw, got_left = play_blocks(17, [3.0], [1.0], 1.0, 0.0, 600000)
+        self.assertLess(abs(math.log(got_raw / raw)), math.log(1.05))
+        self.assertLess(abs(math.log(got_left / left)), math.log(1.15), "rule %.3g, played %.3g" % (left, got_left))
+        self.assertLess(got_left, got_raw / 6.0)
+
+    def test_patterns_of_unlike_margin(self):
+        # Margins from 2.6 to 4 sigma: the pairs that fail are of the worst.
+        margin = np.linspace(2.6, 4.0, 8)
+        raw, left = self.rates(33, margin, np.ones(8), 1.0, 0.0)
+        got_raw, got_left = play_blocks(33, margin, np.ones(8), 1.0, 0.0, 400000)
+        self.assertLess(abs(math.log(got_raw / raw)), math.log(1.05))
+        self.assertLess(abs(math.log(got_left / left)), math.log(1.25), "rule %.3g, played %.3g" % (left, got_left))
+
+    def test_noise_the_whole_block_shares_is_not_repaired(self):
+        # All the noise common and every bit alike: when one bit is wrong
+        # they all are.  The rule says the repair does nothing, and so it is.
+        raw, left = self.rates(17, [3.0], [1.0], 1e-6, 1.0)
+        self.assertEqual(left, raw)
+        got_raw, got_left = play_blocks(17, [3.0], [1.0], 1e-6, 1.0, 2000000)
+        self.assertLess(abs(math.log(got_left / got_raw)), math.log(1.2))
+
+    def test_shared_noise_cancels_between_a_one_and_a_zero(self):
+        # Half the bits are moved one way by the line's level and half the
+        # other, and half the noise's variance is common to a block.  A pair
+        # of unlike bits has next to no common noise in its sum and a pair of
+        # like ones has it twice over: the pairs that fail are the like ones.
+        # The rule counts pairs as if no two failed together, which with
+        # common noise they do: it is on the safe side, by less than 2.5.
+        margin, lev = [4.0, 4.0], [1.0, -1.0]
+        raw, left = self.rates(17, margin, lev, 0.5, 0.5)
+        self.assertLess(left, 0.6 * raw)
+        got_raw, got_left = play_blocks(17, margin, lev, 0.5, 0.5, 4000000)
+        self.assertLess(abs(math.log(got_raw / raw)), math.log(1.1))
+        self.assertGreater(left, 0.9 * got_left, "rule %.3g, played %.3g" % (left, got_left))
+        self.assertLess(left, 2.5 * got_left, "rule %.3g, played %.3g" % (left, got_left))
+        # Were every bit moved the same way, all the pairs would be like ones:
+        # twice as many.
+        self.assertAlmostEqual(self.rates(17, margin, [1.0, 1.0], 0.5, 0.5)[1] / left, 2.0, delta=0.01)
+
+    def test_many_patterns_as_a_few_is_on_the_safe_side(self):
+        rs = np.random.RandomState(4)
+        m = 5.0 + 3.0 * rs.random_sample(1500) ** 2
+        var = 0.8 + 0.4 * rs.random_sample(1500)
+        lev = rs.choice([-1.0, 1.0], 1500)
+        for common in (0.0, 0.3):
+            every = (repair.qfunc((m[:, None] + m[None, :]) / np.sqrt(
+                var[:, None] + var[None, :] + 2.0 * common * lev[:, None] * lev[None, :])).sum() / 1500.0 ** 2)
+            few = repair.reduce(m, var + 0.0, lev)
+            self.assertEqual(len(few[0]), repair.ALONE + repair.GROUPS)
+            self.assertAlmostEqual(few[3].sum(), 1.0, places=12)
+            got = float(repair.pairs(few, few, common))
+            self.assertGreaterEqual(got, every)
+            self.assertLess(got, 1.5 * every)
+
+    def test_the_bit_after_a_wrong_one(self):
+        # Read with the wrong matchers that bit may be as sure as any other,
+        # and then costs next to nothing; or have no margin, and then every
+        # wrong bit takes it along: the repair is worth nothing.
+        same = 1e-9
+        plain = float(repair.after(65, 1e-5, same))
+        self.assertAlmostEqual(float(repair.after(65, 1e-5, same, same)) / plain, 1.0, delta=0.02)
+        self.assertEqual(float(repair.after(65, 1e-5, same, 0.5)), 1e-5)
+
+    def test_a_design_gives_both_rates(self):
+        kw = dict(swing=0.05, repair_common=0.0)
+        plain = engine.design_link(LinkSpec(**kw)).report
+        self.assertIsNone(plain["repair"])
+        self.assertEqual(plain["ber"], plain["ber_raw"])
+        fixed = engine.design_link(LinkSpec(repair=64, **kw)).report
+        self.assertAlmostEqual(fixed["ber_raw"] / plain["ber"], 1.0, delta=1e-9)
+        self.assertLess(fixed["ber"], 1e-6 * fixed["ber_raw"])
+        self.assertFalse(plain["meets_ber"])
+        self.assertTrue(fixed["meets_ber"])
+        x = fixed["repair"]
+        self.assertEqual((x["data"], x["block"]), (64, 65))
+        self.assertAlmostEqual(x["data_rate"], 16e9 * 64 / 65)
+        self.assertAlmostEqual(x["energy_data"], fixed["energy_line"] * 65 / 64)
+        # With templates that know the symbol before, the bit after a wrong
+        # one is read by the other pair of matchers: it has a margin there.
+        self.assertGreater(x["q_next"], 3.0)
+        self.assertLess(x["q_next"], fixed["q_min"] * 1.2)
+        self.assertIsNone(engine.design_link(LinkSpec(repair=64, history=0, **kw)).report["repair"]["q_next"])
+
+    def test_slow_noise_taken_as_common_is_not_repaired(self):
+        # On this link nearly all the noise is the slow kind: taken as the
+        # same for a whole block, the repair buys little; taken as new for
+        # every bit, a great deal.
+        rates = {c: engine.design_link(LinkSpec(swing=0.05, repair=64, repair_common=c)).report
+                 for c in (1.0, 0.5, 0.0)}
+        self.assertGreater(rates[1.0]["ber"], 0.01 * rates[1.0]["ber_raw"])
+        self.assertLess(rates[0.5]["ber"], rates[1.0]["ber"])
+        self.assertLess(rates[0.0]["ber"], 1e-3 * rates[0.5]["ber"])
+        for r in rates.values():
+            self.assertLessEqual(r["ber"], r["ber_raw"])
+
+    def test_the_specification_of_a_repair(self):
+        s = LinkSpec(repair=64).resolved()
+        self.assertTrue(s.is_module)                 # written as a lane and what it shares
+        self.assertEqual(s.block, 65)
+        self.assertEqual(LinkSpec().resolved().block, 0)
+        self.assertEqual(LinkSpec().resolved().data_rate, 16e9)
+        for bad in (dict(repair=24), dict(repair=8), dict(repair=2048), dict(repair=-16),
+                    dict(repair=64, repair_common=1.5)):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                LinkSpec(**bad).resolved()
+        LinkSpec(repair=24, word=8).resolved()
+
+    def test_a_module_s_lanes_are_judged_after_repair(self):
+        kw = dict(lanes=4, swing=0.05, mm_offset=1e-3, mm_trials=40, repair_common=0.0)
+        plain = engine.design_link(LinkSpec(**kw))
+        fixed = engine.design_link(LinkSpec(repair=64, **kw))
+        a, b = plain.report["module"], fixed.report["module"]
+        self.assertLess(a["trials"]["shared"]["modules_ok"], 0.2)
+        self.assertGreater(b["trials"]["shared"]["modules_ok"], 0.9)
+        # The margins themselves are the same lanes'.
+        self.assertAlmostEqual(a["trials"]["shared"]["worst_q_median"], b["trials"]["shared"]["worst_q_median"])
+        blk = fixed.blocks["module"]
+        for raw, ber in zip(blk["raw"], blk["ber"]):
+            self.assertLess(ber, raw)
+        np.testing.assert_allclose(blk["raw"], plain.blocks["module"]["ber"], rtol=1e-9)
+        self.assertEqual(b["instance"]["ber_raw"], max(blk["raw"]))
+
+    def test_the_least_swing_with_a_repair_and_without(self):
+        (plain, fixed), rows = engine.least_swing(LinkSpec(repair=64, repair_common=0.0), per_octave=4)
+        self.assertLess(fixed["swing"], plain["swing"])
+        self.assertLess(fixed["energy_data"], 0.8 * plain["energy_line"])
+        self.assertLessEqual(plain["ber_raw"], 1e-15)
+        self.assertLessEqual(fixed["ber"], 1e-15)
+        self.assertGreater(fixed["ber_raw"], 1e-15)
+        swings = [r["swing"] for r in rows]
+        self.assertEqual(swings, sorted(swings, reverse=True))
+        self.assertTrue(all(a["ber_raw"] <= b["ber_raw"] for a, b in zip(rows, rows[1:])))
+        # The next swing down misses the target.
+        self.assertGreater(rows[rows.index(fixed) + 1]["ber"], 1e-15)
+        # Without a repair there is one answer.
+        (plain, same), _ = engine.least_swing(LinkSpec(), per_octave=4)
+        self.assertIs(plain, same)
+
+    def test_the_testbench_s_noise(self):
+        values, chances = repair.bench_noise()
+        self.assertAlmostEqual(chances.sum(), 1.0)
+        self.assertAlmostEqual(float((chances * values).sum()), 0.0)
+        self.assertAlmostEqual(float((chances * values ** 2).sum()), repair.NOISE_BITS / 4.0)
+        # One pattern, wrong only at the noise's last value one way.
+        x = (10.0 + 1.5 * values)[None, :]
+        raw, left = repair.with_bench_noise(17, x)
+        self.assertAlmostEqual(raw, 2.0 ** -16 + 16 * 2.0 ** -16)
+        self.assertLess(left, raw)
+
+    def test_a_simulated_lane_s_rates_with_the_testbench_s_noise(self):
+        d = engine.design_link(LinkSpec(name="r1", repair=16))
+        rates = [lanes.bench_rates(d, c)[0] for c in (20, 36, 40, 48, 60)]
+        self.assertEqual(rates[0], (0.0, 0.0))
+        raws = [r[0] for r in rates]
+        self.assertEqual(raws, sorted(raws))
+        self.assertGreater(raws[2], 3e-4)
+        self.assertLess(raws[2], 3e-3)
+        for raw, left in rates[1:]:
+            self.assertLessEqual(left, raw)
+        self.assertLess(rates[1][1], 0.1 * rates[1][0])
 
 
 class TestDesign(unittest.TestCase):

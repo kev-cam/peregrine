@@ -8,7 +8,8 @@ import os
 import sys
 
 from . import __version__
-from .emit.report import ber_text, channel_text, module_lines, rx_noise_text, tolerance_text, xtalk_text
+from .emit.report import (ber_text, channel_text, module_lines, repair_text, rx_noise_text, tolerance_text,
+                          xtalk_text)
 from .spec import LinkSpec, CHANNEL_PRESETS, PROCESS_PROFILES, parse_si, eng
 
 # (option, LinkSpec field, unit for parsing, help)
@@ -56,6 +57,9 @@ _NUMBERS = [
     ("--mm-swing", "mm_swing", "", "rms relative difference of a lane's swing from the others' "
                                    "(default 0)"),
     ("--trim-step", "trim_step", "UI", "delay of one code of a lane's skew trim, UI (default 1/64)"),
+    ("--repair-common", "repair_common", "", "share of the slow noise's variance that is the same for "
+                                             "all the bits of a repair block, 0 to 1: a repair does "
+                                             "nothing against that part (default 1: all of it)"),
 ]
 _INTEGERS = [
     ("--history", "history", "earlier symbols each template knows: 0 or 1 (default 1)"),
@@ -78,6 +82,10 @@ _INTEGERS = [
                                "early (default 32)"),
     ("--trim-votes", "trim_votes", "verdicts one way, over those the other way, that move a trim's "
                                    "code a step (default 4)"),
+    ("--repair", "repair", "data bits in a block that carries one parity bit more, e.g. 64 (a whole "
+                           "number of words): each lane keeps the place of the block's least margin "
+                           "and flips that bit if the parity fails.  The BER target is then for the "
+                           "data after repair; 0 = no repair (default 0)"),
 ]
 
 
@@ -127,19 +135,23 @@ def _summary(design):
     return "\n".join([
         "%s: %s%s NRZ over %s of %s" % (s.name, "%d lanes of " % s.lanes if s.lanes > 1 else "",
                                         eng(s.rate, "b/s"), eng(s.length, "m"), s.channel),
+    ] + (["  repair            " + repair_text(design)] if s.repair else []) + [
         "  channel           " + channel_text(r),
         "  matchers          %d (history %d)" % (r["matchers"], s.history),
         "  window            starts %s after the data edge" % eng(r["tau"], "s"),
         "  worst margin      %s at the integrators, %.1f sigma" % (eng(r["v_margin_min"], "V"), r["q_min"]),
         "  estimated BER     %s (target %.3g): %s" % (
-            ber_text(r["ber"]), r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
+            (ber_text(r["ber"]) + " after repair, %s on the line" % ber_text(r["ber_raw"])) if s.repair
+            else ber_text(r["ber"]), r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
         "  timing lock       %+.2f%% of a symbol from the designed window" % (
             100.0 * r["lock_offset"] / r["ui"]),
         "  amplitude lock    template gain %.3f" % r["gain_lock"],
         "  receiver noise    " + rx_noise_text(design),
     ] + (["  neighbours        " + xtalk_text(r)] if r["xtalk"] else []) + [
         "  a lane may be off " + tolerance_text(r),
-        "  line energy       %s per bit" % eng(r["energy_line"], "J"),
+        "  line energy       %s per bit%s" % (
+            eng(r["energy_line"], "J"),
+            ", %s for each bit of data" % eng(r["repair"]["energy_data"], "J") if s.repair else ""),
     ] + ["  %-17s %s" % ("module" if i == 0 else "", x) for i, x in enumerate(module_lines(design))]
       + ["  note: " + n for n in r["notes"]])
 
@@ -175,6 +187,40 @@ def cmd_rate(args):
     return 0
 
 
+def cmd_swing(args):
+    from .engine import least_swing
+    spec = _spec(args)
+    fix = spec.repair > 0
+    print("swing       line energy   BER on the line" + ("   BER of the data, after repair" if fix else ""))
+
+    def show(row):
+        print("%-11s %-13s %-17s %s" % (
+            eng(row["swing"], "V"), eng(row["energy_line"], "J"), ber_text(row["ber_raw"]),
+            ber_text(row["ber"]) if fix else ""), flush=True)
+
+    (plain, fixed), _ = least_swing(spec, each=show)
+    if plain is None:
+        print("the swing given does not meet a BER of %.3g without repair" % spec.ber)
+    else:
+        print("least swing that meets %.3g%s: %s, %s on the line for each bit" % (
+            spec.ber, " without repair" if fix else "", eng(plain["swing"], "V"), eng(plain["energy_line"], "J")))
+    if fix:
+        if fixed is None:
+            print("the swing given does not meet it with the repair either")
+        else:
+            print("with the repair of each block of %d: %s, %s on the line for each bit of data (the parity "
+                  "bit counted)%s" % (spec.repair, eng(fixed["swing"], "V"), eng(fixed["energy_data"], "J"),
+                                      ": %.2f of that" % (fixed["energy_data"] / plain["energy_line"])
+                                      if plain else ""))
+            print("  the line then has a wrong bit in every %.3g, which the repair takes to one in %s"
+                  % (1.0 / fixed["ber_raw"], ("%.3g" % (1.0 / fixed["ber"])) if fixed["ber"] > 0 else "more than 1e300")
+                  if fixed["ber_raw"] > 0 else "  the line has no errors to speak of there")
+    print("These are with the alignment where it locks and the swing the only thing changed.  The "
+          "line's noise also moves the timing and gain loops about, the more the lower the swing: "
+          "that is not in the estimate.")
+    return 0 if (fixed if fix else plain) is not None else 1
+
+
 def cmd_check(args):
     from .check import check, format_result
     from .check import load
@@ -203,7 +249,8 @@ def cmd_check(args):
                 swing=parse_si(args.swing, "V") if args.swing else None,
                 twins=twins, keep=args.keep,
                 xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
-                drift=parse_si(args.drift, "s") if args.drift else 0.0)
+                drift=parse_si(args.drift, "s") if args.drift else 0.0,
+                noise=parse_si(args.noise, "V") if args.noise else 0.0)
     print(format_result(res))
     return 0 if res["ok"] else 1
 
@@ -235,6 +282,11 @@ def main(argv=None):
     _link_arguments(p)
     p.set_defaults(func=cmd_rate)
 
+    p = sub.add_parser("swing", help="find the least driver swing that meets the BER target, with "
+                                     "the repair (--repair) and without")
+    _link_arguments(p)
+    p.set_defaults(func=cmd_swing)
+
     p = sub.add_parser("check", help="simulate a generated IP on vamos and compare it with its design")
     p.add_argument("dir", help="directory written by `pgrin gen`")
     p.add_argument("--symbols", type=int, help="symbols to send (default: 450 more than --settle)")
@@ -250,6 +302,10 @@ def main(argv=None):
                    help="leave the alignment loops where they start, as in a lane whose alignment "
                         "is set by another's: a clock offset then stays in")
     p.add_argument("--swing", help="driver swing in the testbench, e.g. 0.44")
+    p.add_argument("--noise", help="noise the testbench puts on each lane's line, V rms, e.g. 62m: for "
+                                   "lanes that repair (--repair).  The bits wrong before the repair and "
+                                   "after it are then counted against what the engine expects for that "
+                                   "noise; the alignment loops are held where they start, as with --hold")
     p.add_argument("--twin", action="append", metavar="BLOCK",
                    help="simulate a block as its twin: a short name (dint) for the twin "
                         "`pgrin twin` wrote, or MODULE=FILE:SUBCKT for any SPICE subckt (may repeat)")
