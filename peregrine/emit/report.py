@@ -66,7 +66,9 @@ def module_lines(design):
             "%g%% rms gain error" % (100.0 * s.mm_gain) if s.mm_gain else "",
             "%g%% rms swing difference" % (100.0 * s.mm_swing) if s.mm_swing else "") if x]
         out.append("matchers with %s" % ", ".join(errs))
-    for key, what in (("shared", "on one alignment"), ("own", "with a loop to each lane")):
+    for key, what in (("shared", "on one alignment"),
+                      ("trim", "on one alignment, each lane's skew trimmed"),
+                      ("own", "with a loop to each lane")):
         t = m["trials"].get(key)
         if not t or (key == "own" and s.lanes == 1):
             continue
@@ -82,11 +84,14 @@ def module_lines(design):
             text += "; in %.1f%% the delay runs out of range" % (100.0 * t["lost_lock"])
         if t["worst_q_median"] > 0:
             text += "; the worst lane keeps %.1f sigma in the median one" % t["worst_q_median"]
+        if t.get("at_end"):
+            text += "; %.1f%% of lanes are at the last trim code" % (100.0 * t["at_end"])
         out.append(text)
     i = m["instance"]
-    out.append("the module written out (mm_seed %d) locks %+.1f%% of a symbol from the design's, "
+    out.append("the module written out (mm_seed %d)%s locks %+.1f%% of a symbol from the design's, "
                "template gain %.3f; its worst lane keeps %.1f sigma%s" % (
-                   s.mm_seed, 100.0 * i["lock_shift"] / ui, i["gain_lock"], i["q_min"],
+                   s.mm_seed, ", its lanes trimmed," if s.trim_steps else "",
+                   100.0 * i["lock_shift"] / ui, i["gain_lock"], i["q_min"],
                    "" if i["meets_ber"] else ": it does NOT meet the target"))
     return out
 
@@ -134,8 +139,12 @@ def report_text(design):
     ] + (["| Lane skew allowed for | %g UI either way from the timing lock |" % s.lane_skew]
          if s.lane_skew else []) + [
         "| A lane may be off | %s |" % tolerance_text(r),
-    ] + (["| Lanes | %d on one timing generator and one alignment |" % s.lanes]
-         if s.lanes > 1 else []) + [
+    ] + (["| Lanes | %d on one %s and one alignment |" % (
+        s.lanes, "delayed clock" if s.trim_steps else "timing generator")] if s.lanes > 1 else []) + (
+        ["| Skew trim | a tick generator to each lane, later by its trim: %d codes of %s either way "
+         "(%.1f%% of a symbol), set with the loops held |" % (
+             s.trim_steps, eng(s.trim_delay, "s"), 100.0 * s.trim_steps * s.trim_delay / r["ui"])]
+        if s.trim_steps else []) + [
         "| %s | %s |" % ("Module" if i == 0 else "", x[0].upper() + x[1:])
         for i, x in enumerate(module_lines(design))] + [
         "| Alignment loops | time constant %g symbols |" % s.sync_tc,
@@ -164,15 +173,15 @@ def report_text(design):
                   % s.mm_seed,
                   "skew.  The offsets are of the lane's matchers, in the order of the templates above.",
                   "",
-                  "| lane | data late (UI) | swing | matcher offsets (mV) | gain errors (%) | margin (sigma) |",
-                  "|---|---|---|---|---|---|"]
+                  "| lane | data late (UI) | trim code | swing | matcher offsets (mV) | gain errors (%) | margin (sigma) |",
+                  "|---|---|---|---|---|---|---|"]
         for i in range(show):
-            lines.append("| %d | %+.3f | %.3f | %s | %s | %.1f |" % (
-                i, mod["late"][i], mod["swing"][i],
+            lines.append("| %d | %+.3f | %s | %.3f | %s | %s | %.1f |" % (
+                i, mod["late"][i], ("%+d" % mod["trim"][i]) if s.trim_steps else "-", mod["swing"][i],
                 " ".join("%+.2f" % (1e3 * v) for v in mod["off"][i]),
                 " ".join("%+.2f" % (1e2 * v) for v in mod["gam"][i]), mod["q"][i]))
         if show < s.lanes:
-            lines.append("| ... | | | | | the %d more are in the record |" % (s.lanes - show))
+            lines.append("| ... | | | | | | the %d more are in the record |" % (s.lanes - show))
     if r["notes"]:
         lines += ["", "## Notes", ""] + ["- " + n[0].upper() + n[1:] + "." for n in r["notes"]]
     lines += ["", "## Files", "",

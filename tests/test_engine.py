@@ -395,7 +395,7 @@ class TestModule(unittest.TestCase):
         osr = d.osr
         err = mod.none()
         err["late"] = np.array([0.07, 0.07, 0.07, -0.07])
-        shared, own = mod.run(err, shared=True), mod.run(err, shared=False)
+        shared, own = mod.run(err, "shared"), mod.run(err, "own")
         # A loop to each lane takes the lane's skew out.
         self.assertLess(np.abs(own["z"]).max(), 1.0)
         # One loop settles near the middle of the lanes: each then sits off
@@ -408,7 +408,7 @@ class TestModule(unittest.TestCase):
         err = mod.none()
         rs = np.random.RandomState(7)
         err["off"] = rs.normal(0.0, 2e-3, (4, 4))
-        shared, own = mod.run(err, shared=True), mod.run(err, shared=False)
+        shared, own = mod.run(err, "shared"), mod.run(err, "own")
         self.assertTrue(own["locked"].all())
         self.assertAlmostEqual(shared["z"][0], own["z"].mean(), delta=0.15 * np.abs(own["z"]).max() + 0.5)
         self.assertLess(np.abs(shared["z"]).max(), np.abs(own["z"]).max())
@@ -451,6 +451,88 @@ class TestModule(unittest.TestCase):
         # The draw itself, from the generator whose stream does not change.
         rs = np.random.RandomState(1)
         self.assertAlmostEqual(a["off"][0][0], rs.normal(0.0, 1.0) * 3e-3, places=15)
+
+    def test_a_trim_takes_each_lane_s_skew_out(self):
+        d, mod = self.module(lanes=4, lane_skew=0.12, trim_steps=12)
+        osr = d.osr
+        self.assertAlmostEqual(mod.trim_step, osr / 64.0, delta=0.01)
+        err = mod.none()
+        err["late"] = np.array([0.12, 0.12, -0.12, 0.12])
+        code = mod.train(err)
+        # 0.12 UI is 7.7 codes of 1/64 UI: a late lane's ticks are made later.
+        self.assertTrue(all(abs(c - 7.68 * np.sign(l)) <= 1.0 for c, l in zip(code, err["late"])), code)
+        plain, trimmed, own = (mod.run(err, how) for how in ("shared", "trim", "own"))
+        # Untrimmed the lanes sit either side of the shared window; trimmed
+        # each is within a code of its own lock, as with a loop to itself.
+        self.assertGreater(np.abs(plain["z"]).max(), 0.1 * osr)
+        self.assertLess(np.abs(trimmed["z"]).max(), 1.2 * mod.trim_step)
+        self.assertGreater(trimmed["q"].min(), plain["q"].min() + 5.0)
+        self.assertGreater(trimmed["q"].min(), 0.95 * own["q"].min())
+        self.assertEqual(list(trimmed["code"]), list(code))
+        self.assertEqual(list(plain["code"]), [0, 0, 0, 0])
+
+    def test_offsets_do_not_mislead_the_trim(self):
+        # A loop reads an offset between its two edge matchers as timing.  The
+        # trim compares the same matchers at each code: the offsets drop out.
+        d, mod = self.module(lanes=4, lane_skew=0.12, trim_steps=12)
+        err = mod.none()
+        err["late"] = np.array([0.12, -0.12, -0.12, 0.12])
+        clean = mod.train(err)
+        err["off"] = np.random.RandomState(4).normal(0.0, 10e-3, (4, 4))
+        self.assertEqual(list(mod.train(err)), list(clean))
+        own = mod.run(err, "own")
+        self.assertGreater(np.abs(own["z"]).max(), 0.08 * d.osr)        # what the loops make of them
+        # On the shared loop the trimmed lanes move together, by the mean.
+        trimmed = mod.run(err, "trim")
+        self.assertLess(np.ptp(trimmed["z"]), 2.5 * mod.trim_step)
+        self.assertLess(abs(trimmed["z"].mean()), np.abs(own["z"]).max())
+
+    def test_a_trim_that_cannot_reach_stops_at_its_last_code(self):
+        d, mod = self.module(lanes=2, lane_skew=0.12, trim_steps=2)
+        err = mod.none()
+        err["late"] = np.array([0.12, -0.12])
+        self.assertEqual(list(mod.train(err)), [2, -2])
+        s = d.spec
+        self.assertAlmostEqual(s.skew_left, 0.12 - 2 / 64.0, places=12)
+        self.assertAlmostEqual(LinkSpec(lane_skew=0.12, trim_steps=12).resolved().skew_left, 0.5 / 64, places=12)
+        self.assertEqual(LinkSpec(lane_skew=0.12).resolved().skew_left, 0.12)
+        self.assertEqual(LinkSpec(trim_steps=12).resolved().skew_left, 0.0)
+
+    def test_trimmed_modules_work_where_the_skew_was_too_much(self):
+        # Noise enough for a lane 0.12 UI off its window to miss the target.
+        r = engine.design_link(LinkSpec(lanes=8, lane_skew=0.12, noise_slow=16e-3, mm_offset=2e-3,
+                                        trim_steps=12, mm_trials=60, **self.spec)).report
+        t = r["module"]["trials"]
+        self.assertEqual(sorted(t), ["own", "shared", "trim"])
+        self.assertLess(t["shared"]["modules_ok"], 0.9)
+        self.assertEqual(t["trim"]["modules_ok"], 1.0)
+        self.assertGreater(t["trim"]["worst_q_median"], t["shared"]["worst_q_median"] + 1.0)
+        self.assertEqual(t["trim"]["at_end"], 0.0)
+        # With the trim, the design's own margin has half a code of skew left in it.
+        untrimmed = engine.design_link(LinkSpec(lanes=8, lane_skew=0.12, noise_slow=16e-3, mm_trials=1,
+                                                **self.spec)).report
+        self.assertGreater(r["q_min"], untrimmed["q_min"] + 1.0)
+
+    def test_the_window_allows_for_the_middle_of_the_trim(self):
+        # A lane's ticks are later by its trim, half its range at the middle
+        # code: the start of the delay control and the coarse tick take that out.
+        kw = dict(lanes=2, **self.spec)
+        plain = engine.design_link(LinkSpec(mm_trials=1, **kw))
+        trim = engine.design_link(LinkSpec(mm_trials=1, trim_steps=12, **kw))
+        s = trim.spec
+        self.assertAlmostEqual(s.trim_delay * 1e15, round(s.trim_delay * 1e15), places=6)
+
+        def start(d, extra):
+            b = d.blocks
+            return (b["vcdl"]["k_d"] * b["sync"]["vph0"] + b["tgen"]["coarse"] * d.tick + extra) % d.ui
+
+        self.assertAlmostEqual(start(plain, 0.0), start(trim, 12 * s.trim_delay), delta=1e-18)
+        self.assertEqual(trim.blocks["module"]["trim"], [0, 0])
+        self.assertNotIn("trim", plain.report["module"]["trials"])
+        self.assertTrue(LinkSpec(trim_steps=4).resolved().is_module)
+        for kw in (dict(trim_steps=-1), dict(trim_steps=30), dict(trim_step=0.0)):
+            with self.assertRaises(ValueError, msg=kw):
+                LinkSpec(**kw).resolved()
 
     def test_a_lane_alone_is_not_a_module(self):
         r = engine.design_link(LinkSpec(**self.spec))

@@ -48,6 +48,7 @@ _NUMBERS = [
     ("--mm-gain", "mm_gain", "", "rms relative error of a matcher's gain, e.g. 0.02 (default 0)"),
     ("--mm-swing", "mm_swing", "", "rms relative difference of a lane's swing from the others' "
                                    "(default 0)"),
+    ("--trim-step", "trim_step", "UI", "delay of one code of a lane's skew trim, UI (default 1/64)"),
 ]
 _INTEGERS = [
     ("--history", "history", "earlier symbols each template knows: 0 or 1 (default 1)"),
@@ -62,6 +63,8 @@ _INTEGERS = [
                          "a lane with its own)"),
     ("--mm-trials", "mm_trials", "modules drawn to estimate how many work (default 300)"),
     ("--mm-seed", "mm_seed", "draws the module that is written out (default 1)"),
+    ("--trim-steps", "trim_steps", "codes either side of a lane's own skew trim under the shared "
+                                   "loops, e.g. 12; 0 = no trim (default 0)"),
 ]
 
 

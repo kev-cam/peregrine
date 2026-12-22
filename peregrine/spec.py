@@ -127,6 +127,8 @@ class LinkSpec:
     mm_swing: float = 0.0            # rms, relative difference of a lane's swing from the others'
     mm_trials: int = 300             # modules drawn for the yield estimate
     mm_seed: int = 1                 # draws the module that is written out
+    trim_steps: int = 0              # codes either side of a lane's skew trim; 0 = no trim
+    trim_step: float = 1.0 / 64.0    # UI, delay of one trim code
     process: str = None              # process the twins are built on; None = none yet
     vdd: float = None                # V, logic supply of the control signals
     swing: float = 0.4               # V, driver swing (0 .. swing at the driver)
@@ -151,6 +153,28 @@ class LinkSpec:
     def mismatch(self):
         """True when matchers or lanes are given errors of their own."""
         return self.mm_offset > 0 or self.mm_gain > 0 or self.mm_swing > 0
+
+    @property
+    def is_module(self):
+        """True when the receiver is lanes and what they share, not a lane
+        with its own timing generator and loops."""
+        return self.lanes > 1 or self.mismatch or self.trim_steps > 0
+
+    @property
+    def skew_left(self):
+        """UI: how far a lane may still sit from its alignment once its skew
+        trim, if it has one, is set: half a code, or what the trim cannot reach."""
+        if not self.trim_steps:
+            return self.lane_skew
+        if not self.lane_skew:
+            return 0.0
+        return max(0.5 * self.trim_step, self.lane_skew - self.trim_steps * self.trim_step)
+
+    @property
+    def trim_delay(self):
+        """Delay of one trim code in seconds, a whole number of femtoseconds
+        as the model's delays are."""
+        return round(self.trim_step / self.rate * 1e15) * 1e-15
 
     def resolved(self):
         """Return a copy with every None filled from the channel preset."""
@@ -230,3 +254,8 @@ class LinkSpec:
             raise ValueError("mm_gain and mm_swing are rms fractions and must be under 0.25")
         if self.mm_trials < 1:
             raise ValueError("mm_trials must be at least 1")
+        if self.trim_steps < 0 or self.trim_step <= 0:
+            raise ValueError("trim_steps must not be negative and trim_step must be positive")
+        if 2 * self.trim_steps * self.trim_step > 0.6:
+            raise ValueError("the trim's range (2 * trim_steps * trim_step) must be at most 0.6 UI: "
+                             "a lane's delayed clock has to fit in the symbol")

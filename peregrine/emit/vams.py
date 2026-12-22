@@ -510,7 +510,7 @@ endmodule
            anets=", ".join(analog_nets), inst="\n".join(inst), rise=rise, fall=fall)
 
     out[n + "_tb.vams"] = _testbench(design)
-    if s.lanes > 1 or s.mismatch:
+    if s.is_module:
         # A module of lanes, or matchers with errors of their own: the
         # receiver comes apart into lanes and what they share.
         from .module import module_blocks

@@ -331,6 +331,75 @@ class TestEmitModule(unittest.TestCase):
         elaborate(self, self.tmp, self.texts, "osprey_tb")
 
 
+class TestEmitTrim(unittest.TestCase):
+    """Lanes on one alignment, each with a trim of its own skew."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.design = engine.design_link(LinkSpec(
+            name="merlin", channel="ucie-a", lanes=3, xtalk_db=-23.0, lane_skew=0.12,
+            mm_offset=3e-3, mm_gain=0.02, trim_steps=12, mm_seed=8, mm_trials=20))
+        cls.files = write_all(cls.design, cls.tmp)
+        cls.texts = emit_blocks(cls.design)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_each_lane_makes_its_own_ticks_from_the_shared_clock(self):
+        t = self.texts
+        lane, timing, rx = t["merlin_lane.vams"], t["merlin_timing.vams"], t["merlin_rx.vams"]
+        self.assertIn("merlin_tdly.v", t)
+        self.assertIn("merlin_tdly u_tdly (.clk(clk_dl), .trim(trim), .out(clk_t));", lane)
+        self.assertIn("merlin_tgen u_tgen (.clk_d(clk_t),", lane)
+        # What is shared is the delayed clock and the loops, not the ticks.
+        self.assertNotIn("merlin_tgen", timing)
+        self.assertEqual(timing.count("merlin_vcdl u_vcdl"), 1)
+        self.assertEqual(timing.count("merlin_loop u_loop"), 1)
+        self.assertIn("module merlin_timing (clk, init, clk_dl, vph, vgn);", timing)
+        self.assertIn("input [14:0] trim;", rx)
+        for i in range(3):
+            self.assertIn(".trim(trim[%d:%d]), .bclk(bclk[%d])," % (5 * i + 4, 5 * i, i), rx)
+        tdly = t["merlin_tdly.v"]
+        self.assertIn("parameter integer STEP = %d;" % round(self.design.spec.trim_delay * 1e15), tdly)
+        self.assertIn("#(STEP * trim) out_r = 1'b1;", tdly)
+
+    def test_the_testbench_sets_the_trims_that_training_would(self):
+        mod = self.design.blocks["module"]
+        self.assertEqual(sorted(set(mod["late"])), [-0.12, 0.12])       # lanes at both ends
+        self.assertTrue(all(abs(c - 7.68 * (1 if l > 0 else -1)) <= 1 for c, l in zip(mod["trim"], mod["late"])))
+        tb = self.texts["merlin_tb.vams"]
+        want = ", ".join("5'd%d" % (12 + c) for c in reversed(mod["trim"]))
+        self.assertIn("wire [14:0] trim = {%s};" % want, tb)
+        self.assertIn(".coarse(coarse), .trim(trim),", tb)
+        # Each lane's bits are taken on its own clock.
+        for i in range(3):
+            self.assertIn("always @(negedge bclk[%d])" % i, tb)
+        self.assertIn("wire all_done = done0 & done1 & done2;", tb)
+        with open(os.path.join(self.tmp, "merlin.md")) as f:
+            text = f.read()
+        for want in ("| Skew trim | a tick generator to each lane", "each lane's skew trimmed",
+                     "| trim code |"):
+            self.assertIn(want, text)
+
+    def test_without_a_trim_the_ticks_are_shared(self):
+        t = emit_blocks(engine.design_link(LinkSpec(name="merlin", lanes=2, mm_trials=5)))
+        self.assertNotIn("merlin_tdly.v", t)
+        self.assertEqual(t["merlin_timing.vams"].count("merlin_tgen u_tgen"), 1)
+        self.assertNotIn("merlin_tgen", t["merlin_lane.vams"])
+        self.assertIn("assign bclk = {2{smp}};", t["merlin_rx.vams"])
+        self.assertNotIn("trim", t["merlin_tb.vams"].split("module merlin_tb;")[1])
+
+    @unittest.skipUnless(shutil.which("openvaf-r"), "openvaf-r not on PATH")
+    def test_analog_blocks_compile_with_openvaf(self):
+        compile_analog(self, self.tmp, self.texts)
+
+    @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
+    def test_digital_and_structural_modules_elaborate(self):
+        elaborate(self, self.tmp, self.texts, "merlin_tb")
+
+
 class TestEmitWithNeighbours(unittest.TestCase):
     """A lane generated with crosstalk: its channel holds the neighbouring
     lanes and its testbench drives them."""

@@ -44,6 +44,8 @@ taken from the system clock generator.
 ./pgrin gen --name osprey --channel ucie-a --lanes 4 --xtalk-db -23 --lane-skew 0.07 \
             --mm-offset 5m --mm-gain 0.02       # four lanes on one alignment, matchers with errors
 ./pgrin check osprey           # all four lanes, and where their shared loops settle
+./pgrin gen --name merlin --channel ucie-a --lanes 4 --lane-skew 0.12 --trim-steps 12 \
+            --mm-offset 5m                      # the same, each lane with a trim of its own skew
 
 ./pgrin gen --name gyr --rate 4G --process sg13g2     # a link meant for IHP SG13G2
 ./pgrin twin gyr dint          # build the transistor twin of its difference integrator
@@ -108,10 +110,13 @@ With `--lanes N`, or with matcher errors (`--mm-offset`, `--mm-gain`,
 | `<name>_asmp` | analog | a lane's alignment sampler: holds its winning mismatches and adds its share of the two loop currents |
 | `<name>_loop` | analog | the two loop capacitors of the module: the delay and gain controls |
 | `<name>_mis<k>` | analog | lane k's matcher errors: each integrator's output with the gain error and offset drawn for it |
+| `<name>_tdly` | digital | with `--trim-steps`: a lane's skew trim, a delay of the module's clock by the lane's code |
 | `<name>_rx` | structural | `N` lanes, their error blocks and one `_timing` |
 | `<name>_chan` | analog, testbench | `N` lines in a row, each coupled to the next |
 
-`<name>_sync` is then not used: `_asmp` and `_loop` are its two halves.
+`<name>_sync` is then not used: `_asmp` and `_loop` are its two halves. With
+`--trim-steps` every lane has its own `_tgen` behind its `_tdly`, and
+`_timing` is the delay line and the loops alone.
 
 ## Transistor twins
 
@@ -428,48 +433,74 @@ one module from `--mm-seed` and writes that one out: its errors are in the
 prediction of where its loops settle is what `pgrin check` compares the
 simulation with.
 
-Share of 400 modules with every lane inside 1e-15. Crosstalk at UCIe's
-limit, every lane at an end of UCIe's lane skew, 2% rms gain error, 3% rms
-swing difference. The offset is given also as a share of the integrators'
-range (0.48 V with ideal blocks, 0.12 V on SG13G2: there the same shares are
-a quarter of these millivolts).
+`--trim-steps 12` adds a third arrangement: one alignment, and under it a
+fixed trim of each lane's own skew.
+
+- **What it is.** Each lane makes its own ticks from the module's one delayed
+  clock, later by its trim code times `--trim-step` (1/64 UI by default; 12
+  codes either way reach 18.8% of a symbol). The delay line and the two
+  loops are still the module's; the tick generator is then each lane's.
+- **How it is set.** With the loops held where they start, a lane's trim is
+  stepped through its codes and the code at which the lane's matched
+  mismatch is least is kept. The readings compared are of the same matchers
+  at every code, so their offsets add the same to each and drop out: what
+  misleads a timing loop does not mislead the trim. Held loops leave a
+  lane's whole skew to its trim, and the loops, once let go, have only the
+  lanes' averaged errors to take.
+- **What is generated.** The engine applies that rule to each module it
+  draws. For the module written out, the codes are in the testbench, which
+  drives the `trim` input of `<name>_rx`. A circuit that does the training
+  is not generated, and the noise of its measurement is not counted.
+
+Share of 2000 modules (advanced package) and 1000 (standard package) with
+every lane inside 1e-15. Crosstalk at UCIe's limit, every lane at an end of
+UCIe's lane skew, 2% rms gain error, 3% rms swing difference. The offset is
+given also as a share of the integrators' range (0.48 V with ideal blocks,
+0.12 V on SG13G2: there the same shares are a quarter of these millivolts).
+The three arrangements are of the same modules.
 
 64 lanes, advanced package, 2 mm:
 
-| matcher offset, rms | share of range | 16 Gb/s, one alignment | 16 Gb/s, a loop each | 32 Gb/s, one alignment | 32 Gb/s, a loop each |
-|---|---|---|---|---|---|
-| 1 mV | 0.2% | 100% | 100% | 100% | 100% |
-| 2 mV | 0.4% | 100% | 90.8% | 100% | 19.8% |
-| 5 mV | 1.0% | 100% | 0% | 100% | 0% |
-| 10 mV | 2.1% | 100% | 0% | 99.8% | 0% |
-| 20 mV | 4.2% | 99.8% | 0% | 70.5% | 0% |
+| matcher offset, rms | share of range | 16 Gb/s: one alignment | trimmed | a loop each | 32 Gb/s: one alignment | trimmed | a loop each |
+|---|---|---|---|---|---|---|---|
+| 1 mV | 0.2% | 100% | 100% | 100% | 100% | 100% | 100% |
+| 2 mV | 0.4% | 100% | 100% | 93.0% | 100% | 100% | 37.0% |
+| 5 mV | 1.0% | 100% | 100% | 0% | 100% | 100% | 0% |
+| 10 mV | 2.1% | 100% | 100% | 0% | 99.8% | 100% | 0% |
+| 20 mV | 4.2% | 99.5% | 99.6% | 0% | 77.5% | 97.0% | 0% |
 
-16 lanes, standard package, 25 mm:
+16 lanes, standard package, 25 mm (125 fF pads at 32 Gb/s):
 
-| matcher offset, rms | share of range | 16 Gb/s, one alignment | 16 Gb/s, a loop each | 32 Gb/s, 125 fF pads, one alignment | 32 Gb/s, a loop each |
-|---|---|---|---|---|---|
-| 1 mV | 0.2% | 100% | 98.5% | 43.8% | 100% |
-| 2 mV | 0.4% | 100% | 50.0% | 45.2% | 100% |
-| 5 mV | 1.0% | 100% | 1.0% | 36.5% | 72.0% |
-| 10 mV | 2.1% | 94.2% | 0% | 12.8% | 1.8% |
-| 20 mV | 4.2% | 72.0% | 0% | 0.2% | 0% |
+| matcher offset, rms | share of range | 16 Gb/s: one alignment | trimmed | a loop each | 32 Gb/s: one alignment | trimmed | a loop each |
+|---|---|---|---|---|---|---|---|
+| 1 mV | 0.2% | 100% | 100% | 99.6% | 46.1% | 99.7% | 100% |
+| 2 mV | 0.4% | 100% | 100% | 55.9% | 44.8% | 99.7% | 100% |
+| 5 mV | 1.0% | 100% | 100% | 1.3% | 36.0% | 99.6% | 83.6% |
+| 10 mV | 2.1% | 93.6% | 94.7% | 0% | 13.0% | 98.0% | 3.1% |
+| 20 mV | 4.2% | 73.2% | 80.9% | 0% | 0.6% | 64.5% | 0% |
 
 What the tables show:
 
 - **A loop to each lane fails on its timing, not on its decisions.** At 5 mV
   the offsets move a lane's lock by 9% of a symbol rms. At 16 Gb/s on the
-  advanced package 18% of lanes then miss the target, and no module of 64
+  advanced package 16% of lanes then miss the target, and no module of 64
   has every lane's delay control inside its range.
 - **One alignment averages the offsets.** Over 64 lanes the same 5 mV move
-  the lock by 1.7% of a symbol rms, and the worst lane of the median module
-  keeps 38.8 sigma. The module takes about ten times the matcher offset.
-- **One alignment leaves the lane skew in**, and where the margin is thin
-  that costs more than the offsets do. On 25 mm at 32 Gb/s a lane at 0.12 UI
-  of skew is nearly at the target already (8.9 sigma in the table further
-  up), and with the swing differences less than half the modules pass at
-  any offset; a loop to each lane, which takes the skew out, passes them
-  all up to 2 mV. A shared loop
-  with a fixed trim of each lane's skew would have both; it is not built.
+  the lock by 1.7% of a symbol rms. The module takes about ten times the
+  matcher offset.
+- **One alignment alone leaves the lane skew in**, and where the margin is
+  thin that costs more than the offsets do. On 25 mm at 32 Gb/s a lane at
+  0.12 UI of skew is nearly at the target already (8.9 sigma in the table
+  further up), and with the swing differences less than half the modules
+  pass at any offset.
+- **The trim gives both.** On 25 mm at 32 Gb/s it takes the modules that
+  pass from under a half to nearly all, up to 10 mV. Where the margin was
+  there already it gives the skew's share of it back: the worst lane of the
+  median 64-lane module at 5 mV keeps 47.5 sigma for 38.8 at 16 Gb/s
+  and 33.1 for 20.1 at 32 Gb/s.
+- **Its cost** is a tick generator and a trim delay in every lane, and a
+  training step. What stays shared is the part that mismatch hurts: the
+  timing detector's loop.
 
 Simulated on vamos, each module as drawn, every lane's bits checked and none
 wrong or dubious:
@@ -481,9 +512,12 @@ wrong or dubious:
 | advanced 32 Gb/s, 4 lanes | 5 mV, 2% gain, 3% swing, skew 0.12 UI | +2.9% | -0.7%; gain -0.1% |
 | standard 16 Gb/s, 3 lanes | 5 mV, 2% gain, 3% swing, skew 0.07 UI | +0.2% | +2.6%; gain +0.3% |
 | advanced 16 Gb/s, 1 lane, own loops | 1.5 mV | +6.2% | inside 1.5% |
+| advanced 16 Gb/s, 3 lanes, trimmed | 3 mV, 2% gain, skew 0.12 UI at both ends; codes +7 +7 -8 | -8.1% | -0.1% of a symbol; gain +0.7% |
 
 In the first the three lanes' offsets and skews put the shared lock a sixth
-of a symbol from the design's, and the simulation settles there. On the
+of a symbol from the design's, and the simulation settles there. In the last
+each lane makes its own ticks behind its trim; left untrimmed the same
+module would lock at -4.0%, so the run checks the trims as well. On the
 short lines every lane's simulated waveform is within 1.3 mV rms of the
 engine's, with 9 mV rms of the other lanes' crosstalk in it; on 25 mm it is
 4.3 mV away (see above).
@@ -491,8 +525,11 @@ engine's, with 9 mV rms of the other lanes' crosstalk in it; on 25 mm it is
 Not in this:
 
 - Errors of the expected-waveform generators (their levels and their
-  timing), and of the timing generator's ticks from lane to lane. A lane's
-  matcher errors stand for all of its errors.
+  timing), and of the ticks from lane to lane, which with a tick generator
+  in every lane are no longer the same ticks. A lane's matcher errors stand
+  for all of its errors.
+- The training that sets the trims, as a circuit, and how the trims hold
+  over temperature and supply.
 - What the errors of a real matcher are. The offsets are a parameter; one
   transistor matcher exists, at one corner, with no mismatch simulated.
 - More than a few lanes in simulation. The yield figures are the engine's;
@@ -567,11 +604,12 @@ which `pgrin twin` puts in the `twins` directory).
   is no skin effect or dielectric loss, and no S-parameter input. Crosstalk
   comes from the lane on each side only, coupled along the line; bumps, vias
   and lanes further away are not modelled.
-- A module's timing in circuits. `--lanes` shares the timing generator and
-  the alignment loops among the lanes as blocks; how the ticks and template
-  phases reach 16 or 64 lanes, and a per-lane skew trim under a shared loop,
-  are not designed. Nothing of a UCIe link layer, training, sideband or
-  lane repair exists.
+- A module's timing in circuits. `--lanes` shares the alignment loops, and
+  without a trim the timing generator, among the lanes as blocks; how the
+  ticks and template phases reach 16 or 64 lanes, and the delay cell and
+  training of a lane's trim, are not designed. The lanes' bits come out on
+  each lane's own clock and are not brought to one. Nothing of a UCIe link
+  layer, training, sideband or lane repair exists.
 - The BER estimate covers the noise given in the specification and the
   channel's own interference. It leaves out offsets, mismatch and the noise
   of the receiver's own circuits, which the behavioral blocks do not have.

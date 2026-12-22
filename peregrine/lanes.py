@@ -159,7 +159,9 @@ class Module:
         self.tabs = tabs
         self.groups = [(t, np.array([i for i in range(self.n) if self.lane_tab[i] == line]))
                        for line, t in tabs.items()]
-        self.k_skew = s.lane_skew * design.osr
+        self.k_skew = s.skew_left * design.osr
+        # A lane's skew trim: codes -trim_n .. trim_n, each trim_step samples.
+        self.trim_n, self.trim_step = s.trim_steps, s.trim_delay / design.dt
         # Where the shared window can be put: the range of the delay control.
         lo, hi = (v / design.dt for v in z_range)
         self.zs = np.linspace(lo, hi, int(math.ceil((hi - lo) / STEP)) + 1)
@@ -182,14 +184,17 @@ class Module:
 
     # -- detectors ---------------------------------------------------------
     def _detect(self, tab, lanes, err, shift, gain):
-        """(timing detector, gain numerator, gain denominator) of some lanes,
-        each at its own window position `shift` (any shape, lanes first) and
-        template gain `gain`.  The detector is in V^2 s; the lock gain of a
-        set of lanes is the sum of the numerators over that of the denominators."""
+        """(timing detector, gain numerator, gain denominator, matched
+        mismatch) of some lanes, each at its own window position `shift` (any
+        shape, lanes first) and template gain `gain`.  The detector is in
+        V^2 s; the lock gain of a set of lanes is the sum of the numerators
+        over that of the denominators.  The matched mismatch is the two edge
+        matchers' readings together, without their offsets: what a lane sees
+        fall and rise as its window is moved."""
         eps = self.eps
         ex = (slice(None),) + (None,) * (np.ndim(shift) - 1)
         swing = err["swing"][lanes][ex]
-        out_p, num, den = 0.0, 0.0, 0.0
+        out_p, num, den, both = 0.0, 0.0, 0.0, 0.0
         for name, sign in (("f", +1.0), ("r", -1.0)):
             a, b, c, m = tab.edge(name, shift)
             k = 1.0 + err["gam"][lanes, m][ex]
@@ -197,13 +202,17 @@ class Module:
             out_p = out_p + sign * (k * mean + err["off"][lanes, m][ex] / self.k_int)
             num = num + k * swing * b
             den = den + k * c
-        return out_p, num, den
+            both = both + k * mean
+        return out_p, num, den, both
 
-    def lock(self, err, shared=True):
+    def lock(self, err, shared=True, trim=None):
         """Where the loops settle: (position of each lane's window from its
-        own data's lock point in samples, template gain of each lane, locked)."""
+        own data's lock point in samples, template gain of each lane, locked).
+        `trim` is each lane's own delay of the shared window, in samples."""
         n, zs = self.n, self.zs
-        late = err["late"] * self.design.osr
+        # A shared window at z is at z - late for a lane whose data is late,
+        # and later by the lane's trim.
+        own = (np.zeros(n) if trim is None else np.asarray(trim, float)) - err["late"] * self.design.osr
         gain = np.full(n, self.g_lock)
         z = np.zeros(n)
         ok = np.ones(n, bool)
@@ -211,18 +220,42 @@ class Module:
             e = np.zeros((n, len(zs)))
             num, den = np.zeros(n), np.zeros(n)
             for tab, lanes in self.groups:
-                # A shared window at z is at z - late for a lane whose data is late.
-                pos = zs[None, :] - (late[lanes][:, None] if shared else 0.0)
-                e[lanes], _, _ = self._detect(tab, lanes, err, pos, gain[lanes][:, None])
+                pos = zs[None, :] + (own[lanes][:, None] if shared else 0.0)
+                e[lanes] = self._detect(tab, lanes, err, pos, gain[lanes][:, None])[0]
             if shared:
-                zz, good = _falling_zero(zs, e.mean(axis=0, keepdims=True))
-                z, ok = np.full(n, zz[0]) - late, np.full(n, good[0])
+                mean = e.mean(axis=0, keepdims=True)
+                zz, good = _falling_zero(zs, mean)
+                if not good[0]:
+                    # No lock in the delay's range: the control sits at the
+                    # end the detector pushes it to.
+                    zz = np.array([zs[-1] if mean[0, -1] > 0 else zs[0]])
+                z, ok = np.full(n, zz[0]) + own, np.full(n, good[0])
             else:
                 z, ok = _falling_zero(zs, e)
             for tab, lanes in self.groups:
-                _, num[lanes], den[lanes] = self._detect(tab, lanes, err, z[lanes], gain[lanes])
+                _, num[lanes], den[lanes], _ = self._detect(tab, lanes, err, z[lanes], gain[lanes])
             gain = np.full(n, num.sum() / den.sum()) if shared else num / den
         return z, gain, ok
+
+    def train(self, err):
+        """Each lane's trim code, as a training would set it.
+
+        With the shared loops held where they start, a lane's trim is stepped
+        through its codes, and the code at which the lane's matched mismatch
+        is least is kept.  The readings compared are of the same matchers at
+        each code, so their offsets, which are what misleads a timing loop,
+        add the same to every one and drop out.  Held loops leave each lane's
+        whole skew to its trim, so that the loops, once let go, have only the
+        lanes' averaged errors to take.
+        """
+        codes = np.arange(-self.trim_n, self.trim_n + 1)
+        own = -err["late"] * self.design.osr
+        best = np.zeros(self.n, int)
+        for tab, lanes in self.groups:
+            pos = own[lanes][:, None] + codes[None, :] * self.trim_step
+            both = self._detect(tab, lanes, err, pos, np.full((len(lanes), 1), self.g_lock))[3]
+            best[lanes] = codes[np.argmin(both, axis=1)]
+        return best
 
     # -- decisions ---------------------------------------------------------
     def margins(self, err, z, gain):
@@ -245,16 +278,24 @@ class Module:
                 ber[lanes] = np.maximum(ber[lanes], qfunc(q).sum(axis=1) / tab.npat)
         return q_min, ber
 
-    def run(self, err, shared=True):
-        """Lock and margins of one module: dict of per-lane arrays.  `moved`
-        is how far the matchers' and swings' errors moved each lane's window
-        from where it would settle without them."""
-        z, gain, ok = self.lock(err, shared)
+    def run(self, err, how="shared"):
+        """Lock and margins of one module: dict of per-lane arrays.
+
+        how: "shared" (the lanes on one alignment), "trim" (the same, each
+        lane with its skew trim set by train()) or "own" (a loop to each
+        lane).  `moved` is how far the matchers' and swings' errors moved
+        each lane's window from where it would settle without them.
+        """
+        shared = how != "own"
+        clean = dict(self.none(), late=err["late"])
+        code = self.train(err) if how == "trim" else np.zeros(self.n, int)
+        ref_code = self.train(clean) if how == "trim" else code
+        z, gain, ok = self.lock(err, shared, code * self.trim_step)
         q, ber = self.margins(err, z, gain)
         q = np.where(ok, q, -np.inf)
         ber = np.where(ok, ber, 1.0)
-        z_ref, _, _ = self.lock(dict(self.none(), late=err["late"]), shared)
-        return dict(z=z, gain=gain, locked=ok, q=q, ber=ber, moved=z - z_ref)
+        z_ref, _, _ = self.lock(clean, shared, ref_code * self.trim_step)
+        return dict(z=z, gain=gain, locked=ok, q=q, ber=ber, moved=z - z_ref, code=code)
 
 
 def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
@@ -287,8 +328,8 @@ def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
     if s.mismatch or (s.lanes > 1 and s.lane_skew > 0):
         rs = np.random.RandomState(s.mm_seed + 1000003)
         errs = [mod.draw(rs) for _ in range(s.mm_trials)]
-        for name, shared in (("shared", True), ("own", False)):
-            res = [mod.run(e, shared) for e in errs]
+        for name in ("shared", "trim", "own") if mod.trim_n else ("shared", "own"):
+            res = [mod.run(e, name) for e in errs]
             worst = np.array([r["q"].min() for r in res])
             bad_lane = np.array([(r["ber"] > target).mean() for r in res])
             moved = np.concatenate([r["moved"][r["locked"]] for r in res])
@@ -301,19 +342,25 @@ def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
                 worst_q_p01=float(np.percentile(np.where(np.isfinite(worst), worst, 0.0), 1)),
                 lock_rms=float(np.sqrt(np.mean((moved / osr) ** 2))) if len(moved) else None,
                 lost_lock=float(1.0 - locked.mean()))
+            if name == "trim":
+                # Lanes whose best code is the last one: the trim has run out.
+                trials[name]["at_end"] = float(np.mean(
+                    [(np.abs(r["code"]) == mod.trim_n).mean() for r in res]))
 
     # --- the module that is written out ---------------------------------------
     inst = mod.draw(np.random.RandomState(s.mm_seed)) if (s.mismatch or s.lane_skew > 0) else mod.none()
     if s.lanes == 1:
         inst["late"][:] = 0.0                     # a lane alone has nothing to be skewed against
-    res = mod.run(inst, shared=True)
-    z_shared = float((res["z"] + inst["late"] * osr)[0])
+    res = mod.run(inst, "trim" if mod.trim_n else "shared")
+    # The shared window itself: a lane's position less its own skew and trim.
+    z_shared = float((res["z"] + inst["late"] * osr - res["code"] * mod.trim_step)[0])
     block = dict(
         lanes=s.lanes,
         off=[[float(v) for v in row] for row in inst["off"]],
         gam=[[float(v) for v in row] for row in inst["gam"]],
         swing=[float(v) for v in inst["swing"]],
         late=[float(v) for v in inst["late"]],
+        trim=[int(v) for v in res["code"]],
         lock_shift=z_shared * design.dt,
         gain_lock=float(res["gain"][0]),
         locked=bool(res["locked"].all()),

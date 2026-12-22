@@ -220,6 +220,23 @@ class TestModuleOnVamos(unittest.TestCase):
         k_d = d.blocks["vcdl"]["k_d"]
         self.assertLess(abs(res["vph"] - res["vph_expected"]) * k_d, 0.015 * ui)
 
+    def test_trimmed_lanes_settle_together(self):
+        # Lanes at both ends of the lane skew, each with its trim: the shared
+        # lock is then what their offsets alone make it.  Left untrimmed the
+        # same module would lock elsewhere, so the check is of the trims too.
+        kw = dict(name="merlin", lanes=3, lane_skew=0.12, mm_offset=3e-3, mm_gain=0.02, mm_seed=8)
+        tmp, d = self.gen(trim_steps=12, **kw)
+        mod, ui = d.blocks["module"], d.ui
+        self.assertEqual(sorted(set(mod["late"])), [-0.12, 0.12])
+        untrimmed = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0, mm_trials=1, **kw))
+        self.assertGreater(abs(mod["lock_shift"] - untrimmed.blocks["module"]["lock_shift"]), 0.03 * ui)
+        res = self.run_check(tmp)
+        self.assertEqual([x["errors"] for x in res["lanes"]], [0, 0, 0])
+        self.assertEqual([x["bits"] for x in res["lanes"]], [450, 450, 450])
+        k_d = d.blocks["vcdl"]["k_d"]
+        self.assertLess(abs(res["vph"] - res["vph_expected"]) * k_d, 0.015 * ui)
+        self.assertLess(res["line_rms"], 0.25 * res["xtalk_rms"])
+
     def test_a_module_s_swings_and_neighbours_are_not_the_check_s_to_move(self):
         tmp, _ = self.gen(name="osprey", lanes=2)
         for kw in (dict(swing=0.44), dict(xskew=1e-12)):

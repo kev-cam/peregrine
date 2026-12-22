@@ -284,7 +284,7 @@ def _matchers(design, t, col, windows=200, lane=None):
         # The integrators' outputs, before the lane's matcher errors if it has any.
         outs = {x: ("u_mis%d_i%s" % (lane, x)) if (s.mm_offset > 0 or s.mm_gain > 0)
                 else pre + "cmp%s_%s" % (x[0], "p" if x[1] == "0" else "n") for x in sfx}
-    en = col("dint00_en")
+    en = col(pre + "dint00_en")
     rise = np.nonzero((en[1:] > 0.5 * s.vdd) & (en[:-1] <= 0.5 * s.vdd))[0]
     starts = t[rise] - s.reset_ticks * tick
     starts = starts[starts + ui < t[-1]][-windows:]

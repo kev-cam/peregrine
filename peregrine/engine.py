@@ -371,7 +371,7 @@ def design_link(spec):
     # A lane that shares its alignment with others sits where the shared
     # loops put it, off by its own skew: then the worst of both ends of
     # lane_skew counts as well.
-    k_skew = int(round(s.lane_skew * osr))
+    k_skew = int(round(s.skew_left * osr))
     margin = sigma = dd = None
     qmin, ber, q_quiet, xt_max = math.inf, 0.0, math.inf, 0.0
     for sign in (+1, -1):
@@ -421,7 +421,10 @@ def design_link(spec):
     k_d = ui / (2.0 * s.vdd)                 # seconds per volt
     c_ramp = 10e-15
     b["vcdl"] = dict(c=c_ramp, i0=c_ramp / k_d, g_dis=40.0 * c_ramp / ui, k_d=k_d, v_lin=2e-3)
-    x = (d.tau + z - t_ctl / 2.0 - k_d * s.vdd / 2.0) % ui
+    # A lane with a skew trim delays its ticks by the trim: half its range
+    # when the code is in the middle, which the window's position allows for.
+    t_mid = s.trim_steps * s.trim_delay
+    x = (d.tau + z - t_ctl / 2.0 - k_d * s.vdd / 2.0 - t_mid) % ui
     coarse = int(round(x / tick))
     vph0 = s.vdd / 2.0 + (x - coarse * tick) / k_d
     b["tgen"] = dict(coarse=coarse % s.ticks, tick=tick)
@@ -443,7 +446,7 @@ def design_link(spec):
 
     # --- a module of lanes, and matchers with errors of their own -------------
     module = None
-    if s.lanes > 1 or s.mismatch:
+    if s.is_module:
         from . import lanes
         # The delay control is kept between 0.12 and 0.88 of the supply.
         z_range = tuple((f * s.vdd - vph0) * k_d for f in (0.12, 0.88))
