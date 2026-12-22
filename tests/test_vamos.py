@@ -15,7 +15,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from peregrine import engine
+from peregrine import engine, lanes
 from peregrine.check import check, find_vamos, format_result
 from peregrine.emit import write_all
 from peregrine.spec import LinkSpec
@@ -226,7 +226,9 @@ class TestModuleOnVamos(unittest.TestCase):
         # loop; the shared lock is then what the offsets alone make it.  Left
         # untrimmed the same module would lock elsewhere.
         kw = dict(name="merlin", lanes=3, lane_skew=0.12, mm_offset=3e-3, mm_gain=0.02, mm_seed=8)
-        tmp, d = self.gen(trim_steps=12, **kw)
+        # A step at every verdict, which keeps the training to 512 symbols:
+        # the votes are run by the lanes that keep their own timing, below.
+        tmp, d = self.gen(trim_steps=12, trim_votes=1, **kw)
         mod, ui = d.blocks["module"], d.ui
         self.assertEqual(sorted(set(mod["late"])), [-0.12, 0.12])
         untrimmed = engine.design_link(LinkSpec(channel="ucie-a", xtalk_db=-23.0, mm_trials=1, **kw))
@@ -234,13 +236,59 @@ class TestModuleOnVamos(unittest.TestCase):
         res = self.run_check(tmp)
         self.assertEqual([x["errors"] for x in res["lanes"]], [0, 0, 0])
         self.assertEqual([x["bits"] for x in res["lanes"]], [450, 450, 450])
-        # The codes: within two of the engine's, and of the right sign for each lane's skew.
+        # The codes: among those the engine has each lane wander over (training
+        # leaves it on one of them), and of the right sign for each lane's skew.
         self.assertEqual(res["trim_expected"], mod["trim"])
-        self.assertLessEqual(max(abs(g - w) for g, w in zip(res["trim"], mod["trim"])), 2)
+        lo, hi = res["trim_range"]
+        self.assertEqual((lo, hi), (mod["trim_lo"], mod["trim_hi"]))
+        self.assertTrue(all(a - 1 <= g <= b + 1 for g, a, b in zip(res["trim"], lo, hi)), res["trim"])
         self.assertTrue(all(g * l > 0 for g, l in zip(res["trim"], mod["late"])), res["trim"])
         k_d = d.blocks["vcdl"]["k_d"]
         self.assertLess(abs(res["vph"] - res["vph_expected"]) * k_d, 0.015 * ui)
         self.assertLess(res["line_rms"], 0.25 * res["xtalk_rms"])
+
+    def tracking(self):
+        """Three lanes that keep their own timing: no timing loop in the
+        module.  Their skews (0.07 UI either way, 4.5 codes) and whatever the
+        receiver's clock is off by are each lane's own code to take, with
+        matcher offsets of 3 mV in what it reads."""
+        return self.gen(name="kite", lanes=3, lane_skew=0.07, mm_offset=3e-3, mm_gain=0.02, mm_seed=8,
+                        trim_steps=12, track=True)
+
+    def test_lanes_keep_their_own_timing(self):
+        tmp, d = self.tracking()
+        mod = d.blocks["module"]
+        self.assertEqual(sorted(set(mod["late"])), [-0.07, 0.07])
+        self.assertFalse(os.path.exists(os.path.join(tmp, "vams", "kite_vcdl.vams")))
+        res = self.run_check(tmp)
+        self.assertEqual([x["errors"] for x in res["lanes"]], [0, 0, 0])
+        self.assertEqual([x["dubious"] for x in res["lanes"]], [0, 0, 0])
+        self.assertEqual([x["bits"] for x in res["lanes"]], [450, 450, 450])
+        # Each lane's loop came in from the middle code to the codes the
+        # engine has it on, later for data that is late, and stayed there.
+        lo, hi = res["trim_range"]
+        self.assertEqual((lo, hi), (mod["trim_lo"], mod["trim_hi"]))
+        for got_lo, got_hi, a, b, late in zip(res["trim_lo"], res["trim_hi"], lo, hi, mod["late"]):
+            self.assertTrue(a - 1 <= got_lo <= got_hi <= b + 1, (got_lo, got_hi, a, b))
+            self.assertGreater(got_lo * late, 0.0)
+            self.assertLessEqual(got_hi - got_lo, 3)            # four votes hold it
+        # There is no delay control to look at; the gain loop is the module's.
+        self.assertNotIn("vph", res)
+        self.assertLess(abs(res["vgn"] / res["vgn_expected"] - 1.0), 0.01)
+        self.assertLess(res["line_rms"], 0.25 * res["xtalk_rms"])
+
+    def test_lanes_follow_a_clock_that_goes_later_all_the_time(self):
+        # 3 fs a symbol is 48 ppm: 4.5 ps, more than four codes, over the run.
+        tmp, d = self.tracking()
+        still = d.blocks["module"]["trim"]
+        res = self.run_check(tmp, drift=3e-15)
+        self.assertEqual([x["errors"] for x in res["lanes"]], [0, 0, 0])
+        moved = [g - w for g, w in zip(res["trim"], still)]
+        self.assertTrue(all(-7 <= m <= -3 for m in moved), moved)
+        # The engine's codes for where the clock had got to at the end: the
+        # loops come in over 128 symbols a code, then 450 symbols are counted.
+        sent = (max(abs(c) for c in still) + 3) * 4 * 32 + 450
+        self.assertEqual(res["trim_expected"], lanes.followed(d, 3e-15 * (sent + 12))[0])
 
     def test_a_module_s_swings_and_neighbours_are_not_the_check_s_to_move(self):
         tmp, _ = self.gen(name="osprey", lanes=2)

@@ -68,13 +68,17 @@ def module_lines(design):
         out.append("matchers with %s" % ", ".join(errs))
     for key, what in (("shared", "on one alignment"),
                       ("trim", "on one alignment, each lane's skew trimmed"),
-                      ("own", "with a loop to each lane")):
+                      ("own", "with a loop to each lane"),
+                      ("track", "with each lane keeping its own timing")):
         t = m["trials"].get(key)
         if not t or (key == "own" and s.lanes == 1):
             continue
         if s.lanes > 1:
             text = "%d-lane modules %s: %.1f%% of %d meet the target, %.2f%% of their lanes" % (
                 s.lanes, what, 100.0 * t["modules_ok"], s.mm_trials, 100.0 * t["lanes_ok"])
+        elif key == "track":
+            text = "lanes keeping their own timing: %.1f%% of %d meet the target" % (
+                100.0 * t["modules_ok"], s.mm_trials)
         else:
             text = "lanes with their own loops: %.1f%% of %d meet the target" % (
                 100.0 * t["modules_ok"], s.mm_trials)
@@ -88,12 +92,34 @@ def module_lines(design):
             text += "; %.1f%% of lanes are at the last trim code" % (100.0 * t["at_end"])
         out.append(text)
     i = m["instance"]
-    out.append("the module written out (mm_seed %d)%s locks %+.1f%% of a symbol from the design's, "
-               "template gain %.3f; its worst lane keeps %.1f sigma%s" % (
-                   s.mm_seed, ", its lanes trimmed," if s.trim_steps else "",
-                   100.0 * i["lock_shift"] / ui, i["gain_lock"], i["q_min"],
-                   "" if i["meets_ber"] else ": it does NOT meet the target"))
+    missed = "" if i["meets_ber"] else ": it does NOT meet the target"
+    if s.track:
+        out.append("the module written out (mm_seed %d), its lanes keeping their own timing, has "
+                   "template gain %.3f; its worst lane keeps %.1f sigma%s" % (
+                       s.mm_seed, i["gain_lock"], i["q_min"], missed))
+    else:
+        out.append("the module written out (mm_seed %d)%s locks %+.1f%% of a symbol from the design's, "
+                   "template gain %.3f; its worst lane keeps %.1f sigma%s" % (
+                       s.mm_seed, ", its lanes trimmed," if s.trim_steps else "",
+                       100.0 * i["lock_shift"] / ui, i["gain_lock"], i["q_min"], missed))
     return out
+
+
+def trim_rows(design):
+    """The report's rows about the lanes' skew trims."""
+    s, r = design.spec, design.report
+    if not s.trim_steps:
+        return []
+    code = "%d code%s" % (s.trim_dither, "" if s.trim_dither == 1 else "s")
+    reach = ("a tick generator to each lane, later by its trim: %d codes of %s either way (%.1f%% of a "
+             "symbol)" % (s.trim_steps, eng(s.trim_delay, "s"), 100.0 * s.trim_steps * s.trim_delay / r["ui"]))
+    how = ("the window %s late and early in turn, a verdict every %d symbols, a step of the code when "
+           "the verdicts one way are %d more than those the other" % (code, s.trim_avg, s.trim_votes))
+    if s.track:
+        return ["| Lane timing | %s.  Each lane keeps its code where its matched mismatch is least, as "
+                "long as it runs: %s.  The module has no timing loop |" % (reach, how)]
+    return ["| Skew trim | %s.  Each lane finds its code with the loops held: %s, %d symbols in all |"
+            % (reach, how, s.trim_train)]
 
 
 def report_text(design):
@@ -136,17 +162,15 @@ def report_text(design):
         "| Timing lock | %+.2f%% of a symbol from the designed window |" % (
             100.0 * r["lock_offset"] / r["ui"]),
         "| Amplitude lock | template gain %.3f |" % r["gain_lock"],
-    ] + (["| Lane skew allowed for | %g UI either way from the timing lock |" % s.lane_skew]
-         if s.lane_skew else []) + [
+    ] + (["| Lane skew allowed for | %s |" % (
+        "%.3g UI either way from the timing lock: where a lane's own loop takes its window"
+        % s.skew_left if s.track else "%g UI either way from the timing lock" % s.lane_skew)]
+         if s.lane_skew or s.track else []) + [
         "| A lane may be off | %s |" % tolerance_text(r),
-    ] + (["| Lanes | %d on one %s and one alignment |" % (
-        s.lanes, "delayed clock" if s.trim_steps else "timing generator")] if s.lanes > 1 else []) + (
-        ["| Skew trim | a tick generator to each lane, later by its trim: %d codes of %s either way "
-         "(%.1f%% of a symbol).  Each lane finds its code with the loops held: the window %d code%s "
-         "late and early in turn, a step every %d symbols, %d symbols in all |" % (
-             s.trim_steps, eng(s.trim_delay, "s"), 100.0 * s.trim_steps * s.trim_delay / r["ui"],
-             s.trim_dither, "" if s.trim_dither == 1 else "s", s.trim_avg, s.trim_train)]
-        if s.trim_steps else []) + [
+    ] + (["| Lanes | %d on one %s |" % (
+        s.lanes, "clock and one gain loop, each keeping its own timing" if s.track else
+        "delayed clock and one alignment" if s.trim_steps else "timing generator and one alignment")]
+         if s.lanes > 1 else []) + trim_rows(design) + [
         "| %s | %s |" % ("Module" if i == 0 else "", x[0].upper() + x[1:])
         for i, x in enumerate(module_lines(design))] + [
         "| Alignment loops | time constant %g symbols |" % s.sync_tc,
@@ -174,12 +198,16 @@ def report_text(design):
                   "Drawn from `mm_seed` %d.  Each lane's data is at one end or the other of the lane"
                   % s.mm_seed,
                   "skew.  The offsets are of the lane's matchers, in the order of the templates above.",
+              ] + (["A trim code is the likeliest one; the lane's loop wanders over those in brackets."]
+                   if s.trim_steps else []) + [
                   "",
                   "| lane | data late (UI) | trim code | swing | matcher offsets (mV) | gain errors (%) | margin (sigma) |",
                   "|---|---|---|---|---|---|---|"]
         for i in range(show):
             lines.append("| %d | %+.3f | %s | %.3f | %s | %s | %.1f |" % (
-                i, mod["late"][i], ("%+d" % mod["trim"][i]) if s.trim_steps else "-", mod["swing"][i],
+                i, mod["late"][i],
+                ("%+d (%+d to %+d)" % (mod["trim"][i], mod["trim_lo"][i], mod["trim_hi"][i]))
+                if s.trim_steps else "-", mod["swing"][i],
                 " ".join("%+.2f" % (1e3 * v) for v in mod["off"][i]),
                 " ".join("%+.2f" % (1e2 * v) for v in mod["gam"][i]), mod["q"][i]))
         if show < s.lanes:

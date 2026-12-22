@@ -46,6 +46,9 @@ taken from the system clock generator.
 ./pgrin check osprey           # all four lanes, and where their shared loops settle
 ./pgrin gen --name merlin --channel ucie-a --lanes 4 --lane-skew 0.12 --trim-steps 12 \
             --mm-offset 5m                      # the same, each lane finding a trim of its own skew
+./pgrin gen --name kite --channel ucie-a --lanes 4 --lane-skew 0.12 --trim-steps 12 --track \
+            --mm-offset 5m                      # each lane keeping its own timing: no shared timing loop
+./pgrin check kite --drift 3f  # the receiver's clock going later all the time, the lanes following
 
 ./pgrin gen --name gyr --rate 4G --process sg13g2     # a link meant for IHP SG13G2
 ./pgrin twin gyr dint          # build the transistor twin of its difference integrator
@@ -111,14 +114,16 @@ With `--lanes N`, or with matcher errors (`--mm-offset`, `--mm-gain`,
 | `<name>_loop` | analog | the two loop capacitors of the module: the delay and gain controls |
 | `<name>_mis<k>` | analog | lane k's matcher errors: each integrator's output with the gain error and offset drawn for it |
 | `<name>_tdly` | digital | with `--trim-steps`: a lane's skew trim, a delay of the module's clock by the lane's code |
-| `<name>_trn` | digital | a lane's trim trainer: moves the window late and early, steps the code, holds it when training ends |
+| `<name>_trn` | digital | a lane's trim trainer: moves the window late and early, counts the detector's verdicts, steps the code; holds it when training ends, or with `--track` goes on |
 | `<name>_tsmp` | analog | a lane's trim detector: late minus early of the same matcher's mismatch, gathered on a capacitor |
 | `<name>_rx` | structural | `N` lanes, their error blocks and one `_timing` |
 | `<name>_chan` | analog, testbench | `N` lines in a row, each coupled to the next |
 
 `<name>_sync` is then not used: `_asmp` and `_loop` are its two halves. With
 `--trim-steps` every lane has its own `_tgen` behind its `_tdly`, its own
-`_trn` and `_tsmp`, and `_timing` is the delay line and the loops alone.
+`_trn` and `_tsmp`, and `_timing` is the delay line and the loops alone. With
+`--track` as well there is no `_timing` and no `_vcdl`: the clock goes to
+every lane's `_tdly`, and `_asmp` and `_loop` are of the gain alone.
 
 ## Transistor twins
 
@@ -253,8 +258,8 @@ seconds.
 The BER estimate has been compared with a Monte Carlo of the decision rule at
 noise levels where errors can be counted; they agree to a few percent.
 
-A run's raw file is large: about 1 GB for a lane and 6 GB for a three-lane
-module that trains its trims. `pgrin check` has the simulator write it plain,
+A run's raw file is large: about 1 GB for a lane and 6 to 8 GB for a
+three-lane module that trains its trims or keeps its own timing. `pgrin check` has the simulator write it plain,
 into a run directory on disk (under `~/.cache/pgrin` where the temporary
 directory is kept in memory, as `/tmp` often is), and reads from it only the
 columns it needs. An earlier version read the whole file into memory, 24 GB
@@ -453,51 +458,123 @@ fixed trim of each lane's own skew.
   the loops held where they start (`train` high on `<name>_rx`). The lane's
   trainer puts its window a code late for four symbols and a code early for
   four, and its detector gathers the difference between the matched mismatch
-  read at the two. Every 32 symbols the code moves a step towards the lesser
-  (`--trim-avg`), and it settles where late and early read alike, hunting a
-  code either side; 512 symbols take it from the middle to either end. The
-  two readings are of the same matcher, so its offset is in both and drops
-  out: what misleads a timing loop does not mislead the trim. Held loops
-  leave a lane's whole skew to its trim, and the loops, once let go, have
-  only the lanes' averaged errors to take.
+  read at the two. Every 32 symbols (`--trim-avg`) that is a verdict: late
+  read more, or less. The two readings are of the same matcher, so its
+  offset is in both and drops out: what misleads a timing loop does not
+  mislead the trim. Held loops leave a lane's whole skew to its trim, and the
+  loops, once let go, have only the lanes' averaged errors to take.
+- **Its verdicts are noisy, so they are counted.** Late and early are read on
+  different symbols, and a matched reading changes from one symbol to the
+  next: with the data before the edge, and above all with the other lanes'
+  data. With crosstalk at UCIe's limit a reading scatters by 40% of its own
+  size at 16 Gb/s (55% at 32), two to three times what it does on a lane
+  alone. A code off its place moves the verdict by less than half its
+  scatter (a fifth at 32 Gb/s), so near the right code a verdict is little
+  better than a coin's. A code that stepped at every verdict wandered two to
+  three codes either way in simulation (up to 5% of a symbol). So the code
+  steps only when the verdicts one way are `--trim-votes` (4) more than
+  those the other: far from its place that is 4 verdicts, 128 symbols a
+  code; near it the code stays for long, on three or four codes in all.
+  2048 symbols take it from the middle to either end.
 - **A window is not one clock cycle.** It runs over two cycles of the
   lane's delayed clock, and a new delay is taken up at the next clock edge,
   so the first two windows after the trainer moves the delay are partly at
   the old place. The detector skips them (the first version did not, and
   walked every lane to the same end). Of four symbols at a place two count,
   one in each half of the amplitude dither.
-- **What the engine does.** It applies the trainer's rule to each module it
-  draws: the first code at which late reads no less than early. For the
-  module written out it predicts the codes, and `pgrin check` compares them
-  with the codes the simulated lanes end on, and the shared lock with where
-  those codes put it.
+- **What the engine does.** It puts random data through the line and its
+  neighbours and measures how a matched reading scatters at each window
+  position, once for a design. From that, and from how the detector's holds
+  average what they are given, it has the chance of each verdict at each
+  code, and from the votes how much of the time the loop is on each code. An
+  emulation of the trainer, hold by hold, agrees with it to within 8% in how
+  far the code wanders (it is one of the tests). Training leaves a lane on
+  one of the codes it wanders over,
+  and each lane of each module drawn is given one by chance. For the module
+  written out the engine gives each lane's likeliest code and the codes it
+  may be left on, and `pgrin check` compares those with the codes the
+  simulated lanes end on, and the shared lock with where their codes put it.
+
+`--track` with it is a fourth arrangement: each lane keeps its own timing,
+and the module has no timing loop.
+
+- **What it is.** The trim's loop left running, on the data: the same
+  trainer and detector, with `train` left high. It is the one-matcher form
+  of the timing detector, the window dithered in time as the template's
+  amplitude is for the gain. The module's delay control and its loop are
+  not generated; the clock goes to every lane's trim delay as it comes, and
+  what the lanes share is the gain loop.
+- **Why not both loops.** A lane that follows its own data undoes whatever
+  the shared loop does to it, so the shared detector's error never goes
+  away and its control keeps moving. Simulated with both running, two of
+  three lanes' codes were driven to their last and the third went about ten
+  codes the same way.
+- **What it does not suffer.** A matcher's offset is in the late reading and
+  in the early one, so the lanes' timing does not move with the offsets. In
+  the runs below the errors move it by 0.2% to 0.6% of a symbol rms whatever
+  the offset (that is the swing and gain differences), against 1% to 8% for
+  a module on one alignment.
+- **What it costs.** The window is never still: a code late and a code early
+  in turn, about a code that itself moves over three or four. One window in
+  four spans a change of delay, part of it at the old place and the tick
+  between a half longer or shorter. The engine averages the error rate over
+  where the window is and gives as the margin the least it has anywhere it
+  is a thousandth of the time; the window that spans a change it does not
+  model, and the simulation, which has it, gave no wrong and no dubious bit.
+- **What has to fit in the codes.** Everything a lane's window is off by: its
+  own skew, and what all the lanes have in common, which the shared loop
+  took before. 12 codes of 1/64 UI either way held UCIe's 0.12 UI (7.7
+  codes), what the coarse tick leaves (up to 2) and the wander in every
+  module drawn below, with little over: a receiver clock that is itself off
+  needs more (`--trim-steps 16` reaches 23% of a symbol). A lane that needs
+  more than it has stays at its last code.
+- **What it follows.** At most a code in 128 symbols: 7.6 fs a symbol at
+  16 Gb/s, 120 parts in a million between the two clocks. Simulated at 3 fs
+  a symbol (`pgrin check --drift 3f`), the lanes followed the clock by 4 to
+  5 codes (4.5 ps) with no bit wrong.
+- **Where it settles.** Where the matched mismatch is least. That is not
+  quite where the two edge matchers read alike, which is where a module on
+  one alignment settles (2% of a symbol apart on a line terminated to
+  ground), so the design's lock, its coarse tick and its margins are worked
+  out for this detector.
 
 Share of 2000 modules (advanced package) and 1000 (standard package) with
 every lane inside 1e-15. Crosstalk at UCIe's limit, every lane at an end of
 UCIe's lane skew, 2% rms gain error, 3% rms swing difference. The offset is
 given also as a share of the integrators' range (0.48 V with ideal blocks,
 0.12 V on SG13G2: there the same shares are a quarter of these millivolts).
-The three arrangements are of the same modules.
+The four arrangements are of the same modules: on one alignment, the same
+with each lane's skew trimmed, each lane keeping its own timing, and a loop
+of the first kind (two matchers compared) to each lane.
 
 64 lanes, advanced package, 2 mm:
 
-| matcher offset, rms | share of range | 16 Gb/s: one alignment | trimmed | a loop each | 32 Gb/s: one alignment | trimmed | a loop each |
-|---|---|---|---|---|---|---|---|
-| 1 mV | 0.2% | 100% | 100% | 100% | 100% | 100% | 100% |
-| 2 mV | 0.4% | 100% | 100% | 93.0% | 100% | 100% | 37.0% |
-| 5 mV | 1.0% | 100% | 100% | 0% | 100% | 100% | 0% |
-| 10 mV | 2.1% | 100% | 100% | 0% | 99.8% | 100% | 0% |
-| 20 mV | 4.2% | 99.5% | 99.7% | 0% | 77.5% | 97.4% | 0% |
+| matcher offset, rms | share of range | 16 Gb/s: one alignment | trimmed | own timing | a loop each | 32 Gb/s: one alignment | trimmed | own timing | a loop each |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 mV | 0.2% | 100% | 100% | 100% | 100% | 100% | 100% | 100% | 100% |
+| 2 mV | 0.4% | 100% | 100% | 100% | 93.6% | 100% | 100% | 100% | 37.5% |
+| 5 mV | 1.0% | 100% | 100% | 100% | 0% | 100% | 100% | 100% | 0% |
+| 10 mV | 2.1% | 100% | 100% | 100% | 0% | 99.8% | 100% | 100% | 0% |
+| 20 mV | 4.2% | 99.5% | 99.6% | 100% | 0% | 77.9% | 96.6% | 100% | 0% |
 
 16 lanes, standard package, 25 mm (125 fF pads at 32 Gb/s):
 
-| matcher offset, rms | share of range | 16 Gb/s: one alignment | trimmed | a loop each | 32 Gb/s: one alignment | trimmed | a loop each |
-|---|---|---|---|---|---|---|---|
-| 1 mV | 0.2% | 100% | 100% | 99.6% | 46.1% | 99.7% | 100% |
-| 2 mV | 0.4% | 100% | 100% | 55.9% | 44.8% | 99.7% | 100% |
-| 5 mV | 1.0% | 100% | 100% | 1.3% | 36.0% | 99.5% | 83.6% |
-| 10 mV | 2.1% | 93.6% | 95.1% | 0% | 13.0% | 98.0% | 3.1% |
-| 20 mV | 4.2% | 73.2% | 81.3% | 0% | 0.6% | 64.0% | 0% |
+| matcher offset, rms | share of range | 16 Gb/s: one alignment | trimmed | own timing | a loop each | 32 Gb/s: one alignment | trimmed | own timing | a loop each |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 mV | 0.2% | 100% | 100% | 100% | 99.7% | 43.6% | 99.5% | 99.4% | 100% |
+| 2 mV | 0.4% | 100% | 100% | 100% | 55.5% | 42.6% | 99.5% | 99.3% | 100% |
+| 5 mV | 1.0% | 99.8% | 100% | 100% | 1.0% | 32.8% | 99.1% | 98.9% | 82.4% |
+| 10 mV | 2.1% | 93.2% | 94.8% | 100% | 0% | 13.1% | 95.9% | 97.0% | 2.6% |
+| 20 mV | 4.2% | 71.6% | 79.1% | 100% | 0% | 0.3% | 60.6% | 71.3% | 0% |
+
+The worst lane's margin in the median module, in sigma:
+
+| | 5 mV: one alignment | trimmed | own timing | 20 mV: one alignment | trimmed | own timing |
+|---|---|---|---|---|---|---|
+| advanced, 16 Gb/s | 38.9 | 46.6 | 41.8 | 29.8 | 38.0 | 37.3 |
+| advanced, 32 Gb/s | 20.1 | 31.4 | 26.4 | 11.6 | 22.0 | 21.5 |
+| standard, 16 Gb/s | 21.5 | 24.6 | 22.3 | 13.3 | 17.7 | 20.0 |
+| standard, 32 Gb/s | 7.2 | 9.1 | 8.5 | 5.3 | 7.7 | 7.4 |
 
 What the tables show:
 
@@ -515,12 +592,22 @@ What the tables show:
   pass at any offset.
 - **The trim gives both.** On 25 mm at 32 Gb/s it takes the modules that
   pass from under a half to nearly all, up to 10 mV. Where the margin was
-  there already it gives the skew's share of it back: the worst lane of the
-  median 64-lane module at 5 mV keeps 47.4 sigma for 38.8 at 16 Gb/s
-  and 33.0 for 20.1 at 32 Gb/s.
-- **Its cost** is a tick generator, a trim delay, a trainer and its detector
-  in every lane, and 512 symbols of training. What stays shared is the part that mismatch hurts: the
-  timing detector's loop.
+  there already it gives the skew's share of it back.
+- **A lane that keeps its own timing needs no shared timing loop.** As many
+  modules pass as with the trim (to within the draw) wherever both pass
+  nearly all, and more where offsets are large: they still move the one
+  alignment of a trimmed module, and do not move these lanes. On 25 mm at
+  16 Gb/s and 20 mV every module passes, for four in five trimmed. What is
+  left at 32 Gb/s on 25 mm is the offsets in the decision itself, which no
+  timing takes out.
+- **It pays for that with a moving window**: against the trim, 5 sigma of
+  the worst lane's margin on the advanced package at 5 mV (a tenth to a
+  sixth of it) and 0.6 to 2.3 on the standard one; at 20 mV next to nothing.
+- **The cost in circuits** of a trim is a tick generator, a trim delay, a
+  trainer and its detector in every lane, and 2048 symbols of training.
+  Trimmed, what stays shared is the part that mismatch hurts: the timing
+  detector's loop. With each lane keeping its own timing the delay line and
+  that loop go, and the trainer runs all the time.
 
 Simulated on vamos, each module as drawn, every lane's bits checked and none
 wrong or dubious:
@@ -532,14 +619,34 @@ wrong or dubious:
 | advanced 32 Gb/s, 4 lanes | 5 mV, 2% gain, 3% swing, skew 0.12 UI | +2.9% | -0.7%; gain -0.1% |
 | standard 16 Gb/s, 3 lanes | 5 mV, 2% gain, 3% swing, skew 0.07 UI | +0.2% | +2.6%; gain +0.3% |
 | advanced 16 Gb/s, 1 lane, own loops | 1.5 mV | +6.2% | inside 1.5% |
-| advanced 16 Gb/s, 3 lanes, each training its trim | 3 mV, 2% gain, skew 0.12 UI at both ends | codes +8 +8 -7 | codes +9 +7 -8; lock -0.1% of a symbol from where those put it; gain +0.5% |
+| advanced 16 Gb/s, 3 lanes, each training its trim (a step a verdict) | 3 mV, 2% gain, skew 0.12 UI at both ends | codes +8 +8 -7 | codes +9 +7 -8; lock -0.1% of a symbol from where those put it; gain +0.5% |
 
-In the first the three lanes' offsets and skews put the shared lock a sixth
-of a symbol from the design's, and the simulation settles there. In the last
-each lane starts at the middle code and finds its own, a code from the
-engine's, with matcher offsets of 3 mV in the readings; the lanes' skews are
-0.12 UI either way, 7.7 codes. On the
-short lines every lane's simulated waveform is within 1.3 mV rms of the
+Lanes keeping their own timing: three lanes on the advanced package with
+3 mV of offset and 2% of gain error, their skews at both ends (0.07 UI, 4.5
+codes, at 16 Gb/s; 0.12 UI, 7.7 codes, at 32 Gb/s). The codes are those each
+lane was on while its bits were counted:
+
+| run | codes, the engine's | codes, simulated |
+|---|---|---|
+| 16 Gb/s, 4 votes, 450 symbols counted | +3 to +5, +3 to +6, -6 to -3 | +3 to +4, +3 to +4, -6 to -5 |
+| the same, 3200 symbols counted | the same | +3 to +4, +3 to +5, -6 to -4 |
+| a step a verdict, 1000 symbols counted | +2 to +7, +2 to +7, -7 to -2 | +2 to +6, +1 to +7, -7 to -3 |
+| 4 votes, the receiver's clock 3 fs later every symbol | -2 to +2, -2 to +2, -10 to -7 | -1 to +1, -1 to +2, -9 to -7 |
+| 32 Gb/s, 4 votes, 450 symbols counted | +5 to +10, +5 to +10, -10 to -5 | +5 to +6, +5, -7 |
+
+In the first table's first row the three lanes' offsets and skews put the
+shared lock a sixth of a symbol from the design's, and the simulation
+settles there. In its last each lane starts at the middle code and finds
+its own, a code from the engine's, with matcher offsets of 3 mV in the
+readings; the lanes' skews are 0.12 UI either way, 7.7 codes. In the second
+table each lane comes in from the middle code and stays where the engine
+has it, the gain loop within 0.3% of the engine's; in the row with the
+drifting clock that clock is 4.5 ps later by the end, and every lane's code
+is 4 or 5 lower. Averaged over these and seven shorter runs (a lane alone,
+lanes with and without crosstalk, skew and errors) the simulated lanes sit
+a third of a code, 0.5% of a symbol, earlier than the engine has them; the
+cause has not been looked for. No run had a wrong or a dubious bit. On
+the short lines every lane's simulated waveform is within 1.3 mV rms of the
 engine's, with 9 mV rms of the other lanes' crosstalk in it; on 25 mm it is
 4.3 mV away (see above).
 
@@ -549,9 +656,16 @@ Not in this:
   timing), and of the ticks from lane to lane, which with a tick generator
   in every lane are no longer the same ticks. A lane's matcher errors stand
   for all of its errors.
-- How a trim holds over temperature and supply once it is found, and the
-  noise in the trainer's readings: the engine's rule has none, the
-  simulation has the data's (the codes come out a code either side).
+- How a trim that is found once holds over temperature and supply. (One
+  that keeps following has no such question.)
+- The receiver's own noise in the trim detector, and its comparator's
+  offset: what scatters a reading here is the data, the other lanes and the
+  line's noise. Jitter is not in the scatter either.
+- A window that spans a change of the trim delay, as one in four does while
+  a trim is trained or followed: the engine has the margins either side of
+  it; only the simulation has the window itself.
+- Lanes keeping their own timing on the long line, or with more than three
+  lanes, in simulation: those figures are the engine's.
 - What the errors of a real matcher are. The offsets are a parameter; one
   transistor matcher exists, at one corner, with no mismatch simulated.
 - More than a few lanes in simulation. The yield figures are the engine's;
@@ -565,12 +679,17 @@ Not in this:
   keeps 40% to 70% of the integrators' range as margin after crosstalk and
   skew. Crosstalk at UCIe's limit takes about a tenth of the margin on the
   advanced package and up to a fifth on the standard one.
-- **Lanes should not be aligned one by one.** The skew UCIe allows between
-  the lanes of a module is a fraction of what a lane tolerates, and the
-  alignment detector, which the transistor twin showed to be the delicate
-  part, reads matcher offsets as timing error. One alignment for the module
-  averages them (the tables above); the exception is a link whose margin
-  the lane skew uses up.
+- **Lanes should not be aligned one by one by comparing two matchers.** The
+  skew UCIe allows between the lanes of a module is a fraction of what a
+  lane tolerates, and that detector, which the transistor twin showed to be
+  the delicate part, reads matcher offsets as timing error. One alignment
+  for the module averages them (the tables above); the exception is a link
+  whose margin the lane skew uses up.
+- **They can be by dithering one.** A lane that compares its matched
+  mismatch a little late with a little early is not misled by offsets, takes
+  out its own skew, and follows a drifting clock; the module then needs no
+  timing loop. Its verdicts are noisy and have to be counted, and its window
+  moves, which costs a few sigma.
 - **Ideal blocks.** Every figure here leaves out the offsets and mismatch of
   the matchers, which differ from lane to lane, and the noise of the
   receiver's own circuits. The margins say what the line leaves for them.
@@ -629,7 +748,11 @@ which `pgrin twin` puts in the `twins` directory).
 - A module's timing in circuits. `--lanes` shares the alignment loops, and
   without a trim the timing generator, among the lanes as blocks; how the
   ticks and template phases reach 16 or 64 lanes, and the delay cell of a
-  lane's trim, are not designed. The lanes' bits come out on
+  lane's trim, are not designed. A lane that keeps its own timing (`--track`)
+  has only its trim's codes to do it with: the coarse tick is still the
+  generator's value, so a lane cannot go round the symbol, and it still
+  skews its two edge templates, which this detector does not need. The
+  lanes' bits come out on
   each lane's own clock and are not brought to one. Nothing of a UCIe link
   layer, training, sideband or lane repair exists.
 - The BER estimate covers the noise given in the specification and the

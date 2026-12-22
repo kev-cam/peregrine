@@ -424,7 +424,8 @@ class TestModule(unittest.TestCase):
         k_d = d.blocks["vcdl"]["k_d"]
         z_range = tuple((f * s.vdd - d.blocks["sync"]["vph0"]) * k_d for f in (0.12, 0.88))
         tau_idx, lock = int(round(d.tau / d.dt)), int(round(r["lock_offset"] / d.dt))
-        return d, lanes.Module(d, d.levels, tau_idx, lock, r["gain_lock"], d.blocks["dint"]["k_int"], z_range)
+        return d, lanes.Module(d, d.levels, tau_idx, lock, r["gain_lock"], d.blocks["dint"]["k_int"], z_range,
+                               d.blocks["tgen"]["code0"])
 
     def test_without_errors_the_loops_settle_where_designed(self):
         d, mod = self.one
@@ -609,7 +610,9 @@ class TestModule(unittest.TestCase):
         self.assertLess(t["shared"]["modules_ok"], 0.9)
         self.assertEqual(t["trim"]["modules_ok"], 1.0)
         self.assertGreater(t["trim"]["worst_q_median"], t["shared"]["worst_q_median"] + 1.0)
-        self.assertEqual(t["trim"]["at_end"], 0.0)
+        # Noise this large makes a trim wander, and training can leave a lane
+        # anywhere it wanders: seldom as far as the last code.
+        self.assertLess(t["trim"]["at_end"], 0.02)
         # With the trim, the design's own margin has half a code of skew left in it.
         untrimmed = engine.design_link(LinkSpec(lanes=8, lane_skew=0.12, noise_slow=16e-3, mm_trials=1,
                                                 **self.spec)).report
@@ -635,10 +638,14 @@ class TestModule(unittest.TestCase):
         for kw in (dict(trim_steps=-1), dict(trim_steps=30), dict(trim_step=0.0),
                    dict(trim_steps=12, trim_dither=0), dict(trim_steps=12, trim_dither=12),
                    dict(trim_steps=12, trim_dither=2),          # five codes at once: over a tick
-                   dict(trim_steps=12, trim_avg=20), dict(trim_steps=12, trim_avg=4)):
+                   dict(trim_steps=12, trim_avg=20), dict(trim_steps=12, trim_avg=4),
+                   dict(trim_steps=12, trim_votes=0), dict(trim_steps=12, trim_votes=17),
+                   dict(track=True)):                           # track is of a trim
             with self.assertRaises(ValueError, msg=kw):
                 LinkSpec(**kw).resolved()
-        self.assertEqual(s.trim_train, 32 * (12 + 4))
+        # Four votes a step, and a step for every code to the end and four over.
+        self.assertEqual(s.trim_train, 32 * 4 * (12 + 4))
+        self.assertEqual(LinkSpec(trim_steps=12, trim_votes=1).resolved().trim_train, 32 * (12 + 4))
 
     def test_the_trim_settles_where_late_and_early_read_alike(self):
         # The rule the lane's trainer follows: the window a code late against
@@ -658,6 +665,167 @@ class TestModule(unittest.TestCase):
         # At the code late reads no less than early; a code before, it read less.
         self.assertTrue((read(code, +1) >= read(code, -1)).all())
         self.assertTrue((read(code - 1, +1) < read(code - 1, -1)).all())
+
+    def test_a_trim_wanders_over_the_codes_about_its_place(self):
+        # Late and early are read on different symbols, and a reading scatters
+        # from one symbol to the next: near its place a trim's verdicts are
+        # nearly a coin's, and the code wanders.  Votes hold it.
+        spread = {}
+        for votes in (1, 4):
+            d, mod = self.module(lanes=2, trim_steps=12, trim_votes=votes)
+            codes, best, pi, num, den = mod._walk(mod.none(), np.full(2, mod.g_lock), np.zeros(2))
+            np.testing.assert_allclose(pi.sum(axis=1), 1.0, rtol=1e-12)
+            self.assertLessEqual(abs(int(best[0])), 1)
+            mean = (pi * codes).sum(axis=1)
+            spread[votes] = float(np.sqrt((pi * codes ** 2).sum(axis=1) - mean ** 2)[0])
+            lo, hi = mod.spread(codes, pi)
+            self.assertTrue(lo[0] <= best[0] <= hi[0])
+        self.assertGreater(spread[1], 1.0)                      # codes
+        self.assertLess(spread[4], 0.7 * spread[1])
+        # What scatters a reading is mostly the other lanes' data.
+        tab = mod.groups[0][0]
+        mid = len(tab.shifts) // 2
+        quiet = self.module(lanes=2, trim_steps=12, xtalk_db=None)[1].groups[0][0]
+        for name in "fr":
+            self.assertGreater(tab.read[name][1][mid], 2.0 * quiet.read[name][1][mid])
+            # ... and their energy in the window is in every reading, which
+            # the tables of the line's own data do not have.
+            self.assertGreater(tab.read[name][0][mid], 0.0)
+
+    def test_training_leaves_a_lane_on_one_of_the_codes_it_wanders_over(self):
+        d, mod = self.module(lanes=4, lane_skew=0.12, trim_steps=12, trim_votes=1)
+        err = mod.none()
+        err["late"] = np.array([0.12, 0.12, -0.12, 0.12])
+        best = mod.train(err)
+        codes, _, pi, _, _ = mod._walk(err, np.full(4, mod.g_lock), -err["late"] * d.osr)
+        lo, hi = mod.spread(codes, pi)
+        self.assertTrue(((lo <= best) & (best <= hi)).all())
+        self.assertTrue((hi - lo >= 3).all())
+        left = [mod.train(dict(err, luck=np.full(4, luck))) for luck in (0.02, 0.3, 0.5, 0.7, 0.98)]
+        for a, b in zip(left, left[1:]):
+            self.assertTrue((a <= b).all())
+        self.assertTrue(((lo <= left[0]) & (left[-1] <= hi)).all())
+        self.assertGreater(len(set(int(c[0]) for c in left)), 2)
+        # Modules drawn for the yield have that luck; the one written out is
+        # given the likeliest codes, and the range a run may find them in.
+        self.assertIn("luck", mod.draw(np.random.RandomState(1)))
+        self.assertNotIn("luck", self.one[1].draw(np.random.RandomState(1)))
+        blk = engine.design_link(LinkSpec(lanes=4, lane_skew=0.12, trim_steps=12, mm_trials=1,
+                                          **self.spec)).blocks["module"]
+        for c, a, b in zip(blk["trim"], blk["trim_lo"], blk["trim_hi"]):
+            self.assertTrue(a <= c <= b and a < b, (a, c, b))
+
+    def test_the_walk_agrees_with_an_emulation_of_the_trainer(self):
+        # The trainer and its detector, emulated: four holds given readings on
+        # the symbols that count, their difference gathered over a verdict,
+        # votes, steps.  Readings of mean x^2 (x: the window's place in codes)
+        # and deviation 20, which is about what a UCIe lane has.
+        top, sigma = 12, 20.0
+        codes = np.arange(-top, top + 1)
+
+        def emulate(navg, votes, verdicts, chains=384):
+            rs = np.random.RandomState(3)
+            code, vote = np.zeros(chains, int), np.zeros(chains, int)
+            h = np.zeros((4, chains))                           # late f, late r, early f, early r
+            seen = np.zeros(len(codes))
+            for v in range(verdicts):
+                acc = np.zeros(chains)
+                for n in range(navg):
+                    late = (n // 4) % 2 == 0
+                    if n % 4 >= 2:
+                        x = code + (1 if late else -1)
+                        edge = rs.randint(0, 4, chains)         # 0 falling, 1 rising, 2 and 3 none
+                        read = x * x + sigma * rs.normal(size=chains)
+                        for k in (0, 1):
+                            j = k if late else 2 + k
+                            h[j] = np.where(edge == k, read, h[j])
+                    acc += h[0] + h[1] - h[2] - h[3]
+                vote += np.where(acc > 0, 1, -1)
+                down, up = vote >= votes, vote <= -votes
+                code = np.clip(code - down + up, -top, top)
+                vote[down | up] = 0
+                if v >= verdicts // 4:
+                    seen += np.bincount(code + top, minlength=len(codes))
+            return seen / seen.sum()
+
+        for navg, votes in ((32, 1), (32, 4), (64, 4)):
+            more = 2.0 * ((codes + 1.0) ** 2 - (codes - 1.0) ** 2)
+            p_up = engine.qfunc(-more / np.sqrt(lanes.hold_variance(navg) * 4.0 * sigma ** 2))
+            pi = lanes.occupancy(p_up[None, :], votes)[0]
+            got = emulate(navg, votes, 400 * votes)
+            self.assertLess(0.5 * np.abs(pi - got).sum(), 0.05, (navg, votes))
+            sd = lambda p: np.sqrt((p * codes ** 2).sum() - (p * codes).sum() ** 2)
+            self.assertAlmostEqual(sd(pi) / sd(got), 1.0, delta=0.08)
+            # Without what the holds keep from one verdict to the next the
+            # walk would be taken for tighter than it is.
+            if navg == 32:
+                plain = lanes.hold_variance(navg) / 1.77
+                tight = lanes.occupancy(engine.qfunc(-more / np.sqrt(plain * 4.0 * sigma ** 2))[None, :], votes)[0]
+                self.assertLess(sd(tight), 0.93 * sd(got))
+
+    def test_lanes_that_keep_their_own_timing(self):
+        # The trim's loop left running is the lane's timing loop, and the
+        # module has none: no delay control, the clock as it comes.
+        d, mod = self.module(lanes=4, lane_skew=0.12, trim_steps=12, track=True)
+        s, b = d.spec, d.blocks
+        code0 = b["tgen"]["code0"]
+        self.assertLessEqual(abs(code0), 2.0)                   # a tick is four codes
+        start = b["tgen"]["coarse"] * d.tick + (12 + code0) * s.trim_delay
+        self.assertAlmostEqual((start - d.tau - round(d.report["lock_offset"] / d.dt) * d.dt) / d.ui % 1.0, 0.0,
+                               places=6)
+        self.assertAlmostEqual(s.skew_left, 2.0 / 64.0, places=12)   # the dither and a code of hunting
+        err = mod.none()
+        err["late"] = np.array([0.12, 0.12, -0.12, 0.12])
+        res = mod.run(err, "track")
+        self.assertTrue(res["locked"].all())
+        # 0.12 UI is 7.7 codes: each lane's code takes its own skew out.
+        want = 7.68 * np.sign(err["late"]) + code0
+        self.assertTrue((np.abs(res["code"] - want) <= 1.0).all(), res["code"])
+        self.assertTrue(((res["lo"] <= res["code"]) & (res["code"] <= res["hi"])).all())
+        self.assertLess(np.abs(res["z"]).max(), 1.5 * mod.trim_step)
+        # Offsets, which mislead a loop that compares two matchers, are not in it.
+        off = dict(err, off=np.random.RandomState(4).normal(0.0, 10e-3, (4, 4)))
+        again = mod.run(off, "track")
+        self.assertEqual(list(again["code"]), list(res["code"]))
+        np.testing.assert_allclose(again["z"], res["z"], atol=1e-9)
+        self.assertGreater(np.abs(mod.run(off, "own")["z"]).max(), 0.08 * d.osr)
+        # The window is never still, which costs some margin against a trim
+        # that is found once and kept; far less than the skew left in.
+        plain, trimmed = mod.run(err, "shared"), mod.run(err, "trim")
+        self.assertLess(res["q"].min(), trimmed["q"].min())
+        self.assertGreater(res["q"].min(), 0.8 * trimmed["q"].min())
+        self.assertGreater(res["q"].min(), plain["q"].min() + 5.0)
+        # Whatever the lanes have in common is each lane's to take as well: a
+        # receiver clock three codes late puts every code three earlier.
+        codes, best, pi, gain, base = mod.follow(err, 3.0 * mod.trim_step)
+        self.assertEqual(list(best), list(res["code"] - 3))
+        # Everything a lane's window is off by has to fit in its codes.
+        short = self.module(lanes=2, lane_skew=0.12, trim_steps=6, track=True)[1]
+        e2 = short.none()
+        e2["late"] = np.array([0.12, -0.12])
+        r2 = short.run(e2, "track")
+        self.assertEqual(list(np.abs(r2["code"])), [5, 5])
+        self.assertLess(r2["q"].min(), res["q"].min())
+
+    def test_a_tracking_module_is_reported_beside_the_others(self):
+        d = engine.design_link(LinkSpec(lanes=8, lane_skew=0.12, mm_offset=5e-3, trim_steps=12, track=True,
+                                        mm_trials=40, **self.spec))
+        t = d.report["module"]["trials"]
+        self.assertEqual(sorted(t), ["own", "shared", "track", "trim"])
+        self.assertEqual(t["track"]["modules_ok"], 1.0)
+        self.assertEqual(t["track"]["lost_lock"], 0.0)
+        self.assertLess(t["own"]["modules_ok"], 0.5)            # what the offsets do to a loop a lane
+        # Offsets move a module's one alignment; they do not move these lanes.
+        self.assertLess(t["track"]["lock_rms"], 0.2 * t["trim"]["lock_rms"])
+        blk = d.blocks["module"]
+        self.assertEqual(blk["lock_shift"], 0.0)                # no shared window to shift
+        self.assertEqual(len(blk["trim"]), 8)
+        self.assertNotIn("track", engine.design_link(LinkSpec(lanes=2, trim_steps=12, mm_trials=1, **self.spec))
+                         .report["module"]["trials"])
+        codes, lo, hi, gain = lanes.followed(d)
+        self.assertEqual(codes, blk["trim"])
+        self.assertEqual((lo, hi), (blk["trim_lo"], blk["trim_hi"]))
+        self.assertAlmostEqual(gain, blk["gain_lock"], places=9)
 
     def test_a_lane_alone_is_not_a_module(self):
         r = engine.design_link(LinkSpec(**self.spec))

@@ -370,14 +370,20 @@ class TestEmitTrim(unittest.TestCase):
         self.assertIn("merlin_trn  u_trn  (.smp(smp), .train(train), .up(tup), .trim(trim_now), .code(trim),", lane)
         self.assertIn("merlin_tsmp u_tsmp (.m1(r01), .m0(r10), .t1p(t1p), .t1m(t1m), .t0p(t0p), .t0m(t0m),", lane)
         self.assertIn(".train(tv), .td(td), .t1p(t1p), .t1m(t1m), .t0p(t0p), .t0m(t0m)", lane)
-        for want in ("parameter integer MID  = 12;", "parameter integer LO   = 1;",
-                     "parameter integer HI   = 23;", "parameter integer D    = 1;",
-                     "parameter integer NAVG = 32;", "tv_r <= (n % 4 >= 2);",
-                     "if (n % 4 == 0) td_r <= ~td_r;",
-                     "assign trim = (train === 1'b1) ? (td_r ? code_r + D : code_r - D) : code_r;"):
+        for want in ("parameter integer MID   = 12;", "parameter integer LO    = 1;",
+                     "parameter integer HI    = 23;", "parameter integer D     = 1;",
+                     "parameter integer NAVG  = 32;", "parameter integer VOTES = 4;",
+                     "tv_r <= (n % 4 >= 2);", "if (n % 4 == 0) td_r <= ~td_r;",
+                     "assign trim = (train === 1'b1) ? (td_r ? code_r + D : code_r - D) : code_r;",
+                     "When train falls the code stays and the dither stops."):
             self.assertIn(want, trn)
-        # Late more than early steps the code earlier.
-        self.assertRegex(trn, r"if \(up === 1'b1\) begin\s+if \(code_r > LO\) code_r <= code_r - 1;")
+        # Late more than early is a vote for earlier; votes enough one way step the code.
+        self.assertRegex(trn, r"if \(up === 1'b1\) votes = votes \+ 1;\s+else votes = votes - 1;")
+        self.assertRegex(trn, r"if \(votes >= VOTES\) begin\s+votes = 0;\s+if \(code_r > LO\) code_r <= code_r - 1;")
+        self.assertRegex(trn, r"else if \(votes <= -VOTES\) begin\s+votes = 0;\s+if \(code_r < HI\) code_r <= code_r \+ 1;")
+        one = emit_blocks(engine.design_link(LinkSpec(name="merlin", lanes=2, trim_steps=12, trim_votes=1,
+                                                      mm_trials=1)))
+        self.assertIn("parameter integer VOTES = 1;", one["merlin_trn.v"])
         # Late minus early of the same matcher, gathered; offsets are in both.
         self.assertIn("- g_acc * ((V(h1p) + V(h0p)) - (V(h1m) + V(h0m)))", tsmp)
         self.assertIn("V(up) <+ 0.5 * vdd * (1.0 + tanh(V(acc) / v_lin));", tsmp)
@@ -401,7 +407,7 @@ class TestEmitTrim(unittest.TestCase):
         tb = self.texts["merlin_tb.vams"]
         ui = int(round(self.design.ui * 1e15))
         self.assertIn("`define PGRIN_TRAIN %d" % s.trim_train, tb)
-        self.assertEqual(s.trim_train, 512)
+        self.assertEqual(s.trim_train, 2048)
         # Training first, with the loops held; then the lanes' codes stay.
         self.assertRegex(tb, r"#\(6 \* %d\) train_r = 1'b1;\s+#\(`PGRIN_TRAIN \* %d\) train_r = 1'b0;\s+"
                              r"#\(6 \* %d\) init_r = 1'b0;" % (ui, ui, ui))
@@ -413,8 +419,12 @@ class TestEmitTrim(unittest.TestCase):
         with open(os.path.join(self.tmp, "merlin.md")) as f:
             text = f.read()
         for want in ("| Skew trim | a tick generator to each lane", "each lane's skew trimmed",
-                     "| trim code |", "Each lane finds its code with the loops held"):
+                     "| trim code |", "Each lane finds its code with the loops held",
+                     "a verdict every 32 symbols, a step of the code when the verdicts one way are 4 more",
+                     "2048 symbols in all", "the lane's loop wanders over those in brackets"):
             self.assertIn(want, text)
+        # The code the engine gives a lane, and the codes its training may leave it on.
+        self.assertRegex(text, r"\| 0 \| [-+]0\.120 \| [-+]\d+ \([-+]\d+ to [-+]\d+\) \|")
 
     def test_without_a_trim_the_ticks_are_shared(self):
         t = emit_blocks(engine.design_link(LinkSpec(name="merlin", lanes=2, mm_trials=5)))
@@ -431,6 +441,122 @@ class TestEmitTrim(unittest.TestCase):
     @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
     def test_digital_and_structural_modules_elaborate(self):
         elaborate(self, self.tmp, self.texts, "merlin_tb")
+
+
+class TestEmitTrack(unittest.TestCase):
+    """Lanes that keep their own timing: the trim's loop left running."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.design = engine.design_link(LinkSpec(
+            name="kite", channel="ucie-a", lanes=3, xtalk_db=-23.0, lane_skew=0.07,
+            mm_offset=3e-3, mm_gain=0.02, trim_steps=12, track=True, mm_seed=8, mm_trials=20))
+        cls.files = write_all(cls.design, cls.tmp)
+        cls.texts = emit_blocks(cls.design)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_the_module_has_no_timing_of_its_own(self):
+        t = self.texts
+        # No delay control and nothing that holds one: the clock goes to the lanes.
+        self.assertNotIn("kite_vcdl.vams", t)
+        self.assertNotIn("kite_timing.vams", t)
+        lane, rx, asmp, loop = (t["kite_" + f] for f in ("lane.vams", "rx.vams", "asmp.vams", "loop.vams"))
+        self.assertIn("kite_tdly u_tdly (.clk(clk), .trim(trim_now), .out(clk_t));", lane)
+        self.assertIn("module kite_lane (pad, clk, coarse, train, init, sync_en, vgn,", lane)
+        for i in range(3):
+            self.assertIn("kite_lane u_lane%d (.pad(pad%d), .clk(clk), .coarse(coarse), .train(train)," % (i, i), rx)
+        # What the lanes share is the gain loop.
+        self.assertIn("kite_loop u_loop (.init(init), .vgn(vgn));", rx)
+        self.assertIn("module kite_loop (init, vgn);", loop)
+        self.assertIn("module kite_asmp (m1, m0, s1p, s1m, s0p, s0m, init, vgn);", asmp)
+        self.assertIn("I(vgn) <+ gg * run * e_g;", asmp)
+        for text in (lane, rx, asmp, loop, t["kite_tb.vams"]):
+            self.assertNotIn("vph", text)
+            self.assertNotIn("clk_dl", text)
+        self.assertRegex(rx, r"module kite_rx \(pad0, pad1, pad2, clk, init, sync_en, coarse, train, trim, "
+                             r"bitv, bclk, dub, rdata, rdub, rvalid, vgn\);")
+
+    def test_the_trim_s_loop_is_the_lane_s_timing_loop(self):
+        t = self.texts
+        trn, tdly, lane = t["kite_trn.v"], t["kite_tdly.v"], t["kite_lane.vams"]
+        self.assertIn("train is left high: the lane goes on following its data", trn)
+        self.assertNotIn("When train falls", trn)
+        self.assertIn("this delay is the lane's whole timing loop", tdly)
+        self.assertIn("kite_trn  u_trn  (.smp(smp), .train(train), .up(tup), .trim(trim_now), .code(trim),", lane)
+        self.assertIn("kite_tsmp u_tsmp (.m1(r01), .m0(r10),", lane)
+        # The same trainer and detector as a trim that is found once.
+        once = emit_blocks(engine.design_link(LinkSpec(
+            name="kite", channel="ucie-a", lanes=3, xtalk_db=-23.0, lane_skew=0.07,
+            mm_offset=3e-3, mm_gain=0.02, trim_steps=12, mm_seed=8, mm_trials=1)))
+        body = lambda text: text.split("module kite_", 1)[1]
+        self.assertEqual(body(trn), body(once["kite_trn.v"]))
+        self.assertEqual(t["kite_tsmp.vams"], once["kite_tsmp.vams"])
+        self.assertEqual(t["kite_des.v"], once["kite_des.v"])
+        self.assertIn("kite_vcdl.vams", once)
+
+    def test_the_testbench_leaves_the_lanes_following(self):
+        tb = self.texts["kite_tb.vams"]
+        ui = int(round(self.design.ui * 1e15))
+        self.assertRegex(tb, r"#\(6 \* %d\) train_r = 1'b1;\s+#\(6 \* %d\) init_r = 1'b0;" % (ui, ui))
+        self.assertNotIn("train_r = 1'b0;", tb.split("module kite_tb;")[1].split("initial begin", 1)[1])
+        self.assertNotIn("PGRIN_TRAIN", tb)
+        # The receiver's clock can be made to go later all the time.
+        self.assertIn("`define PGRIN_DRIFT_FS 0", tb)
+        self.assertIn("#(%d - %d + `PGRIN_DRIFT_FS) ;" % (ui, ui // 2), tb)
+        # Each lane's codes while its bits count: the last, the lowest, the highest.
+        for i in range(3):
+            self.assertIn('$display("PGRIN lane=%%0d trim=%%0d lo=%%0d hi=%%0d", %d, trim[%d:%d], tlo%d, thi%d);'
+                          % (i, 5 * i + 4, 5 * i, i, i), tb)
+            self.assertIn("if (trim[%d:%d] < tlo%d) tlo%d = trim[%d:%d];" % (5 * i + 4, 5 * i, i, i, 5 * i + 4, 5 * i), tb)
+        self.assertIn(".coarse(coarse), .train(train), .trim(trim),", tb)
+
+    def test_record_report_and_cli(self):
+        from peregrine.check import check, load
+        name, rec, again = load(self.tmp)
+        self.assertTrue(rec["spec"]["track"])
+        self.assertEqual(rec["blocks"]["tgen"]["code0"], self.design.blocks["tgen"]["code0"])
+        mod = rec["blocks"]["module"]
+        self.assertTrue(all(a <= c <= b for c, a, b in zip(mod["trim"], mod["trim_lo"], mod["trim_hi"])))
+        with open(os.path.join(self.tmp, "kite.md")) as f:
+            text = f.read()
+        for want in ("| Lanes | 3 on one clock and one gain loop, each keeping its own timing |",
+                     "| Lane timing | a tick generator to each lane", "The module has no timing loop |",
+                     "with each lane keeping its own timing", "its lanes keeping their own timing",
+                     "| Lane skew allowed for | 0.0312 UI either way"):
+            self.assertIn(want, text)
+        self.assertNotIn("| Skew trim |", text)
+        out = os.path.join(self.tmp, "cli")
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(main(["gen", "--name", "kite", "--channel", "ucie-a", "--lanes", "3",
+                                   "--xtalk-db", "-23", "--lane-skew", "0.07", "--mm-offset", "3m",
+                                   "--mm-gain", "0.02", "--mm-trials", "20", "--mm-seed", "8",
+                                   "--trim-steps", "12", "--track", "-o", out]), 0)
+        self.assertIn("3-lane modules with each lane keeping its own timing", said.getvalue())
+        for f in self.files:
+            with open(os.path.join(out, f)) as a, open(os.path.join(self.tmp, f)) as b:
+                self.assertEqual(a.read(), b.read(), f)
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(main(["gen", "--name", "kite", "--track", "-o", out]), 2)
+        self.assertIn("track is of a lane's skew trim", said.getvalue())
+        # There is no shared alignment to hold; and only such lanes follow a drift.
+        with self.assertRaises(ValueError):
+            check(self.tmp, hold=True)
+        once = os.path.join(self.tmp, "once")
+        write_all(engine.design_link(LinkSpec(name="kite", lanes=2, trim_steps=12, mm_trials=1)), once)
+        with self.assertRaises(ValueError):
+            check(once, drift=3e-15)
+
+    @unittest.skipUnless(shutil.which("openvaf-r"), "openvaf-r not on PATH")
+    def test_analog_blocks_compile_with_openvaf(self):
+        compile_analog(self, self.tmp, self.texts)
+
+    @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
+    def test_digital_and_structural_modules_elaborate(self):
+        elaborate(self, self.tmp, self.texts, "kite_tb")
 
 
 class TestEmitWithNeighbours(unittest.TestCase):

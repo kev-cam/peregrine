@@ -21,6 +21,12 @@ is where their sum is zero: the lanes' offsets average, and each lane then
 sits off the shared lock by its own skew and its own swing.  With a loop to
 itself a lane takes out its own skew, and gets the whole of its own offset.
 
+A lane can instead keep its own timing by moving its window a little late
+and a little early in turn and stepping towards the lesser mismatch.  That
+compares one matcher with itself, like the gain detector, so offsets drop out
+of it too; then the module needs no timing loop, and what it costs is that
+the window is never still.
+
 This module tabulates a lane's mismatches against the window position once,
 and from the tables works out, for any set of errors, where the loops settle
 and what margin each lane keeps: for the module that is written out (drawn
@@ -28,15 +34,19 @@ from mm_seed), and for mm_trials more, to say how many modules would work.
 """
 
 import dataclasses
+import functools
 import math
 
 import numpy as np
+from scipy.signal import fftconvolve
 
 from . import channel
 from .engine import _Eval, _margins, _used_templates, qfunc
 
 STEP = 2                # samples between tabulated window positions
 KEEP = 16               # patterns kept for each matcher at each position: the least margins
+READ_SYMBOLS = 8192     # random symbols a lane's readings are measured over
+READ_SEED = 20261222    # their stream: a design's figures do not move with mm_seed
 
 
 def matcher_index(history, ctx, sym):
@@ -103,6 +113,70 @@ class Tables:
         self.c_r, self.c_w = c_r[keep], c_w[keep]
         self.m_r = np.array([matcher_index(s.history, c, y) for c, y in zip(ctx[keep], cur[keep])])
         self.m_w = np.array([matcher_index(s.history, c, 1 - y) for c, y in zip(ctx[keep], cur[keep])])
+        self._line = (d, unit, tau_idx + lock_shift, f_key, r_key)
+        self.read = None
+
+    def measure(self, gain, eps):
+        """How an edge's matched reading scatters from symbol to symbol.
+
+        A lane's trim detector compares readings taken on different symbols,
+        late ones with early ones, so what changes a reading from one symbol
+        to the next is noise to it: the data before the edge, the other
+        lines' data, the line's noise, and which half of the amplitude dither
+        the symbol was matched with.  Random data is put through this line
+        and the others, and the matched mismatch of every falling and every
+        rising edge is taken at each tabulated window position.  Kept, for
+        each kind of edge: the variance of a reading, and how much the mean
+        is over the tables' (the other lines' crosstalk and the noise put
+        energy in the window that the tables, of this line's own data, do
+        not have; where that changes with the position it moves the lock).
+        """
+        d, unit, start, f_key, r_key = self._line
+        s, osr, dt, w = d.spec, d.osr, d.dt, d.weights
+        n = READ_SYMBOLS
+        rs = np.random.RandomState(READ_SEED)
+
+        def wave(pulse):
+            up = np.zeros(n * osr)
+            up[::osr] = 2.0 * rs.randint(0, 2, n) - 1.0
+            return up[::osr] > 0, fftconvolve(up, pulse)[:n * osr]
+
+        bits, y = wave(d.pulse)
+        y += d.v_dc
+        for x in d.xpulses:
+            y += wave(x)[1]
+        y += np.repeat(rs.normal(0.0, s.noise_slow, n), osr)
+        y += rs.normal(0.0, s.noise_density / math.sqrt(2.0 * dt), n * osr)
+        # Symbols with the whole of the line's memory behind them, and their
+        # windows inside the waveform wherever the window is put.
+        i = np.arange(len(d.pulse) // osr + 2, n - 2)
+        prev, cur = bits[i - 1], bits[i]
+        g_all = gain * (1.0 + eps * np.where(i % 2, 1.0, -1.0))
+        t = np.arange(osr)[None, :]
+        self.read = {}
+        for name, sel, key in (("f", prev & ~cur, f_key), ("r", ~prev & cur, r_key)):
+            u, g, first = unit[key], g_all[sel], i[sel] * osr + start
+            c = (w * u * u).sum() * dt
+            mean, var = [], []
+            for k in self.shifts:
+                win = y[(first + int(k))[:, None] + t]
+                r = ((w * win * win).sum(axis=1) - 2.0 * g * (w * win * u).sum(axis=1)) * dt + g * g * c
+                mean.append(r.mean())
+                var.append(r.var())
+            a, b, c, _ = self.det[name]
+            table = a - 2.0 * gain * b + gain * gain * (1.0 + eps * eps) * c
+            self.read[name] = (np.array(mean) - table, np.array(var))
+
+    def scatter(self, shift):
+        """(what the mean of the two edges' readings is over the tables',
+        the variance of a reading of each added) at window positions `shift`."""
+        i, f = self._where(np.asarray(shift, float))
+        over, var = 0.0, 0.0
+        for name in ("f", "r"):
+            m, v = self.read[name]
+            over = over + m[i] * (1.0 - f) + m[i + 1] * f
+            var = var + v[i] * (1.0 - f) + v[i + 1] * f
+        return over, var
 
     def _where(self, shift):
         x = (np.clip(shift, -self.reach, self.reach) + self.reach) / STEP
@@ -135,10 +209,75 @@ def _falling_zero(x, y):
     return np.where(ok, z, 0.0), ok
 
 
+@functools.lru_cache(maxsize=None)
+def hold_variance(navg):
+    """Variance of what one hold of a lane's trim detector adds to a verdict,
+    for readings of unit variance, as the walk over the codes feels it.
+
+    The detector gathers, over the navg symbols of a verdict, the difference
+    of its holds: so a hold counts by its average over them.  The hold is
+    given a new reading on two symbols in eight (the two that count of the
+    four its place has in turn with the other place), when the edge is of
+    its direction: one time in four.  Between readings it keeps the last,
+    from the verdict before if need be.  Many such holds are run here.
+
+    What a hold keeps over from one verdict to the next makes successive
+    verdicts alike (correlation r), so the walk runs on in one direction more
+    than verdicts of that variance alone would have it: by as much as
+    independent verdicts of (1 + r) / (1 - r) times the variance.  That is
+    what is returned; an emulation of the whole trainer agrees with it
+    (tests/test_engine.py).
+    """
+    rs = np.random.RandomState(READ_SEED + navg)
+    chains = 20000
+    h = rs.normal(size=chains)
+    last = None
+    for _ in range(5):
+        before, acc = last, np.zeros(chains)
+        for n in range(navg):
+            if (n // 4) % 2 == 0 and n % 4 >= 2:
+                h = np.where(rs.random_sample(chains) < 0.25, rs.normal(size=chains), h)
+            acc += h
+        last = acc / navg
+    r = float(np.corrcoef(before, last)[0, 1])
+    return float(last.var()) * (1.0 + r) / (1.0 - r)
+
+
+def _stationary(p_up):
+    """How often a loop is on each code (columns), when from a code it steps
+    to the one before with probability p_up and to the next otherwise, and
+    stays where it is at either end."""
+    tiny = 1e-300
+    ratio = np.log(np.maximum(1.0 - p_up[:, :-1], tiny)) - np.log(np.maximum(p_up[:, 1:], tiny))
+    lp = np.concatenate([np.zeros((len(p_up), 1)), np.cumsum(ratio, axis=1)], axis=1)
+    pi = np.exp(lp - lp.max(axis=1, keepdims=True))
+    return pi / pi.sum(axis=1, keepdims=True)
+
+
+def occupancy(p_up, votes):
+    """How much of the time a trim loop is on each code (columns), when a
+    verdict on a code is for the code before with probability p_up, and the
+    code moves when the verdicts one way are `votes` more than the other.
+
+    The votes are a walk from none to `votes` either way.  It ends at
+    'earlier' with probability 1 / (1 + ((1 - p) / p) ^ votes), after `wait`
+    verdicts on average (votes squared where the verdicts are a coin's), and
+    the loop is on a code for as long as it waits there.
+    """
+    p_up = np.clip(p_up, 1e-300, 1.0 - 1e-16)
+    p_dn = 1.0 - p_up
+    with np.errstate(over="ignore"):
+        step_up = 1.0 / (1.0 + (p_dn / p_up) ** votes)
+    even = np.abs(p_dn - p_up) < 1e-9
+    wait = np.where(even, votes * votes, votes * (1.0 - 2.0 * step_up) / np.where(even, 1.0, p_dn - p_up))
+    p = _stationary(step_up) * wait
+    return p / p.sum(axis=1, keepdims=True)
+
+
 class Module:
     """The lanes of a module: their tables and what any set of errors gives."""
 
-    def __init__(self, design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
+    def __init__(self, design, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0=0.0):
         s = design.spec
         self.spec, self.design = s, design
         self.n = s.lanes
@@ -162,6 +301,14 @@ class Module:
         self.k_skew = s.skew_left * design.osr
         # A lane's skew trim: codes -trim_n .. trim_n, each trim_step samples.
         self.trim_n, self.trim_step = s.trim_steps, s.trim_delay / design.dt
+        # Lanes that follow their own timing have no delay control under
+        # them: the window sits as designed code0 codes from the middle one.
+        self.code0 = code0
+        if self.trim_n:
+            # What a lane's trim detector has to tell late from early through.
+            for t in set(tabs.values()):
+                t.measure(g_lock, s.gain_dither)
+            self.hold_var = hold_variance(s.trim_avg)
         # Where the shared window can be put: the range of the delay control.
         lo, hi = (v / design.dt for v in z_range)
         self.zs = np.linspace(lo, hi, int(math.ceil((hi - lo) / STEP)) + 1)
@@ -175,7 +322,11 @@ class Module:
         gam = rs.normal(0.0, 1.0, (n, self.nm)) * s.mm_gain
         swing = 1.0 + rs.normal(0.0, 1.0, n) * s.mm_swing
         late = rs.choice([-1.0, 1.0], n) * s.lane_skew        # UI, data late (+) or early
-        return dict(off=off, gam=gam, swing=swing, late=late)
+        err = dict(off=off, gam=gam, swing=swing, late=late)
+        if self.trim_n:
+            # Which of the codes its training wanders over each lane is left on.
+            err["luck"] = rs.uniform(size=n)
+        return err
 
     def none(self):
         n = self.n
@@ -237,37 +388,91 @@ class Module:
             gain = np.full(n, num.sum() / den.sum()) if shared else num / den
         return z, gain, ok
 
-    def train(self, err):
-        """Each lane's trim code, as its training loop leaves it.
+    def _walk(self, err, gain, base):
+        """A lane's trim loop on every code: (codes, best, pi, num, den).
 
-        With the shared loops held where they start, a lane moves its own
-        window a little late and a little early on alternate pairs of symbols
-        (trim_dither codes each way) and compares the matched mismatch it
-        reads at the two.  More mismatch late means the window is late, and
-        the code is stepped earlier; it settles where the two read alike.  The
-        readings compared are of the same matchers at each position, so their
+        With its window at a code, a lane compares the matched mismatch it
+        reads trim_dither codes late with what it reads as many early, each
+        averaged over trim_avg symbols: a verdict, earlier when late read
+        more.  The readings are of the same matchers at both places, so their
         offsets, which are what misleads a timing loop, add the same to both
-        and drop out.  Held loops leave each lane's whole skew to its trim,
-        so that the loops, once let go, have only the lanes' averaged errors
-        to take.
+        and drop out.  They are of different symbols, though, and a reading
+        scatters from one symbol to the next (Tables.measure), so near where
+        the two read alike a verdict is as good as a coin's.  The code moves
+        when the verdicts one way are trim_votes more than those the other
+        way: far from its place that is soon, near it seldom, and the loop
+        wanders over the few codes there.
 
-        The code returned is the first at which late no longer reads less
-        than early; the loop hunts a code either side of it.
+        best: the first code at which a verdict for earlier is the likelier
+        (the last code if there is none).  pi: how much of the time the loop
+        is on each code.  num, den: the gain detector's sums over where the
+        window is.
+        `base` is where each lane's window is at code 0, in samples from its
+        own data's lock point; `gain` its template gain.
         """
         s = self.spec
         top = self.trim_n - s.trim_dither
         codes = np.arange(-top, top + 1)
-        own = -err["late"] * self.design.osr
         best = np.zeros(self.n, int)
+        pi = np.zeros((self.n, len(codes)))
+        num, den = np.zeros(self.n), np.zeros(self.n)
         for tab, lanes in self.groups:
-            gain = np.full((len(lanes), 1), self.g_lock)
-            read = [self._detect(tab, lanes, err,
-                                 own[lanes][:, None] + (codes[None, :] + sign * s.trim_dither) * self.trim_step,
-                                 gain)[3] for sign in (+1, -1)]
-            late_is_worse = read[0] >= read[1]
-            first = np.argmax(late_is_worse, axis=1)
-            best[lanes] = np.where(late_is_worse.any(axis=1), codes[first], top)
-        return best
+            more, var, nu, de = 0.0, 0.0, 0.0, 0.0
+            for sign in (+1, -1):
+                pos = base[lanes][:, None] + (codes[None, :] + sign * s.trim_dither) * self.trim_step
+                _, n1, d1, both = self._detect(tab, lanes, err, pos, gain[lanes][:, None])
+                over, v = tab.scatter(pos)
+                more = more + sign * (both + over)
+                var = var + v
+                nu, de = nu + n1, de + d1
+            p_up = qfunc(-more / np.sqrt(self.hold_var * var))
+            earlier = p_up >= 0.5
+            best[lanes] = np.where(earlier.any(axis=1), codes[np.argmax(earlier, axis=1)], top)
+            p = occupancy(p_up, s.trim_votes)
+            pi[lanes] = p
+            num[lanes], den[lanes] = (p * nu).sum(axis=1), (p * de).sum(axis=1)
+        return codes, best, pi, num, den
+
+    @staticmethod
+    def spread(codes, pi, least=0.005):
+        """The lowest and the highest code each loop is on at least `least`
+        of the time."""
+        on = pi >= least
+        return codes[np.argmax(on, axis=1)], codes[pi.shape[1] - 1 - np.argmax(on[:, ::-1], axis=1)]
+
+    def train(self, err):
+        """Each lane's trim code, as its training leaves it.
+
+        The lanes train with the shared loops held where they start, which
+        leaves each lane's whole skew to its trim, so that the loops, once
+        let go, have only the lanes' averaged errors to take.  When training
+        stops a lane keeps the code its loop was on, one of those it wanders
+        over: the one `luck` picks (a number from 0 to 1 for each lane, as
+        draw() gives), or with none the first code at which a step earlier
+        is the likelier.
+        """
+        codes, best, pi, _, _ = self._walk(err, np.full(self.n, self.g_lock), -err["late"] * self.design.osr)
+        if "luck" not in err:
+            return best
+        at = (np.cumsum(pi, axis=1) < err["luck"][:, None]).sum(axis=1)
+        return codes[np.minimum(at, len(codes) - 1)]
+
+    def follow(self, err, shift=0.0):
+        """The lanes keeping their own timing: (codes, best, pi, gain, base).
+
+        The training loop of train(), left running: there is no shared
+        timing loop, so a lane's code takes the whole of what its window is
+        off by, its own skew and whatever all the lanes have in common
+        (`shift`, samples the receiver's clock is late).  The gain loop is
+        still the module's one, and sees the window wherever it goes.
+        `base` is where each lane's window is at code 0.
+        """
+        base = shift - err["late"] * self.design.osr - self.code0 * self.trim_step
+        gain = np.full(self.n, self.g_lock)
+        for _ in range(3):
+            codes, best, pi, num, den = self._walk(err, gain, base)
+            gain = np.full(self.n, num.sum() / den.sum())
+        return codes, best, pi, gain, base
 
     # -- decisions ---------------------------------------------------------
     def margins(self, err, z, gain):
@@ -294,12 +499,39 @@ class Module:
         """Lock and margins of one module: dict of per-lane arrays.
 
         how: "shared" (the lanes on one alignment), "trim" (the same, each
-        lane with its skew trim set by train()) or "own" (a loop to each
-        lane).  `moved` is how far the matchers' and swings' errors moved
-        each lane's window from where it would settle without them.
+        lane with its skew trim set by train()), "own" (a loop to each lane)
+        or "track" (each lane keeping its own timing by follow(); its error
+        rate is the average over where its window goes).
+        `moved` is how far the matchers' and swings' errors moved each
+        lane's window from where it would settle without them.
         """
         shared = how != "own"
         clean = dict(self.none(), late=err["late"])
+        if how == "track":
+            # The window is at trim_dither codes either side of whatever code
+            # the loop is on.  The error rate is the average over where it
+            # is; the margin given is the least where it is a thousandth of
+            # the time or more.
+            dth = self.spec.trim_dither
+            codes, best, pi, gain, base = self.follow(err)
+            _, _, ref_pi, _, ref_base = self.follow(clean)
+            q, ber = np.full(self.n, np.inf), np.zeros(self.n)
+            for j in range(-dth, len(codes) + dth):
+                # Place j: of the code dth before it, late, and of the one dth after, early.
+                share = np.zeros(self.n)
+                for k in (j - dth, j + dth):
+                    if 0 <= k < len(codes):
+                        share += 0.5 * pi[:, k]
+                if share.max() < 1e-30:
+                    continue
+                q1, b1 = self.margins(err, base + (codes[0] + j) * self.trim_step, gain)
+                ber += share * b1
+                q = np.where(share >= 1e-3, np.minimum(q, q1), q)
+            lo, hi = self.spread(codes, pi)
+            z = base + (pi * codes).sum(axis=1) * self.trim_step
+            z_ref = ref_base + (ref_pi * codes).sum(axis=1) * self.trim_step
+            return dict(z=z, gain=gain, locked=np.ones(self.n, bool), q=q, ber=ber, moved=z - z_ref,
+                        code=best, lo=lo, hi=hi)
         code = self.train(err) if how == "trim" else np.zeros(self.n, int)
         ref_code = self.train(clean) if how == "trim" else code
         z, gain, ok = self.lock(err, shared, code * self.trim_step)
@@ -307,34 +539,57 @@ class Module:
         q = np.where(ok, q, -np.inf)
         ber = np.where(ok, ber, 1.0)
         z_ref, _, _ = self.lock(clean, shared, ref_code * self.trim_step)
-        return dict(z=z, gain=gain, locked=ok, q=q, ber=ber, moved=z - z_ref, code=code)
+        lo = hi = code
+        if how == "trim":
+            codes, _, pi, _, _ = self._walk(err, np.full(self.n, self.g_lock), -err["late"] * self.design.osr)
+            lo, hi = self.spread(codes, pi)
+        return dict(z=z, gain=gain, locked=ok, q=q, ber=ber, moved=z - z_ref, code=code, lo=lo, hi=hi)
 
 
 def settle(design, codes):
     """Where the loops of the module that was written out settle with its
     lanes' trims at `codes`: (lock shift in seconds, template gain, locked)."""
-    s, r, b = design.spec, design.report, design.blocks
-    k_d = b["vcdl"]["k_d"]
-    z_range = tuple((f * s.vdd - b["sync"]["vph0"]) * k_d for f in (0.12, 0.88))
-    mod = Module(design, design.levels, int(round(design.tau / design.dt)),
-                 int(round(r["lock_offset"] / design.dt)), r["gain_lock"], b["dint"]["k_int"], z_range)
-    blk = b["module"]
-    err = {key: np.array(blk[key], float) for key in ("off", "gam", "swing", "late")}
+    mod, err = _written(design)
     trim = np.asarray(codes, float) * mod.trim_step
     z, gain, ok = mod.lock(err, True, trim)
     return float((z + err["late"] * design.osr - trim)[0]) * design.dt, float(gain[0]), bool(ok.all())
 
 
-def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
+def followed(design, late=0.0):
+    """The lanes of the module that was written out keeping their own timing,
+    with the receiver's clock `late` seconds late: (first code of each lane
+    at which a step earlier is the likelier, the lowest and the highest code
+    each is on a two-hundredth of the time or more, template gain)."""
+    mod, err = _written(design)
+    codes, best, pi, gain, _ = mod.follow(err, late / design.dt)
+    lo, hi = mod.spread(codes, pi)
+    return [int(c) for c in best], [int(c) for c in lo], [int(c) for c in hi], float(gain[0])
+
+
+def _written(design):
+    """(Module, errors) of the module that was written out."""
+    s, r, b = design.spec, design.report, design.blocks
+    k_d = b["vcdl"]["k_d"]
+    z_range = tuple((f * s.vdd - b["sync"]["vph0"]) * k_d for f in (0.12, 0.88))
+    mod = Module(design, design.levels, int(round(design.tau / design.dt)),
+                 int(round(r["lock_offset"] / design.dt)), r["gain_lock"], b["dint"]["k_int"], z_range,
+                 b["tgen"].get("code0", 0.0))
+    blk = b["module"]
+    return mod, {key: np.array(blk[key], float) for key in ("off", "gam", "swing", "late")}
+
+
+def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0=0.0):
     """Report and block entries for a module of lanes and for matcher errors.
 
     z_range: how far the delay control can move the window from the design's
     lock point, (early, late) in seconds.
+    code0: codes from the middle one at which a lane that keeps its own
+    timing has its window as designed.
     Returns (report, blocks): the yield estimate with the lanes on one
     alignment and with a loop each, and the module that is written out.
     """
     s = design.spec
-    mod = Module(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range)
+    mod = Module(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0)
     osr = design.osr
     target = s.ber
 
@@ -355,7 +610,8 @@ def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
     if s.mismatch or (s.lanes > 1 and s.lane_skew > 0):
         rs = np.random.RandomState(s.mm_seed + 1000003)
         errs = [mod.draw(rs) for _ in range(s.mm_trials)]
-        for name in ("shared", "trim", "own") if mod.trim_n else ("shared", "own"):
+        names = ("shared", "trim", "own") if mod.trim_n else ("shared", "own")
+        for name in names + (("track",) if s.track else ()):
             res = [mod.run(e, name) for e in errs]
             worst = np.array([r["q"].min() for r in res])
             bad_lane = np.array([(r["ber"] > target).mean() for r in res])
@@ -369,18 +625,22 @@ def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
                 worst_q_p01=float(np.percentile(np.where(np.isfinite(worst), worst, 0.0), 1)),
                 lock_rms=float(np.sqrt(np.mean((moved / osr) ** 2))) if len(moved) else None,
                 lost_lock=float(1.0 - locked.mean()))
-            if name == "trim":
+            if name in ("trim", "track"):
                 # Lanes whose best code is the last one: the trim has run out.
                 trials[name]["at_end"] = float(np.mean(
                     [(np.abs(r["code"]) >= mod.trim_n - s.trim_dither).mean() for r in res]))
 
     # --- the module that is written out ---------------------------------------
     inst = mod.draw(np.random.RandomState(s.mm_seed)) if (s.mismatch or s.lane_skew > 0) else mod.none()
+    # Its lanes' codes are given as the likeliest; a run will find them a
+    # code or more away, within trim_lo to trim_hi.
+    inst.pop("luck", None)
     if s.lanes == 1:
         inst["late"][:] = 0.0                     # a lane alone has nothing to be skewed against
-    res = mod.run(inst, "trim" if mod.trim_n else "shared")
+    res = mod.run(inst, "track" if s.track else "trim" if mod.trim_n else "shared")
     # The shared window itself: a lane's position less its own skew and trim.
-    z_shared = float((res["z"] + inst["late"] * osr - res["code"] * mod.trim_step)[0])
+    # Lanes that keep their own timing share none.
+    z_shared = 0.0 if s.track else float((res["z"] + inst["late"] * osr - res["code"] * mod.trim_step)[0])
     block = dict(
         lanes=s.lanes,
         off=[[float(v) for v in row] for row in inst["off"]],
@@ -388,6 +648,8 @@ def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range):
         swing=[float(v) for v in inst["swing"]],
         late=[float(v) for v in inst["late"]],
         trim=[int(v) for v in res["code"]],
+        trim_lo=[int(v) for v in res["lo"]],
+        trim_hi=[int(v) for v in res["hi"]],
         lock_shift=z_shared * design.dt,
         gain_lock=float(res["gain"][0]),
         locked=bool(res["locked"].all()),

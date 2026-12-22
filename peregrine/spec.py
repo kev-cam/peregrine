@@ -130,7 +130,9 @@ class LinkSpec:
     trim_steps: int = 0              # codes either side of a lane's skew trim; 0 = no trim
     trim_step: float = 1.0 / 64.0    # UI, delay of one trim code
     trim_dither: int = 1             # codes the window is moved either way while a trim is trained
-    trim_avg: int = 32               # symbols a training step looks at before it moves the code
+    trim_avg: int = 32               # symbols a trim's detector gathers for each verdict
+    trim_votes: int = 4              # verdicts one way, over those the other, that move the code
+    track: bool = False              # the lanes' trims keep following: each lane's own timing loop
     process: str = None              # process the twins are built on; None = none yet
     vdd: float = None                # V, logic supply of the control signals
     swing: float = 0.4               # V, driver swing (0 .. swing at the driver)
@@ -165,19 +167,25 @@ class LinkSpec:
     @property
     def skew_left(self):
         """UI: how far a lane may still sit from its alignment once its skew
-        trim, if it has one, is set: half a code, or what the trim cannot reach."""
+        trim, if it has one, is set: half a code, or what the trim cannot
+        reach.  A lane whose trim keeps following (track) is never still: its
+        window goes trim_dither codes either way of a code that itself steps
+        between the two either side of where it should be."""
         if not self.trim_steps:
             return self.lane_skew
+        reach = (self.trim_steps - self.trim_dither) * self.trim_step
+        if self.track:
+            return max((self.trim_dither + 1) * self.trim_step,
+                       self.lane_skew - reach + self.trim_dither * self.trim_step)
         if not self.lane_skew:
             return 0.0
-        reach = (self.trim_steps - self.trim_dither) * self.trim_step
         return max(0.5 * self.trim_step, self.lane_skew - reach)
 
     @property
     def trim_train(self):
         """Symbols of training that take a trim from the middle to either end
         of its codes, with some over."""
-        return self.trim_avg * (self.trim_steps + 4)
+        return self.trim_avg * self.trim_votes * (self.trim_steps + 4)
 
     @property
     def trim_delay(self):
@@ -279,3 +287,7 @@ class LinkSpec:
             # The window goes late for four symbols and early for four.
             if self.trim_avg < 8 or self.trim_avg % 8:
                 raise ValueError("trim_avg must be a multiple of 8, at least 8")
+            if not 1 <= self.trim_votes <= 16:
+                raise ValueError("trim_votes must be between 1 and 16")
+        elif self.track:
+            raise ValueError("track is of a lane's skew trim: give trim_steps as well")

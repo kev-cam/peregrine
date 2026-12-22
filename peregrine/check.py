@@ -106,11 +106,17 @@ def load(ip_dir):
     return record["spec"]["name"], record, design
 
 
-def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, keep=False,
-          timeout=900.0, xskew=0.0, hold=False):
+def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, keep=False,
+          timeout=900.0, xskew=0.0, hold=False, drift=0.0):
     """Run the link testbench of an IP and compare it with the design.
 
+    symbols, settle: symbols to send, and how many of them pass before errors
+        count: 900 and 450, or for lanes that keep their own timing as many
+        as their loops need to come in from the middle code, and 450 more.
     skew: receiver clock offset from the transmitter's, seconds.
+    drift: seconds the receiver's clock period is longer than the
+        transmitter's: its clock goes later all the time.  Only lanes that
+        keep their own timing can be asked to follow that.
     xskew: the neighbouring lanes' clock offset from the transmitter's, seconds.
     hold: leave the alignment loops where they start, as in a lane whose
         alignment is set by another's; a clock offset then stays in.
@@ -129,6 +135,20 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
     if swing is not None and module:
         raise ValueError("%s is a module: its lanes' swings are set when it is generated "
                          "(--mm-swing)" % name)
+    track = bool(module and s.track)
+    if track and hold:
+        raise ValueError("%s's lanes keep their own timing: there is no shared alignment to hold" % name)
+    if drift and not track:
+        raise ValueError("%s has no lanes that keep their own timing (--track) to follow a drift" % name)
+    if track:
+        from . import lanes
+        # Each lane's loop comes in from the middle code, trim_votes verdicts
+        # a code while it is far off.
+        far = max(abs(c) for c in lanes.followed(design, skew)[0]) + 3
+        if settle is None:
+            settle = far * s.trim_votes * s.trim_avg
+    settle = 450 if settle is None else settle
+    symbols = settle + 450 if symbols is None else symbols
     vamos = find_vamos()
     if not vamos:
         raise ValueError("vamos not found: put it on PATH or set VAMOS")
@@ -158,6 +178,8 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
             cmd.append("+define+PGRIN_XSKEW_FS=%d" % int(round(xskew * 1e15)))
         if hold:
             cmd.append("+define+PGRIN_HOLD=1")
+        if track:
+            cmd.append("+define+PGRIN_DRIFT_FS=%d" % int(round(drift * 1e15)))
         # The simulator's plain raw file, in the run directory: the checks
         # read columns of it where it lies (see rawfile.py).  Its other form,
         # a store read through a file system of its own, is made whole in
@@ -186,22 +208,50 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
         if module:
             res.update(lanes=per_lane)
         lock_shift, gain_lock = (module["lock_shift"], module["gain_lock"]) if module else (0.0, 1.0)
-        if module and s.trim_steps:
+        signed = lambda v: " ".join("%+d" % x for x in v)
+        a_code = "%.1f%% of a symbol a code" % (100.0 * s.trim_delay * s.rate)
+        if track:
+            # The codes the lanes' loops were on while their bits counted,
+            # against those the engine has them wander over: at the start of
+            # the count and at its end, if the clock drifts between.
+            found = dict((int(g[0]), [int(x) - s.trim_steps for x in g[1:]]) for g in
+                         re.findall(r"^PGRIN lane=(\d+) trim=(\d+) lo=(\d+) hi=(\d+)$", out, re.M))
+            got = [found.get(i) for i in range(nl)]
+            _, f_lo, f_hi, _ = lanes.followed(design, skew + drift * (settle + 12))
+            last, l_lo, l_hi, gain_lock = lanes.followed(design, skew + drift * (symbols + 12))
+            lo, hi = [min(x) for x in zip(f_lo, l_lo)], [max(x) for x in zip(f_hi, l_hi)]
+            res.update(trim_expected=last, trim_range=(lo, hi))
+            if None in got:
+                verdict("timing", False, "the run did not give every lane's codes")
+            else:
+                res.update(trim=[g[0] for g in got], trim_lo=[g[1] for g in got], trim_hi=[g[2] for g in got])
+                # A code more either way than the engine expects, and one more
+                # behind a clock that drifts.
+                slack = 2 if drift else 1
+                top = s.trim_steps - s.trim_dither
+                ok = all(a - slack <= g[1] and g[2] <= b + slack for g, a, b in zip(got, lo, hi))
+                at_end = any(abs(g[0]) >= top for g in got)
+                verdict("timing", ok and not at_end,
+                        "the lanes' codes went over %s; the engine has them over %s (%s)%s" % (
+                            " ".join("%+d..%+d" % (g[1], g[2]) for g in got),
+                            " ".join("%+d..%+d" % (a, b) for a, b in zip(lo, hi)), a_code,
+                            "; a lane is at its last code" if at_end else ""))
+        elif module and s.trim_steps:
             # The codes the lanes' trainers found, against the engine's; the
             # loops then settle where those codes, not the engine's, put them.
             from . import lanes
             found = dict((int(a), int(c) - s.trim_steps) for a, c in
                          re.findall(r"^PGRIN lane=(\d+) trim=(\d+)$", out, re.M))
             got = [found.get(i) for i in range(nl)]
-            res.update(trim=got, trim_expected=list(module["trim"]))
+            lo, hi = module["trim_lo"], module["trim_hi"]
+            res.update(trim=got, trim_expected=list(module["trim"]), trim_range=(lo, hi))
             if None in got:
                 verdict("trims", False, "the run did not give every lane's code")
             else:
-                off = [g - w for g, w in zip(got, module["trim"])]
-                verdict("trims", max(abs(x) for x in off) <= 2,
-                        "codes %s, the engine's %s (%s of a symbol a code)" % (
-                            " ".join("%+d" % x for x in got), " ".join("%+d" % x for x in module["trim"]),
-                            "%.1f%%" % (100.0 * s.trim_delay * s.rate)))
+                # Training leaves a lane on one of the codes it wanders over.
+                verdict("trims", all(a - 1 <= g <= b + 1 for g, a, b in zip(got, lo, hi)),
+                        "codes %s; the engine has them within %s (%s)" % (
+                            signed(got), " ".join("%+d..%+d" % (a, b) for a, b in zip(lo, hi)), a_code))
                 lock_shift, gain_lock, _ = lanes.settle(design, got)
         verdict("bits", bits == nl * (symbols - settle) and errors == 0 and "PGRIN PASS" in out
                 and len(per_lane) == (nl if module else 0),
@@ -241,19 +291,20 @@ def check(ip_dir, symbols=900, settle=450, skew=0.0, swing=None, twins=None, kee
         # they moved is the result.
         k_d = b["vcdl"]["k_d"]
         tol_t, tol_a = (0.10, 0.10) if twins else (0.03, 0.02)
-        vph_all = col(vph_node)
-        vph = mean(vph_all)
-        vph_want = b["sync"]["vph0"] - (0.0 if hold else skew / k_d)
-        if module and not hold:
-            # Where this module's own errors and skews put the shared lock.
-            vph_want += lock_shift / k_d
-        wander = float(np.ptp(vph_all[last])) * k_d / ui
-        res.update(vph=vph, vph_expected=vph_want, vph_wander=wander)
-        at_limit = not (0.12 * s.vdd < vph < 0.88 * s.vdd)
-        verdict("timing", abs(vph - vph_want) <= tol_t * ui / k_d and not at_limit,
-                "vph %.4f V, design %.4f V (%+.2f%% of a symbol%s); it moves over %.2f%% of a symbol"
-                % (vph, vph_want, 100.0 * (vph - vph_want) * k_d / ui,
-                   ", at the end of its range" if at_limit else "", 100.0 * wander))
+        if not track:
+            vph_all = col(vph_node)
+            vph = mean(vph_all)
+            vph_want = b["sync"]["vph0"] - (0.0 if hold else skew / k_d)
+            if module and not hold:
+                # Where this module's own errors and skews put the shared lock.
+                vph_want += lock_shift / k_d
+            wander = float(np.ptp(vph_all[last])) * k_d / ui
+            res.update(vph=vph, vph_expected=vph_want, vph_wander=wander)
+            at_limit = not (0.12 * s.vdd < vph < 0.88 * s.vdd)
+            verdict("timing", abs(vph - vph_want) <= tol_t * ui / k_d and not at_limit,
+                    "vph %.4f V, design %.4f V (%+.2f%% of a symbol%s); it moves over %.2f%% of a symbol"
+                    % (vph, vph_want, 100.0 * (vph - vph_want) * k_d / ui,
+                       ", at the end of its range" if at_limit else "", 100.0 * wander))
         vgn = mean(col(vgn_node))
         vgn_want = b["sync"]["vgn0"] * (swing / s.swing if swing and not hold else 1.0)
         if module and not hold:

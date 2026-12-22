@@ -67,8 +67,10 @@ _INTEGERS = [
                                    "loops, e.g. 12; 0 = no trim (default 0)"),
     ("--trim-dither", "trim_dither", "codes a lane's window is moved either way while its trim is "
                                      "trained (default 1)"),
-    ("--trim-avg", "trim_avg", "symbols a training step looks at before it moves the code "
-                               "(default 32)"),
+    ("--trim-avg", "trim_avg", "symbols a trim's detector gathers for each verdict, late against "
+                               "early (default 32)"),
+    ("--trim-votes", "trim_votes", "verdicts one way, over those the other way, that move a trim's "
+                                   "code a step (default 4)"),
 ]
 
 
@@ -84,6 +86,9 @@ def _link_arguments(p):
         p.add_argument(opt, help=text)
     for opt, _, text in _INTEGERS:
         p.add_argument(opt, type=int, help=text)
+    p.add_argument("--track", action="store_true",
+                   help="each lane goes on finding its trim (--trim-steps) as long as it runs: that "
+                        "is then its timing loop, and the module has no timing loop of its own")
 
 
 def _spec(args):
@@ -96,6 +101,8 @@ def _spec(args):
         v = getattr(args, key)
         if v is not None:
             kw[key] = v
+    if args.track:
+        kw["track"] = True
     if "xtalk_db" in kw and ("xtalk_c" in kw or "xtalk_l" in kw):
         raise ValueError("give the coupling (--xtalk-c, --xtalk-l) or the crosstalk it is to "
                          "give (--xtalk-db), not both")
@@ -187,7 +194,8 @@ def cmd_check(args):
                 skew=parse_si(args.skew, "s") if args.skew else 0.0,
                 swing=parse_si(args.swing, "V") if args.swing else None,
                 twins=twins, keep=args.keep,
-                xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold)
+                xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
+                drift=parse_si(args.drift, "s") if args.drift else 0.0)
     print(format_result(res))
     return 0 if res["ok"] else 1
 
@@ -221,9 +229,14 @@ def main(argv=None):
 
     p = sub.add_parser("check", help="simulate a generated IP on vamos and compare it with its design")
     p.add_argument("dir", help="directory written by `pgrin gen`")
-    p.add_argument("--symbols", type=int, default=900, help="symbols to send (default 900)")
-    p.add_argument("--settle", type=int, default=450, help="symbols before errors count (default 450)")
+    p.add_argument("--symbols", type=int, help="symbols to send (default: 450 more than --settle)")
+    p.add_argument("--settle", type=int,
+                   help="symbols before errors count (default 450, or for lanes that keep their own "
+                        "timing as many as their loops need to come in)")
     p.add_argument("--skew", help="receiver clock offset, e.g. 3p")
+    p.add_argument("--drift", help="how much longer the receiver's clock period is than the "
+                                   "transmitter's, e.g. 3f: lanes that keep their own timing (--track) "
+                                   "must follow it")
     p.add_argument("--xskew", help="the neighbouring lanes' clock offset, e.g. 4p")
     p.add_argument("--hold", action="store_true",
                    help="leave the alignment loops where they start, as in a lane whose alignment "

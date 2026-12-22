@@ -327,7 +327,11 @@ def design_link(spec):
     r_key, f_key = ((0, 1), (1, 0)) if s.history else ((0, 1), (0, 0))
     unit = _used_templates(d, levels)
     w = d.weights
-    k_lo, k_hi = -osr // 4 - 2, osr // 4 + 2
+    # A lane that keeps its own timing compares the window a little late with
+    # a little early: by how much, in seconds.
+    t_dither = s.trim_dither * s.trim_delay if s.track else 0.0
+    reach = int(math.ceil(t_dither / dt))
+    k_lo, k_hi = -osr // 4 - 2 - reach, osr // 4 + 2 + reach
     sums = {}
     for k in range(k_lo, k_hi + 1):
         rows, _ = ev.rows(k)
@@ -352,7 +356,14 @@ def design_link(spec):
     def detectors(shift, g):
         fu, ru = edges(shift, g * (1 + eps))
         fd, rd = edges(shift, g * (1 - eps))
-        return ((fu - ru) + (fd - rd)) / 2.0, ((fu + ru) - (fd + rd)) / 2.0
+        e_g = ((fu + ru) - (fd + rd)) / 2.0
+        if s.track:
+            # Its timing detector is the matched mismatch late less early,
+            # which rises through zero where the mismatch is least.  That is
+            # not quite where the two edges' matchers read alike.
+            both = lambda sh: sum(edges(sh, g * (1 + eps))) + sum(edges(sh, g * (1 - eps)))
+            return (both(shift + t_dither) - both(shift - t_dither)) / 2.0, e_g
+        return ((fu - ru) + (fd - rd)) / 2.0, e_g
 
     shifts = np.arange(-osr // 4, osr // 4 + 1) * dt
     gains = np.linspace(0.8, 1.2, 41)
@@ -427,7 +438,18 @@ def design_link(spec):
     x = (d.tau + z - t_ctl / 2.0 - k_d * s.vdd / 2.0 - t_mid) % ui
     coarse = int(round(x / tick))
     vph0 = s.vdd / 2.0 + (x - coarse * tick) / k_d
-    b["tgen"] = dict(coarse=coarse % s.ticks, tick=tick)
+    code0 = 0.0
+    if s.track:
+        # Lanes that follow their own timing take the clock as it comes: the
+        # module has no delay control.  The coarse tick puts the window to
+        # the nearest tick and the rest is the lane's own code to find,
+        # code0 codes from the middle one.  (vph0 stays in the record: it is
+        # where a shared delay control would start, which the comparison
+        # with a module on one alignment uses.)
+        x = (d.tau + lock_shift * dt - t_mid) % ui
+        coarse = int(round(x / tick))
+        code0 = (x - coarse * tick) / s.trim_delay
+    b["tgen"] = dict(coarse=coarse % s.ticks, tick=tick, code0=code0)
     # Alignment loops: sample-and-hold of the matched mismatch, then integrate.
     tc = s.sync_tc * ui
     c_h, c_loop = 5e-15, 50e-15
@@ -450,7 +472,7 @@ def design_link(spec):
         from . import lanes
         # The delay control is kept between 0.12 and 0.88 of the supply.
         z_range = tuple((f * s.vdd - vph0) * k_d for f in (0.12, 0.88))
-        module, b["module"] = lanes.analyse(d, levels, tau_idx, lock_shift, g_lock, k_int, z_range)
+        module, b["module"] = lanes.analyse(d, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0)
         # Every lane has to meet the target, not only the one designed on.
         qmin = min([qmin] + module["nominal_q"])
         ber = max([ber] + module["nominal_ber"])
