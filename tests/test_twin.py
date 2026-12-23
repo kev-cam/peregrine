@@ -30,8 +30,8 @@ from peregrine.pdk import sg13g2
 from peregrine.spec import LinkSpec
 from peregrine import twin
 from peregrine import pattern
-from peregrine.twin import (bench, dint_sg13g2, dtree_sg13g2, ngspice, pat_sg13g2, stdcell_sg13g2, tree_layout,
-                            tree_sg13g2)
+from peregrine.twin import (bench, cmp_sg13g2, dint_sg13g2, drv_sg13g2, dtree_sg13g2, ngspice, pat_sg13g2,
+                            stdcell_sg13g2, tree_layout, tree_sg13g2)
 
 HAVE_PDK = bool(os.environ.get("PDK_ROOT")) and os.path.isdir(
     os.path.join(os.environ.get("PDK_ROOT", ""), sg13g2.PDK, "libs.tech"))
@@ -132,7 +132,7 @@ class TestTwinNetlist(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "without a process"):
             twin.build(tmp, "dint")
         with self.assertRaisesRegex(ValueError, "no twin generator"):
-            twin.build(tmp, "cmp")
+            twin.build(tmp, "sync")
 
 
 @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
@@ -1423,6 +1423,441 @@ class TestDtreeAndPatLayout(unittest.TestCase):
         self.assertTrue(m["ok"], m)
         self.assertGreater(m["bits"], 60)
         self.assertGreater(m["eye_width"], 0.38e-9)
+
+
+DRV_SIZE = dict(n_up=47, n_dn=17, rs=20.0, last_up=6.0, last_dn=7.0)
+
+
+class TestDrvTwinNetlist(unittest.TestCase):
+    """The line driver's twin as text: no simulator needed."""
+
+    def setUp(self):
+        self.net = drv_sg13g2.netlist("x", DRV_SIZE, 0.4, dialect="ngspice")
+
+    def test_ports_are_the_behavioral_block_s(self):
+        d = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9))
+        block = emit_blocks(d)["tk_drv.vams"]
+        ports = re.search(r"^module tk_drv \(([^)]*)\);", block, re.M).group(1).replace(",", " ").split()
+        self.assertEqual(re.search(r"^\.subckt (\S+) (.*)$", self.net, re.M).groups(), ("x", " ".join(ports)))
+
+    def test_the_output_stage_is_two_nmos_and_a_resistor(self):
+        # one from a supply at the swing, with its source on the output; one to ground
+        self.assertIn("vsw vsw 0 0.4", self.net)
+        self.assertIn("xup vsw gu x 0 sg13_lv_nmos w=9.4e-05 l=1.3e-07 ng=47 m=1", self.net)
+        self.assertIn("xdn x gd 0 0 sg13_lv_nmos w=3.4e-05 l=1.3e-07 ng=17 m=1", self.net)
+        self.assertIn("rs x pad 20", self.net)
+        self.assertNotIn("pmos w=9.4e-05", self.net)
+
+    def test_both_phases_have_the_same_number_of_stages(self):
+        gate = lambda name: re.search(r"^x%s (\S+) (\S+) (\S+) \S+ sg13_lv_" % name, self.net, re.M).groups()
+        # the data inverted once, then three inverters to the upper switch's gate
+        self.assertEqual(gate("i1n")[:2], ("a", "d"))
+        self.assertEqual([gate(n)[:2] for n in ("u2n", "u3n", "u4n")], [("bu", "a"), ("cu", "bu"), ("gu", "cu")])
+        # and a transmission gate that is always open and two inverters to the lower one's
+        self.assertEqual(gate("tn"), ("a", "vdd", "bd"))
+        self.assertEqual(gate("tp"), ("a", "0", "bd"))
+        self.assertEqual([gate(n)[:2] for n in ("d3n", "d4n")], [("cd", "bd"), ("gd", "cd")])
+
+    def test_each_stage_drives_a_few_times_its_own_input(self):
+        w = drv_sg13g2.stages(DRV_SIZE)
+        # a stage's input is three times its NMOS width: the last ones as the size says
+        self.assertAlmostEqual(47 * drv_sg13g2.FINGER / (3.0 * w["f_up"]), 6.0, delta=0.02)
+        self.assertAlmostEqual(17 * drv_sg13g2.FINGER / (3.0 * w["f_dn"]), 7.0, delta=0.05)
+        self.assertAlmostEqual(w["f_up"] / w["m_up"], drv_sg13g2.TAPER, delta=0.05)
+        self.assertGreaterEqual(min(w.values()), drv_sg13g2.W_LEAST)
+        # a PMOS is twice its NMOS
+        self.assertIn("xu4p gu cu vdd vdd sg13_lv_pmos w=%.6g" % (2.0 * w["f_up"]), self.net)
+
+    def test_a_corner_moves_the_supply_and_the_resistor_but_not_the_swing(self):
+        net = drv_sg13g2.netlist("x", DRV_SIZE, 0.4, dialect="ngspice", vdd=1.08, r_scale=1.1)
+        self.assertIn("vdd vdd 0 1.08", net)
+        self.assertIn("vsw vsw 0 0.4", net)
+        self.assertIn("rs x pad 22", net)
+
+    def test_license_tags_and_what_is_not_a_circuit(self):
+        self.assertIn("\n* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n", self.net)
+        self.assertTrue(self.net.startswith("* x -- transistor twin of the line driver"))
+        self.assertIn("ideal sources inside the twin", self.net)
+        self.assertIn("no protection device on the pad", self.net)
+
+    def test_the_devices_are_the_netlist_s(self):
+        devs = drv_sg13g2.devices("x", DRV_SIZE, 0.4)
+        mos = [d for d in devs if d["kind"] == "transistors"]
+        self.assertEqual(len(mos), len(re.findall(r"(?m)^x\w+ .* sg13_lv_[np]mos ", self.net)))
+        self.assertEqual(len(mos), 16)
+        res, = [d for d in devs if d["kind"] == "resistors"]
+        # 20 ohm as ten pieces of 200 side by side
+        self.assertEqual((res["cell"], res["count"]), ("rppd", 10))
+        self.assertAlmostEqual(res["params"]["R"], 200.0)
+
+    def test_the_bench_s_line_is_the_ip_s_channel(self):
+        d = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9))
+        lines = drv_sg13g2.line(d, "a", "b", "w")
+        n = d.blocks["chan"]["n"]
+        self.assertEqual(len([l for l in lines if l.startswith("lw")]), n)
+        self.assertEqual(len([l for l in lines if l.startswith("rw")]), n)       # unterminated: no more
+        self.assertIn("cwtx a 0 1e-13", lines)
+        self.assertIn("cwrx b 0 1e-13", lines)
+        ended = drv_sg13g2.line(engine.design_link(LinkSpec(name="tk", channel="organic", rate=4e9)), "a", "b", "w")
+        self.assertIn("rwterm b wvt 50", ended)
+        # the block: a control ramp, the first-order edge, the output resistance
+        block = drv_sg13g2.block(d, [0, 1, 1, 0], 1e-9, "p", "z")
+        self.assertIn("rzo zb p 40", block)
+        # the times are whole femtoseconds: sources meant to move together do, to the last digit
+        self.assertIn("pwl(0 0 1.25e-09 0 1.253906e-09 0.4 1.75e-09 0.4 1.753906e-09 0)", block[0])
+        self.assertEqual(ngspice.at(6 * 5e-10), ngspice.at(2.5e-10 + 5 * 5e-10 + 2.5e-10))
+        self.assertEqual(ngspice.at(3.0000000000000004e-09), "3e-09")
+
+    def test_the_stream_is_the_usual_sequence(self):
+        got = drv_sg13g2.stream(254)
+        self.assertEqual(got[:127], got[127:])
+        self.assertEqual(sum(got[:127]), 64)
+
+    def test_the_resistor_s_corners_are_read_from_the_pdk(self):
+        root = tempfile.mkdtemp(prefix="pgrin-pdk-")
+        self.addCleanup(shutil.rmtree, root, True)
+        models = os.path.join(root, "ihp-sg13g2", "libs.tech", "ngspice", "models")
+        os.makedirs(models)
+        with open(os.path.join(models, "cornerRES.lib"), "w") as f:
+            f.write(".LIB res_typ\n  .param rsh_rppd  = 260.0\n.ENDL res_typ\n"
+                    ".LIB res_wcs\n  .param rsh_rppd  = 286.0\n.ENDL res_wcs\n"
+                    ".LIB res_bcs\n  .param rsh_rppd  = 234.0\n.ENDL res_bcs\n")
+        got = drv_sg13g2.resistor_corners(root)
+        self.assertAlmostEqual(got["res_typ"], 1.0)
+        self.assertAlmostEqual(got["res_wcs"], 1.1)
+        self.assertAlmostEqual(got["res_bcs"], 0.9)
+
+    def test_the_link_check_takes_it_and_not_the_comparators(self):
+        self.assertEqual(twin.IN_THE_LINK, ("dint", "drv"))
+        self.assertEqual(twin.ON_A_BENCH, ("tree", "dtree", "pat", "cmp"))
+
+
+@unittest.skipUnless(HAVE_PDK and ngspice.available(), "needs PDK_ROOT, ngspice and openvaf-r")
+class TestDrvTwinOnNgspice(unittest.TestCase):
+    """The line driver sized and measured for a 4 Gb/s link: about a minute."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.ip = os.path.join(cls.tmp, "lanner")
+        cls.design = engine.design_link(LinkSpec(name="lanner", process="sg13g2", rate=4e9))
+        write_all(cls.design, cls.ip)
+        cls.said = []
+        cls.record = twin.build(cls.ip, "drv", log=cls.said.append)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_its_output_resistance_is_the_block_s(self):
+        m, s = self.record["measured"], self.design.spec
+        self.assertAlmostEqual(m["r_low"], s.r_tx, delta=0.1 * s.r_tx)
+        self.assertAlmostEqual(m["r_high"], s.r_tx, delta=0.1 * s.r_tx)
+        # the two switches are half of it between them, the resistor the rest
+        self.assertAlmostEqual(self.record["size"]["rs"], 0.5 * s.r_tx, delta=0.1 * s.r_tx)
+        self.assertGreater(self.record["size"]["n_up"], 2 * self.record["size"]["n_dn"])
+        # it reaches both levels
+        self.assertAlmostEqual(m["v_low"], 0.0, delta=0.005)
+        self.assertAlmostEqual(m["v_high"], s.swing, delta=0.005)
+
+    def test_its_line_is_the_block_s_but_for_a_delay(self):
+        m, s = self.record["measured"], self.design.spec
+        self.assertLess(m["rms"], 0.04 * s.swing, self.said)
+        self.assertTrue(50e-12 < m["delay"] < 400e-12, m["delay"])
+        # the two edges come the same time after the block's, to a few picoseconds
+        self.assertLess(abs(m["delay_rise"] - m["delay_fall"]), 15e-12)
+        self.assertTrue(0.5 * m["rise_block"] < m["rise_twin"] < 1.5 * m["rise_block"])
+        self.assertTrue(0.5 * m["rise_block"] < m["fall_twin"] < 1.5 * m["rise_block"])
+        self.assertAlmostEqual(m["low"], 0.0, delta=0.01)
+        self.assertAlmostEqual(m["high"], s.swing, delta=0.01)
+
+    def test_what_it_takes(self):
+        m, s = self.record["measured"], self.design.spec
+        # the line's own energy from the supply at the swing, the pre-driver's from the other
+        from peregrine import channel
+        line = channel.line_energy_per_bit(s) * s.rate
+        self.assertTrue(0.8 * line < m["power_swing"] < 1.5 * line, (m["power_swing"], line))
+        self.assertTrue(0.1e-3 < m["power_vdd"] < 1e-3, m["power_vdd"])
+        self.assertTrue(2e-15 < m["c_in"] < 15e-15, m["c_in"])
+        self.assertTrue(5e-15 < m["c_low"] < s.c_tx and 5e-15 < m["c_high"] < s.c_tx)
+
+    def test_the_corners_move_it(self):
+        c = self.record["measured"]["corners"]
+        self.assertEqual(sorted(c), ["fast", "slow", "typical"])
+        self.assertGreater(c["slow"]["r_high"], c["typical"]["r_high"])
+        self.assertLess(c["fast"]["r_low"], c["typical"]["r_low"])
+        self.assertGreater(c["slow"]["delay"], c["typical"]["delay"])
+        self.assertLess(c["fast"]["delay"], c["typical"]["delay"])
+
+    def test_the_twin_is_written_with_its_record(self):
+        path, sub = twin.twin_paths(self.ip, "lanner", "drv", "sg13g2")
+        with open(path) as f:
+            text = f.read()
+        self.assertIn(".subckt lanner_drv_sg13g2 d pad", text)
+        self.assertIn("SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND Apache-2.0", text)
+        self.assertIn(".model", text)
+        self.assertAlmostEqual(drv_sg13g2.delay(self.ip, "lanner"), self.record["measured"]["delay"])
+        self.assertIsNone(drv_sg13g2.delay(self.tmp, "nothing"))
+        said = drv_sg13g2.summary(self.record, self.design)
+        self.assertIn("output resistance", said)
+        self.assertIn("slow corner", said)
+        self.assertIn("once the block's is taken", said)
+
+    @unittest.skipUnless(find_vamos(), "vamos not found")
+    def test_link_works_with_the_twin(self):
+        path, sub = twin.twin_paths(self.ip, "lanner", "drv", "sg13g2")
+        late = round(self.record["measured"]["delay"] * 1e15) * 1e-15
+        res = check(self.ip, twins={"lanner_drv": (path, sub)}, late=late)
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual(res["errors"], 0)
+        self.assertEqual(res["bits"], 450)
+        self.assertLess(res["line_rms"], 0.04 * self.design.spec.swing)
+        self.assertIn("later", format_result(res))
+
+    def test_a_delay_is_for_a_lane_alone(self):
+        ip = os.path.join(self.tmp, "mod")
+        write_all(engine.design_link(LinkSpec(name="mod", process="sg13g2", rate=4e9, lanes=2)), ip)
+        with self.assertRaisesRegex(ValueError, "a lane alone"):
+            check(ip, late=1e-10)
+
+
+@unittest.skipUnless(HAVE_PDK and shutil.which("klayout"), "PDK_ROOT is not set or klayout is not on PATH")
+class TestWhatTheDriverAndTheComparatorsCover(unittest.TestCase):
+    """Their devices drawn by the PDK's cell generators: not layouts."""
+
+    def test_the_driver_is_mostly_its_two_switches(self):
+        got = drv_sg13g2.cover("x", DRV_SIZE, 0.4)
+        self.assertEqual(sorted(got["kinds"]), ["resistors", "transistors"])
+        self.assertTrue(100e-12 < got["total"] < 200e-12, got["total"])
+        by = {c["name"]: c for c in got["cells"]}
+        switches = sum(by[k]["width"] * by[k]["height"] for k in ("up", "dn")) * 1e-12
+        self.assertGreater(switches, 0.5 * got["kinds"]["transistors"])
+        self.assertEqual(by["rs"]["count"], 10)
+
+    def test_the_comparators_and_their_standard_cells(self):
+        d = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9, hold_ticks=4))
+        _, count, many = cmp_sg13g2.netlist("s", d, stdcell_sg13g2.cell_pins(), 0.02)
+        got = cmp_sg13g2.cover("s", many, count)
+        areas = stdcell_sg13g2.cell_areas()
+        self.assertAlmostEqual(got["kinds"]["cells"], sum(areas[c] * n for c, n in count.items()))
+        # twelve comparators of some 35 small transistors each
+        self.assertTrue(400e-12 < got["kinds"]["transistors"] < 1200e-12, got["kinds"]["transistors"])
+        self.assertAlmostEqual(got["total"], got["kinds"]["cells"] + got["kinds"]["transistors"])
+
+
+class TestCmpTwinNetlist(unittest.TestCase):
+    """A comparator as text: no simulator needed."""
+
+    def devices(self, text):
+        return {m.group(1): m.groups()[1:] for m in re.finditer(
+            r"(?m)^x(\w+) (\S+) (\S+) (\S+) (\S+) sg13_lv_([np])mos w=(\S+) l=(\S+)", text)}
+
+    def test_a_comparator_is_two_stages_and_a_latch(self):
+        text = cmp_sg13g2.comparator("c")
+        self.assertTrue(text.startswith(".subckt c p n ckb q vdd vss\n"))
+        d = self.devices(text)
+        self.assertEqual(len(d), 33)
+        # the inputs are PMOS under a clocked tail; the first stage's outputs are emptied to ground
+        self.assertEqual(d["1"][:3] + d["1"][4:5], ("da", "p", "tl", "p"))
+        self.assertEqual(d["2"][:3] + d["2"][4:5], ("db", "n", "tl", "p"))
+        self.assertEqual(d["t"][:3], ("tl", "ckb", "vdd"))
+        self.assertEqual((d["ea"][:3], d["eb"][:3]), (("da", "ckb", "vss"), ("db", "ckb", "vss")))
+        # they turn on the NMOS the cross-coupled inverters stand on
+        self.assertEqual((d["5"][:3], d["6"][:3]), (("xa", "da", "vss"), ("xb", "db", "vss")))
+        self.assertEqual((d["7"][:3], d["8"][:3]), (("oa", "ob", "xa"), ("ob", "oa", "xb")))
+        self.assertEqual((d["9"][:3], d["10"][:3]), (("oa", "ob", "vdd"), ("ob", "oa", "vdd")))
+        # the second stage is brought back to the supply by the comparator's own inverted clock
+        self.assertEqual((d["cp"][:2], d["cn"][:2]), (("ck", "ckb"), ("ck", "ckb")))
+        self.assertEqual({d[k][1] for k in ("11", "12", "13", "14")}, {"ck"})
+        # wells on the supply, substrate on ground
+        self.assertEqual({v[3] for v in d.values() if v[4] == "p"}, {"vdd"})
+        self.assertEqual({v[3] for v in d.values() if v[4] == "n"}, {"vss"})
+
+    def test_the_latch_is_not_on_the_second_stage_s_outputs(self):
+        d = self.devices(cmp_sg13g2.comparator("c"))
+        on = lambda node: sorted(k for k, v in d.items() if v[1] == node)
+        # each output of the second stage drives its own latch devices and one inverter: the same on both sides
+        self.assertEqual(on("oa"), sorted(["10", "8", "bap", "ban"]))
+        self.assertEqual(on("ob"), sorted(["9", "7", "bbp", "bbn"]))
+        # the latch is set and cleared from the inverters after them
+        self.assertEqual((d["sp"][:2], d["sn"][:2]), (("q", "nb"), ("q", "sa")))
+        self.assertEqual((d["tp"][:2], d["tn"][:2]), (("qb", "na"), ("qb", "sb")))
+
+    def test_an_offset_comparator_has_a_second_pair(self):
+        text = cmp_sg13g2.comparator("q", offset=True)
+        self.assertTrue(text.startswith(".subckt q p n ckb q rp rn vdd vss\n"))
+        d = self.devices(text)
+        self.assertEqual(len(d), 35)
+        self.assertEqual((d["1r"][:3], d["2r"][:3]), (("da", "rp", "tl"), ("db", "rn", "tl")))
+        self.assertEqual(d["1r"][5:], d["1"][5:])
+
+    def test_a_size_can_be_given(self):
+        d = self.devices(cmp_sg13g2.comparator("c", size=dict(w_in=2e-6)))
+        self.assertEqual(d["1"][5], "2e-06")
+        self.assertEqual(d["t"][5], "3e-06")
+
+    def test_the_strobes_tried_are_a_tick_apart_and_early(self):
+        # the clock buffers take several ticks: every strobe is sent before the integrators stop
+        d = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9, hold_ticks=4))
+        at = cmp_sg13g2.strobes(d)
+        self.assertEqual(len(at), 16)
+        self.assertLess(at[0], -d.ui)
+        self.assertLess(at[-1], 0.0)
+        self.assertAlmostEqual(at[1] - at[0], d.tick)
+
+    def test_a_row_of_good_runs(self):
+        run = lambda at, wrong=0, tags=0: dict(at=at, wrong=wrong, counted=60, tags_wrong=tags, arrive=96e-12)
+        runs = [run(-150e-12, 3), run(-135e-12), run(-120e-12), run(-105e-12), run(-90e-12, 0, 2),
+                run(-75e-12, 9), dict(at=-60e-12, failed="no result")]
+        first, last = cmp_sg13g2.span(runs)
+        self.assertAlmostEqual(first, -39e-12)
+        self.assertAlmostEqual(last, -9e-12)
+        # the bits alone go further than the bits with their tags
+        self.assertAlmostEqual(cmp_sg13g2.span(runs, tags=False)[1], 6e-12)
+        self.assertIsNone(cmp_sg13g2.span([run(0.0, 1)]))
+        self.assertFalse(cmp_sg13g2.good(dict(at=0.0, failed="x")))
+
+
+@unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
+class TestCmpTwinDecision(unittest.TestCase):
+    """The lane's decision circuit as text: the PDK's cell library is read for its pins."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pins = stdcell_sg13g2.cell_pins()
+        cls.design = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9, hold_ticks=4))
+        cls.text, cls.count, cls.many = cmp_sg13g2.netlist("tk_cmp_sg13g2", cls.design, cls.pins, 0.02)
+
+    def test_two_sets_of_three_for_each_earlier_symbol(self):
+        self.assertEqual(self.many, 12)
+        self.assertIn(".subckt tk_cmp_sg13g2 d00 d01 d10 d11 hck hckb be bo ue uo vdd vss", self.text)
+        self.assertEqual(len(re.findall(r"(?m)^xk\w+ .* tk_cmp_sg13g2_c$", self.text)), 4)
+        self.assertEqual(len(re.findall(r"(?m)^x[lh]\w+ .* tk_cmp_sg13g2_q$", self.text)), 8)
+        self.assertEqual(self.count, {"sg13g2_buf_4": 2, "sg13g2_tiehi": 1, "sg13g2_nor2b_1": 4,
+                                      "sg13g2_mux2_1": 4, "sg13g2_dfrbpq_1": 4})
+        # the file holds what it uses
+        self.assertIn(".subckt tk_cmp_sg13g2_c p n ckb q vdd vss", self.text)
+        self.assertIn(".subckt tk_cmp_sg13g2_q p n ckb q rp rn vdd vss", self.text)
+        self.assertTrue(self.text.startswith("* tk_cmp_sg13g2 -- the comparators of a lane"))
+        self.assertIn("SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n", self.text)
+
+    def test_a_set_decides_on_one_phase_and_is_taken_on_the_other(self):
+        t = self.text
+        # even symbols: comparators on cb (hckb buffered), their flip-flops on ca (hck buffered)
+        self.assertIn("xke0 d00 d01 cb ce0 vdd vss tk_cmp_sg13g2_c", t)
+        self.assertIn("xko1 d10 d11 ca co1 vdd vss tk_cmp_sg13g2_c", t)
+        ff = {m.group(1): m.group(2) for m in re.finditer(r"(?m)^xf(\w+) (\S+) .* sg13g2_dfrbpq_1$", t)}
+        order = self.pins["sg13g2_dfrbpq_1"]
+        clk = lambda name: re.search(r"(?m)^xf%s (.*) sg13g2_dfrbpq_1$" % name, t).group(1).split()[order.index("CLK")]
+        self.assertEqual((clk("be"), clk("ue"), clk("bo"), clk("uo")), ("ca", "ca", "cb", "cb"))
+        self.assertEqual(sorted(ff), ["be", "bo", "ue", "uo"])
+
+    def test_a_set_s_bit_is_picked_by_the_other_set_s(self):
+        order = self.pins["sg13g2_mux2_1"]
+        pin = lambda name, p: re.search(r"(?m)^x%s (.*) sg13g2_mux2_1$" % name, self.text).group(1).split()[order.index(p)]
+        self.assertEqual([pin("mbe", p) for p in ("A0", "A1", "S")], ["ce0", "ce1", "bo"])
+        self.assertEqual([pin("mbo", p) for p in ("A0", "A1", "S")], ["co0", "co1", "be"])
+        self.assertEqual([pin("mue", p) for p in ("A0", "A1", "S")], ["te0", "te1", "bo"])
+
+    def test_a_decision_is_tagged_between_the_two_offset_comparators(self):
+        # low: above minus the reference; high: above plus it
+        self.assertIn("xle0 d00 d01 cb le0 rq vss vdd vss tk_cmp_sg13g2_q", self.text)
+        self.assertIn("xhe0 d00 d01 cb he0 vss rq vdd vss tk_cmp_sg13g2_q", self.text)
+        self.assertIn("vq rq vss 0.02", self.text)
+        order = self.pins["sg13g2_nor2b_1"]
+        got = re.search(r"(?m)^xte0 (.*) sg13g2_nor2b_1$", self.text).group(1).split()
+        self.assertEqual((got[order.index("A")], got[order.index("B_N")], got[order.index("Y")]), ("he0", "le0", "te0"))
+
+    def test_without_a_history_there_is_nothing_to_pick(self):
+        d = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9, history=0, hold_ticks=4))
+        text, count, many = cmp_sg13g2.netlist("s", d, self.pins, 0.02)
+        self.assertEqual(many, 6)
+        self.assertNotIn("sg13g2_mux2_1", count)
+        self.assertIn(".subckt s d00 d01 hck hckb be bo ue uo vdd vss", text)
+
+    def test_the_transistors_counted_are_the_comparators(self):
+        devs = cmp_sg13g2.devices("s", 12)
+        self.assertEqual(sum(d["count"] for d in devs), 4 * 33 + 8 * 35)
+
+    def test_the_link_check_does_not_take_it(self):
+        from peregrine import cli
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        write_all(self.design, tmp)
+        import contextlib, io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["check", tmp, "--twin", "cmp"]), 2)
+        self.assertIn("clocked", err.getvalue())
+
+
+@unittest.skipUnless(HAVE_PDK and ngspice.available(), "needs PDK_ROOT, ngspice and openvaf-r")
+class TestCmpTwinOnNgspice(unittest.TestCase):
+    """A comparator on its own, and the decision path of a lane for one strobe
+    position, with the PDK's models: three or four minutes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.ip = os.path.join(cls.tmp, "saker")
+        cls.design = engine.design_link(LinkSpec(name="saker", process="sg13g2", rate=4e9, hold_ticks=4))
+        write_all(cls.design, cls.ip)
+        cls.twins = os.path.join(cls.ip, "twins")
+        os.makedirs(cls.twins)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_it_decides_either_way_after_either_verdict(self):
+        seq = [0.05, -0.05, -0.05, 0.05, 0.05, -0.015, 0.015]
+        got = cmp_sg13g2.simulate_one(self.design, self.twins, seq)
+        self.assertEqual(got["q"], [1, 0, 0, 1, 1, 0, 1])
+        # within its half of the clock, and the first stage well before that
+        self.assertTrue(50e-12 < got["delay"][1] < self.design.ui, got["delay"])
+        self.assertTrue(10e-12 < got["t_first"][1] < 80e-12, got["t_first"])
+        self.assertTrue(1.0 < got["gain"][1] < 4.0, got["gain"])
+        self.assertTrue(50e-6 < got["power"] < 400e-6, got["power"])
+
+    def test_an_offset_comparator_s_threshold_is_about_its_reference(self):
+        got = cmp_sg13g2.threshold(self.design, self.twins, 0.025)
+        self.assertAlmostEqual(got, 0.025, delta=0.01)
+        # and a plain one's is at nothing
+        self.assertAlmostEqual(cmp_sg13g2.threshold(self.design, self.twins, 0.0, offset=False, span=0.04), 0.0,
+                               delta=0.004)
+
+    def test_an_input_is_a_femtofarad_or_so(self):
+        c = cmp_sg13g2.input_capacitance(self.design, self.twins)
+        self.assertTrue(0.2e-15 < c < 3e-15, c)
+
+    def test_a_draw_of_the_transistors_errors_moves_the_threshold(self):
+        got = [cmp_sg13g2.threshold(self.design, self.twins, 0.0, seed=k, offset=False, span=0.12, steps=25)
+               for k in (11, 12, 13)]
+        self.assertTrue(all(g is not None for g in got), got)
+        self.assertGreater(max(got) - min(got), 2e-3)
+
+    def test_the_lane_decides_its_bits(self):
+        # an integrator's twin of about the size this link's comes out at, without the run that sizes it
+        with open(os.path.join(self.twins, "saker_dint_sg13g2.json"), "w") as f:
+            json.dump(dict(size=dict(units=1, c_int=11.5e-15, w_rst=5.6e-6)), f)
+        pins = stdcell_sg13g2.cell_pins()
+        text, _, many = cmp_sg13g2.netlist("saker_cmp_sg13g2", self.design, pins, 0.03)
+        lane = cmp_sg13g2.Lane(self.design, self.ip, "saker", bits=40, c_load=3.6e-15)
+        self.assertAlmostEqual(lane.c_int, 7.9e-15)
+        run = lane.run("saker_cmp_sg13g2", text, -7 * self.design.tick, self.twins)
+        self.assertEqual((run["wrong"], run["counted"]), (0, 28), run)
+        self.assertEqual(run["tags_wrong"], 0, run)
+        # the clock buffers take their time; a right template and a wrong one are tens of millivolts apart
+        self.assertTrue(40e-12 < run["arrive"] < 200e-12, run["arrive"])
+        self.assertGreater(run["margin"], 0.03)
+        self.assertTrue(1e-3 < run["power"] < 5e-3, run["power"])
+        self.assertTrue(cmp_sg13g2.good(run))
+
+    def test_the_lane_takes_the_integrator_s_twin(self):
+        other = os.path.join(self.tmp, "none")
+        os.makedirs(os.path.join(other, "twins"))
+        with self.assertRaisesRegex(ValueError, "integrator's twin"):
+            cmp_sg13g2.Lane(self.design, other, "saker")
 
 
 if __name__ == "__main__":

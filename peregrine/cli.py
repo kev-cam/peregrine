@@ -248,14 +248,16 @@ def cmd_swing(args):
 def cmd_check(args):
     from .check import check, format_result
     from .check import load
-    from .twin import twin_paths, IN_THE_LINK, STANDARD_CELLS
-    twins = {}
+    from .twin import twin_paths, IN_THE_LINK, ON_A_BENCH
+    twins, late = {}, 0.0
     for t in args.twin or []:
-        if t in STANDARD_CELLS:
-            print("pgrin: the %s's twin is standard cells, run on its own bench by `pgrin twin %s %s`: "
+        if t in ON_A_BENCH:
+            print("pgrin: the %s, run on %s own bench by `pgrin twin %s %s`: "
                   "the link check does not take it; --twin takes %s" % (
-                      {"tree": "tree", "dtree": "deserializer tree", "pat": "pattern generator"}[t], args.dir, t,
-                      ", ".join(IN_THE_LINK)),
+                      {"tree": "tree's twin is standard cells", "dtree": "deserializer tree's twin is standard cells",
+                       "pat": "pattern generator's twin is standard cells",
+                       "cmp": "comparators' twin is clocked and gives its bits two symbols late"}[t],
+                      "their" if t == "cmp" else "its", args.dir, t, ", ".join(IN_THE_LINK)),
                   file=sys.stderr)
             return 2
         if "=" not in t:
@@ -267,6 +269,11 @@ def cmd_check(args):
                       % (t, os.path.join(args.dir, "twins"), args.dir, t), file=sys.stderr)
                 return 2
             twins["%s_%s" % (name, t)] = (path, subckt)
+            if t == "drv":
+                # The twin's line comes later than the block's: the receiver's
+                # clock goes with it, a whole number of femtoseconds.
+                from .twin import generator
+                late = round((generator(t, design.spec.process).delay(args.dir, name) or 0.0) * 1e15) * 1e-15
             continue
         try:
             block, rest = t.split("=", 1)
@@ -281,7 +288,7 @@ def cmd_check(args):
                 twins=twins, keep=args.keep,
                 xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
                 drift=parse_si(args.drift, "s") if args.drift else 0.0,
-                noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern)
+                noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern, late=late)
     print(format_result(res))
     return 0 if res["ok"] else 1
 
@@ -341,15 +348,17 @@ def main(argv=None):
                    help="send the IP's own test pattern (an IP generated with --pattern) in place of the "
                         "testbench's words, and check the bits as that")
     p.add_argument("--twin", action="append", metavar="BLOCK",
-                   help="simulate a block as its twin: a short name (dint) for the twin "
-                        "`pgrin twin` wrote, or MODULE=FILE:SUBCKT for any SPICE subckt (may repeat)")
+                   help="simulate a block as its twin: a short name (dint, drv) for the twin "
+                        "`pgrin twin` wrote, or MODULE=FILE:SUBCKT for any SPICE subckt (may repeat).  "
+                        "With the driver's twin the receiver's clock is moved by the delay measured for it")
     p.add_argument("--keep", action="store_true", help="keep the run directory")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("twin", help="build the transistor twin of a block of a generated IP")
     p.add_argument("dir", help="directory written by `pgrin gen --process ...`")
-    p.add_argument("block", choices=["dint", "tree", "dtree", "pat"],
-                   help="the block: dint = difference integrator; and, as the process's standard cells: "
+    p.add_argument("block", choices=["dint", "drv", "cmp", "tree", "dtree", "pat"],
+                   help="the block: dint = difference integrator, drv = line driver, cmp = the comparators of a "
+                        "lane and the selection after them; and, as the process's standard cells: "
                         "tree = the serializer's multiplexer tree (--ser tree), dtree = the deserializer's "
                         "tree (--des tree), pat = the pattern generator with the serializer's tree it "
                         "sends through (--pattern, --ser tree)")

@@ -109,7 +109,7 @@ def load(ip_dir):
 
 
 def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, keep=False,
-          timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False):
+          timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False, late=0.0):
     """Run the link testbench of an IP and compare it with the design.
 
     symbols, settle: symbols to send, and how many of them pass before errors
@@ -134,6 +134,10 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
     twins: {block: (spice file, subckt)}: simulate a block as that subckt.
     pattern: the words are the IP's own test pattern's (--pattern) and not
         the testbench's: a lane alone has that in its testbench.
+    late: seconds the line comes later than the behavioral driver's would,
+        as a driver's twin makes it.  The receiver's clock is given the same
+        delay, as finding the window would give it, and the line is compared
+        with the engine's that much later.  A lane alone only.
     timeout: seconds of wall-clock time the simulation may take.
     Returns a dict; res["ok"] is the verdict.
     """
@@ -152,6 +156,8 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
     if pattern and module:
         raise ValueError("%s is a module: its testbench gives each lane a stream of its own, and does not "
                          "use the pattern generator" % name)
+    if late and module:
+        raise ValueError("%s is a module: a driver's delay is taken up for a lane alone" % name)
     track = bool(module and s.track)
     if track and hold:
         raise ValueError("%s's lanes keep their own timing: there is no shared alignment to hold" % name)
@@ -214,7 +220,7 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
             _edit(cells, r"\A([^\n]*\n)", '\\1.include "%s"\n' % os.path.abspath(path))
         cmd = [os.path.join(hdir, "run.sh"), "+define+PGRIN_NSYM=%d" % symbols,
                "+define+PGRIN_SETTLE=%d" % settle,
-               "+define+PGRIN_SKEW_FS=%d" % int(round(skew * 1e15))]
+               "+define+PGRIN_SKEW_FS=%d" % int(round((skew + late) * 1e15))]
         if design.xpulses and not module:
             cmd.append("+define+PGRIN_XSKEW_FS=%d" % int(round(xskew * 1e15)))
         if hold:
@@ -412,13 +418,17 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                 xt = sum(fftconvolve(xup, x)[:len(up)] for x in design.xpulses)
                 model = model + np.interp(tt - xskew, tt, xt, left=0.0)
                 res.update(xtalk_rms=float(np.sqrt(np.mean(xt[tt > (30 + lat) * ui] ** 2))))
-            got = np.interp(half + tt, t, col("chan_b"))
-            skip = tt > (30 + lat) * ui
+            got = np.interp(half + late + tt, t, col("chan_b"))
+            skip = (tt > (30 + lat) * ui) & (half + late + tt < t[-1])
             rms = float(np.sqrt(np.mean((got[skip] - model[skip]) ** 2)))
             res.update(line_rms=rms)
-            verdict("line", rms <= 0.02 * s.swing,
-                    "rms difference from the engine's waveform %s (%.2f%% of the swing)%s"
+            # A driver of transistors does not make the block's edge: its
+            # line may be further from the engine's than a block's.
+            own_driver = (name + "_drv") in (twins or {})
+            verdict("line", rms <= (0.05 if own_driver else 0.02) * s.swing,
+                    "rms difference from the engine's waveform %s (%.2f%% of the swing)%s%s"
                     % (eng(rms, "V"), 100.0 * rms / s.swing,
+                       ", taken %s later" % eng(late, "s") if late else "",
                        "; the neighbours' crosstalk in it is %s rms" % eng(res["xtalk_rms"], "V")
                        if "xtalk_rms" in res else ""))
         res["ok"] = all(ok for _, ok, _ in res["checks"])

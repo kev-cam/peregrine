@@ -104,7 +104,10 @@ class Cards:
     card is therefore made for each (device, w, l, fingers) that is asked for.
     """
 
-    def __init__(self, root=None, corner="mos_tt"):
+    def __init__(self, root=None, corner="mos_tt", tag=""):
+        # tag: put before every card's name.  Two twins in one simulation
+        # each bring their cards, and a simulator takes a name once.
+        self.tag = tag
         self.root = pdk_root(root)
         # The ngspice files are the PDK's reference.  (Its Xyce files give the
         # same numbers plus the gate and bulk resistances of the RF model.)
@@ -147,7 +150,7 @@ class Cards:
     def name(self, card, w, l, ng=1):
         """The card for this geometry; it is made if it is new."""
         tag = lambda x: ("%.4g" % (x * 1e6)).replace(".", "p")
-        name = "%s_w%su_l%su_ng%d" % (card, tag(w), tag(l), ng)
+        name = "%s%s_w%su_l%su_ng%d" % (self.tag, card, tag(w), tag(l), ng)
         if name not in self._cards:
             self._cards[name] = self.params(card, w, l, ng)
         return name

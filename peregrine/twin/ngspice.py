@@ -9,6 +9,7 @@ pgrin worked out from those files.
 """
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -44,6 +45,13 @@ def compile_models(cache_dir, pdk_root=None):
                 raise ValueError("openvaf-r could not compile %s.va:\n%s" % (stem, run.stdout[-800:]))
         out.append(osdi)
     return out
+
+
+def at(t):
+    """A time as a deck has it: a whole number of femtoseconds.  Two sources
+    meant to move at one instant then do, to the last digit; a simulator
+    that finds them a rounding error apart gives up on the time step."""
+    return "%.12g" % (round(t * 1e15) * 1e-15)
 
 
 def _threads():
@@ -152,6 +160,79 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None
         if data.ndim != 2 or len(data) < 10 or data[-1, 0] < 0.99 * tstop:
             raise ValueError("ngspice stopped at %s of %g s" % (data[-1, 0] if data.ndim == 2 else "?", tstop))
         return data[:, 0], [data[:, 2 * i + 1] for i in range(len(signals))]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def batch(netlist, control, cache_dir, pdk_root=None, corner="mos_tt", temp=None, timeout=None, seed=None,
+          threads=1, save=None):
+    """Run ngspice commands on `netlist` at a corner of the PDK's library.
+
+    control: the commands, analyses and `wrdata NAME.txt ...` lines among
+    them.  Returns {NAME: the table that wrdata wrote}: a time, sweep or
+    frequency column before each vector's own (two for a complex one).
+    corner: a section of the PDK's cornerMOSlv.lib; those named *_mismatch
+    give every transistor an error of its own, drawn from `seed`.
+    threads: how many ngspice evaluates devices with, unless
+    $PGRIN_NGSPICE_THREADS says: one suits a circuit of a few dozen
+    transistors, and several such runs at once.  save: the signals to
+    keep (all of them, if not given: a long run of a large circuit is then
+    hundreds of megabytes in memory).
+    """
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("PGRIN_NGSPICE_TIMEOUT", "") or 10800.0)
+        except ValueError:
+            timeout = 10800.0
+    models = compile_models(cache_dir, pdk_root)
+    lib = os.path.join(sg13g2.pdk_root(pdk_root), sg13g2.PDK, "libs.tech", "ngspice", "models")
+    work = tempfile.mkdtemp(prefix="pgrin-ngspice-")
+    try:
+        with open(os.path.join(work, ".spiceinit"), "w") as f:
+            f.write("setcs sourcepath = ( $sourcepath %s )\n" % lib)
+        with open(os.path.join(work, "deck.cir"), "w") as f:
+            f.write("* pgrin: a twin on ngspice with the PDK's library\n"
+                    ".lib cornerMOSlv.lib %s\n.temp %g\n%s\n%s.end\n"
+                    % (corner, sg13g2.TEMP if temp is None else temp, netlist,
+                       ".save %s\n" % " ".join(save) if save else ""))
+        with open(os.path.join(work, "run.sp"), "w") as f:
+            f.write("* run\n.control\n%s%s%s\nsource deck.cir\n%s\nquit\n.endc\n.end\n"
+                    % (_threads() or "set num_threads=%d\n" % threads,
+                       "set rndseed=%d\n" % seed if seed is not None else "",
+                       "\n".join("osdi " + m for m in models), control.strip("\n")))
+        proc = subprocess.Popen(["ngspice", "-b", "run.sp"], cwd=work, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True, start_new_session=True)
+        try:
+            log, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise ValueError("ngspice gave no result after %g s" % timeout)
+        out, stop = {}, None
+        for line in control.splitlines():
+            word = line.split()
+            if not word:
+                continue
+            if word[0] in ("tran", "dc", "ac", "noise", "op"):
+                # a transient is to run to its end: ngspice writes what it
+                # has of one it gave up on
+                stop = float(word[2]) if word[0] == "tran" and len(word) > 2 else None
+            if word[0] != "wrdata" or len(word) < 2 or not word[1].endswith(".txt"):
+                continue
+            name = word[1][:-4]
+            path = os.path.join(work, name + ".txt")
+            if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                tail = "\n".join(l[:200] for l in log.strip().splitlines()[-12:])
+                raise ValueError("ngspice wrote no %s:\n%s" % (name, tail))
+            data = np.loadtxt(path, ndmin=2)
+            if not np.all(np.isfinite(data)):
+                raise ValueError("ngspice's %s cannot be read" % name)
+            if stop is not None and data[-1, 0] < 0.999 * stop:
+                why = [l for l in log.splitlines() if "Timestep too small" in l or "aborted" in l]
+                raise ValueError("ngspice stopped at %g s of %g%s" % (data[-1, 0], stop,
+                                                                     ": " + why[0].strip()[:160] if why else ""))
+            out[name] = data
+        return out
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
