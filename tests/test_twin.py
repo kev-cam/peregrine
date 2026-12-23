@@ -1831,10 +1831,12 @@ class TestCmpTwinOnNgspice(unittest.TestCase):
         self.assertTrue(0.2e-15 < c < 3e-15, c)
 
     def test_a_draw_of_the_transistors_errors_moves_the_threshold(self):
-        got = [cmp_sg13g2.threshold(self.design, self.twins, 0.0, seed=k, offset=False, span=0.12, steps=25)
-               for k in (11, 12, 13)]
+        got = [cmp_sg13g2.threshold(self.design, self.twins, 0.0, seed=k, offset=False, span=0.16, steps=33)
+               for k in (11, 12, 13, 11)]
         self.assertTrue(all(g is not None for g in got), got)
         self.assertGreater(max(got) - min(got), 2e-3)
+        # and a seed draws the same comparator again
+        self.assertEqual(got[0], got[3])
 
     def test_the_lane_decides_its_bits(self):
         # an integrator's twin of about the size this link's comes out at, without the run that sizes it

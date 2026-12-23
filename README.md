@@ -666,7 +666,7 @@ at sixteen positions a tick apart. For a 4 Gb/s link (2 mm interposer,
 | fast corner | 2.5 mV and more; 133 ps for 100 mV |
 | threshold of an offset comparator | 25.2 mV for a reference of 24.6 mV (the block: 24.6 mV); 23.5 mV and 25.6 mV with the inputs 30 mV lower and higher; 44.4 mV slow, 23.5 mV fast |
 | an input, while the comparator waits | 1.0 fF on an integrator's output: 5.9 fF for the six on each |
-| offset, 48 comparators drawn from the PDK's mismatch models | 19 mV rms, the largest 46 mV |
+| offset, 48 comparators drawn from the PDK's mismatch models | 21 mV rms, the largest 46 mV |
 | its own noise at its input | about 1.4 mV, worked out from the first stage's gain and its 7.4 fF outputs: not simulated |
 | in the lane: bits and tags, 60 symbols a run | all right with the clock at the comparators anywhere from 108 ps before the integrators stop to 18 ps after; the bits alone to 49 ps after |
 | the same with the reference at twice the difference | 60 of 60 decisions tagged, as they should be, and no bit wrong |
@@ -714,9 +714,10 @@ What it showed:
   comparators take 96 ps, more than a third of a symbol and more than
   the hold. The strobe has to be given that much ahead; what gives it (the
   timing generator) is not built.
-- **The offsets are too large as they are.** 19 mV rms, against the 63 mV
-  between a right template and a wrong one: one comparator in ten is off
-  by more than half of that. Drawn alone, the input pair's errors give
+- **The offsets are too large as they are.** 21 mV rms over these 48 draws
+  (two other sets of 48 gave 17 and 19), against the 63 mV between a right
+  template and a wrong one: one comparator in eight is off by more than
+  half of that. Drawn alone, the input pair's errors give
   14 mV of it and the second stage's two pairs of NMOS 8 and 6 mV. Wider
   inputs load the integrators, whose whole capacitance is 21 fF; the usual
   answer is a trim on each comparator, for which the second pair is the

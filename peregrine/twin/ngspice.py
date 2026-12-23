@@ -198,7 +198,9 @@ def batch(netlist, control, cache_dir, pdk_root=None, corner="mos_tt", temp=None
         with open(os.path.join(work, "run.sp"), "w") as f:
             f.write("* run\n.control\n%s%s%s\nsource deck.cir\n%s\nquit\n.endc\n.end\n"
                     % (_threads() or "set num_threads=%d\n" % threads,
-                       "set rndseed=%d\n" % seed if seed is not None else "",
+                       # the command, not the variable rndseed: with the variable
+                       # two runs of one seed draw differently
+                       "setseed %d\n" % seed if seed is not None else "",
                        "\n".join("osdi " + m for m in models), control.strip("\n")))
         proc = subprocess.Popen(["ngspice", "-b", "run.sp"], cwd=work, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, universal_newlines=True, start_new_session=True)
