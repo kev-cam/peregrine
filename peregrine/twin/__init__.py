@@ -6,8 +6,8 @@
 A twin is a SPICE subckt with the ports of the block it stands in for, built
 from a process's devices and sized by simulation to do what the block's
 parameters say.  `pgrin check --twin` then runs the link with it.  The twin
-of a digital block (the serializer's tree) is the process's standard cells,
-and is run on a bench of its own.
+of a digital block (the serializer's tree, the deserializer's, the pattern
+generator) is the process's standard cells, and is run on a bench of its own.
 """
 
 import os
@@ -16,12 +16,15 @@ from ..check import load
 
 # block suffix -> {process: module}
 def _registry():
-    from . import dint_sg13g2, tree_sg13g2
-    return {"dint": {"sg13g2": dint_sg13g2}, "tree": {"sg13g2": tree_sg13g2}}
+    from . import dint_sg13g2, dtree_sg13g2, pat_sg13g2, tree_sg13g2
+    return {"dint": {"sg13g2": dint_sg13g2}, "tree": {"sg13g2": tree_sg13g2},
+            "dtree": {"sg13g2": dtree_sg13g2}, "pat": {"sg13g2": pat_sg13g2}}
 
 
 # The twins the link check can take in a block's place.
 IN_THE_LINK = ("dint",)
+# The twins that are standard cells: they can be laid out, and written without being run.
+STANDARD_CELLS = ("tree", "dtree", "pat")
 
 
 def generator(block, process):
@@ -38,9 +41,9 @@ def twin_paths(ip_dir, name, block, process):
 def build(ip_dir, block, pdk_root=None, log=print, layout=False, run=True):
     """Size, write and characterize the twin of one block of an IP.
 
-    layout: for the serializer's tree, also place and route it and extract
-    the circuit from the layout.  run: False writes that twin without
-    running it.
+    layout: for a twin of standard cells, also place and route it and
+    extract the circuit from the layout.  run: False writes such a twin
+    without running it.
 
     Returns the twin's record (also written beside it as JSON).
     """
@@ -55,7 +58,7 @@ def build(ip_dir, block, pdk_root=None, log=print, layout=False, run=True):
     if process not in reg[block]:
         raise ValueError("no %s twin on process %r" % (block, process))
     if layout or not run:
-        if block != "tree":
-            raise ValueError("--layout and --no-run are for the serializer's tree")
+        if block not in STANDARD_CELLS:
+            raise ValueError("--layout and --no-run are for the twins of standard cells: %s" % ", ".join(STANDARD_CELLS))
         return reg[block][process].build(ip_dir, name, design, pdk_root=pdk_root, log=log, layout=layout, run=run)
     return reg[block][process].build(ip_dir, name, design, pdk_root=pdk_root, log=log)

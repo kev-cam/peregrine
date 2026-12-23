@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from peregrine import engine
 from peregrine.cli import main
 from peregrine.emit import write_all
-from peregrine.emit.vams import emit_blocks, matcher_names, ser_latency
+from peregrine import pattern
+from peregrine.emit.vams import des_latency, emit_blocks, matcher_names, ser_latency
 from peregrine.spec import LinkSpec
 
 
@@ -1193,6 +1194,443 @@ class TestTreeLogic(unittest.TestCase):
         _, _, tclk = self.streams(8, n=400)
         rises = [i for i in range(1, len(tclk)) if tclk[i - 1] == "0" and tclk[i] == "1"]
         self.assertEqual(set(b - a for a, b in zip(rises, rises[1:])), {8})
+
+
+class TestEmitDesTree(unittest.TestCase):
+    """The deserializer as a tree of 1:2 cells (--des tree)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.design = engine.design_link(LinkSpec(name="saker", word=8, des="tree"))
+        cls.texts = emit_blocks(cls.design)
+        write_all(cls.design, cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_the_tree_is_a_block_of_its_own(self):
+        tree = self.texts["saker_dtree.v"]
+        self.assertIn("module saker_dtree (clk, d, wclk, w);", tree)
+        # Three stages for a word of eight: two divided clocks, each on the falling edge of the one before.
+        self.assertIn("always @(negedge clk) c2 <= ~c2;", tree)
+        self.assertIn("always @(negedge c2) c3 <= ~c3;", tree)
+        self.assertNotIn("c4", tree)
+        # A cell: a latch open while its clock is high, and two flip-flops on its rising edge.
+        self.assertIn("always @(clk or d) if (clk) m1 <= d;", tree)
+        self.assertIn("always @(posedge clk) begin o1 <= m1; e1 <= d; end", tree)
+        self.assertIn("always @(posedge c3) begin o3 <= m3; e3 <= s2; end", tree)
+        self.assertIn("assign wclk = c3;", tree)
+        self.assertIn("assign w = s3;", tree)
+        self.assertIn("The word is given 10 bits after the edge that took its\n// first bit.", tree)
+
+    def test_the_decision_block_sends_its_bits_and_their_tags_through_a_tree_each(self):
+        des = self.texts["saker_des.v"]
+        self.assertIn("saker_dtree u_data (.clk(hck), .d(bitv), .wclk(rvalid), .w(rdata));", des)
+        self.assertIn("saker_dtree u_dub  (.clk(hck), .d(dub), .wclk(dvalid), .w(rdub));", des)
+        # Its clock: half the bit rate, an edge half a symbol (31.25 ps at 16 Gb/s) after each decision.
+        self.assertIn("parameter integer THALF = 31250;", des)
+        self.assertIn("always @(posedge smp) #(THALF) hck = ~hck;", des)
+        # The shift register is gone, and the ports are the ones it had.
+        self.assertNotIn("sr = {b, sr[7:1]};", des)
+        self.assertNotIn("integer n = 0;", des)
+        self.assertIn("module saker_des (smp, rst, c, ql, qh, sync_en, bitv, dub, rdata, rdub, rvalid,", des)
+        self.assertIn("take\n// them on its falling edge.", des)
+
+    def test_without_the_option_nothing_changes(self):
+        texts = emit_blocks(engine.design_link(LinkSpec(name="saker", word=8)))
+        self.assertNotIn("saker_dtree.v", texts)
+        self.assertIn("sr = {b, sr[7:1]};", texts["saker_des.v"])
+        self.assertIn("rdata <= sr; rdub <= sd; rvalid <= 1'b1; n = 0;", texts["saker_des.v"])
+        self.assertNotIn("nwerr", texts["saker_tb.vams"])
+
+    def test_a_word_of_two_bits_has_one_stage_and_the_clock_for_word_clock(self):
+        tree = emit_blocks(engine.design_link(LinkSpec(name="saker", word=2, des="tree")))["saker_dtree.v"]
+        self.assertIn("assign wclk = clk;", tree)
+        self.assertIn("assign w = s1;", tree)
+        self.assertNotIn("c2", tree)
+
+    def test_the_word_must_be_a_power_of_two(self):
+        with self.assertRaisesRegex(ValueError, "tree deserializer gives words of 2, 4, 8, 16"):
+            LinkSpec(word=12, des="tree").resolved().validate()
+        with self.assertRaisesRegex(ValueError, "des is shift or tree"):
+            LinkSpec(des="demux").resolved().validate()
+        LinkSpec(word=12).resolved().validate()
+
+    def test_the_testbench_checks_the_words_as_well(self):
+        tb = self.texts["saker_tb.vams"]
+        self.assertIn("always @(negedge rvalid) if (init === 1'b0 && seen > `PGRIN_SETTLE) begin", tb)
+        self.assertIn("if (wseen >= 7 && rdata[j] !== (wchk[6] ^ wchk[5])) nwerr = nwerr + 1;", tb)
+        self.assertIn('$display("PGRIN words=%0d worderrors=%0d", nwords, nwerr);', tb)
+        self.assertIn("3 * nones < 2 * nbits && nwerr == 0 && nwords > 0)", tb)
+
+    def test_the_lanes_of_a_module_have_it_too(self):
+        texts = emit_blocks(engine.design_link(LinkSpec(name="saker", word=8, des="tree", lanes=3, mm_offset=2e-3)))
+        self.assertIn("saker_dtree.v", texts)
+        self.assertIn("saker_dtree u_data (.clk(hck), .d(bitv), .wclk(rvalid), .w(rdata));", texts["saker_des.v"])
+        self.assertIn("saker_des u_des", texts["saker_lane.vams"])
+
+    def test_the_report_and_the_summary_say_what_it_is(self):
+        from peregrine.emit.report import report_text
+        self.assertIn("| Deserializer | A tree of 1:2 cells, 3 stages for words of 8 bits, on a clock of "
+                      "8 GHz (half the bit rate); the word comes with a word clock |", report_text(self.design))
+        self.assertNotIn("| Deserializer |", report_text(engine.design_link(LinkSpec(name="saker", word=8))))
+
+    def test_cli_takes_the_deserializer(self):
+        out = os.path.join(self.tmp, "cli")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(main(["gen", "--name", "saker", "--word", "8", "--des", "tree", "-o", out]), 0)
+        self.assertIn("deserializer      a tree of 1:2 cells, 3 stages", said.getvalue())
+        self.assertTrue(os.path.isfile(os.path.join(out, "vams", "saker_dtree.v")))
+        with open(os.path.join(out, "saker.json")) as f:
+            self.assertEqual(json.load(f)["spec"]["des"], "tree")
+
+    def test_the_link_check_does_not_take_its_twin(self):
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(main(["check", self.tmp, "--twin", "dtree"]), 2)
+        self.assertIn("the deserializer tree's twin is standard cells, run on its own bench by `pgrin twin",
+                      said.getvalue())
+
+    @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
+    def test_digital_and_structural_modules_elaborate(self):
+        elaborate(self, self.tmp, self.texts, "saker_tb")
+
+
+DES_BENCH = r"""`timescale 1fs/1fs
+// Decisions to a decision block, a strobe for each: the words it gives, as it says they are to be taken.
+module tb;
+  reg smp = 1'b0, rst = 1'b0, sync_en = 1'b0;
+  reg [1:0] c = 0, ql = 0, qh = 0;
+  wire bitv, dub, rvalid, s1p, s1m, s0p, s0m, gd;
+  wire [%(wm1)d:0] rdata, rdub;
+  %(n)s_des u (.smp(smp), .rst(rst), .c(c), .ql(ql), .qh(qh), .sync_en(sync_en), .bitv(bitv), .dub(dub),
+      .rdata(rdata), .rdub(rdub), .rvalid(rvalid), .s1p(s1p), .s1m(s1m), .s0p(s0p), .s0m(s0m), .gd(gd));
+  reg [0:%(nm1)d] bits = %(nb)d'b%(bits)s;
+  integer i;
+  initial begin
+    #(%(ui)d);
+    for (i = 0; i < %(nb)d; i = i + 1) begin
+      // The dubious tag is made the inverse of the bit: ql and not qh.
+      c = {2{bits[i]}}; ql = {2{~bits[i]}};
+      #(%(q)d) smp = 1'b1; $display("S %%0d", $time); #(%(p)d) smp = 1'b0; #(%(ui)d - %(q)d - %(p)d);
+    end
+    $finish;
+  end
+  always @(%(edge)s rvalid) $display("W %%b %%b %%0d", rdata, rdub, $time);
+  always @(posedge rvalid) $display("R %%0d", $time);
+endmodule
+"""
+
+
+@unittest.skipUnless(have_vvp(), "iverilog and a vvp that runs are not on PATH")
+class TestDesTreeLogic(unittest.TestCase):
+    """The generated decision block with a tree for deserializer (Icarus
+    Verilog): the words are the bits decided, in order."""
+
+    def words(self, word, des, nb=None, seed=5):
+        import random
+        nb = nb or 40 * word + 64
+        rnd = random.Random(seed)
+        bits = [rnd.randint(0, 1) for _ in range(nb)]
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        design = engine.design_link(LinkSpec(name="t", word=word, des=des))
+        texts = emit_blocks(design)
+        files = ["tb.v"]
+        for f in ("t_des.v", "t_dtree.v"):
+            if f in texts:
+                with open(os.path.join(tmp, f), "w") as out:
+                    out.write(texts[f])
+                files.append(f)
+        ui = int(round(design.ui * 1e15))
+        with open(os.path.join(tmp, "tb.v"), "w") as f:
+            f.write(DES_BENCH % dict(n="t", wm1=word - 1, nm1=nb - 1, nb=nb, bits="".join(map(str, bits)), ui=ui,
+                                     q=ui // 4, p=ui // 16, edge="negedge" if des == "tree" else "posedge"))
+        run = subprocess.run(["iverilog", "-g2005", "-o", "tb.vvp", "-s", "tb"] + files, cwd=tmp,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        out = subprocess.run(["vvp", "tb.vvp"], cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             universal_newlines=True).stdout
+        rows = [l.split() for l in out.splitlines()]
+        words = [(r[1], r[2], int(r[3])) for r in rows if r and r[0] == "W"]
+        strobes = [int(r[1]) for r in rows if r and r[0] == "S"]
+        rises = [int(r[1]) for r in rows if r and r[0] == "R"]
+        return bits, words, strobes, rises, ui
+
+    def in_order(self, word, des):
+        bits, words, strobes, rises, ui = self.words(word, des)
+        words = [w for w in words if "x" not in w[0]][4:]
+        self.assertGreater(len(words), 20)
+        got = "".join(w[0][::-1] for w in words)             # bit 0 was received first
+        tags = "".join(w[1][::-1] for w in words)
+        sent = "".join(map(str, bits))
+        at = sent.find(got)
+        self.assertGreaterEqual(at, 0, "word %d, %s: the words are not the bits in order" % (word, des))
+        # The tags went the same way: each is here the inverse of its bit.
+        self.assertEqual(tags, "".join("1" if b == "0" else "0" for b in got))
+        return at, words, strobes, rises, ui
+
+    def test_the_words_are_the_bits_in_order(self):
+        for word in (2, 4, 8, 16, 64):
+            self.in_order(word, "tree")
+
+    def test_as_the_shift_register_s_are(self):
+        for word in (2, 8, 16):
+            self.in_order(word, "shift")
+
+    def test_a_word_comes_as_many_bits_after_its_first_as_is_said(self):
+        for word in (2, 8, 32):
+            at, words, strobes, rises, ui = self.in_order(word, "tree")
+            # The first counted word begins at bit `at`: decided at strobe `at`, taken by the tree half a
+            # symbol later, and given on the word clock's rising edge before the falling one it was read on.
+            taken = strobes[at] + ui // 2
+            given = max(r for r in rises if r < words[0][2])
+            self.assertEqual(given - taken, des_latency(LinkSpec(word=word)) * ui, "word %d" % word)
+
+    def test_the_word_clock_has_one_period_for_each_word(self):
+        _, _, _, rises, ui = self.words(8, "tree")
+        self.assertEqual(set(b - a for a, b in zip(rises[2:], rises[3:])), {8 * ui})
+
+
+class TestPattern(unittest.TestCase):
+    """The test pattern itself (peregrine.pattern)."""
+
+    def test_it_comes_round_after_all_its_bits_and_no_sooner(self):
+        for order in (7, 9, 11):
+            for word in (2, 8, 16):
+                period = 2 ** order - 1
+                q = pattern.bits(order, word, word + 3 * period)[word:]
+                self.assertEqual(q[:period], q[period:2 * period])
+                self.assertTrue(all(q[:period] != q[p:p + period] for p in range(1, period) if period % p == 0))
+                # Inverted: one fewer ones than zeros in a period.
+                self.assertEqual(sum(q[:period]), 2 ** (order - 1) - 1)
+
+    def test_it_begins_with_a_word_of_zeros_and_goes_on_by_its_rule(self):
+        for order in pattern.POLYNOMIALS:
+            for word in (2, 8, 64):
+                q = pattern.bits(order, word, 600)
+                self.assertEqual(q[:word], [0] * word)
+                self.assertEqual(q[word], 1)
+                good, counted = pattern.follows(q[max(0, word - order):], order)
+                self.assertEqual(good, counted)
+                self.assertGreater(counted, 400)
+
+    def test_a_wrong_bit_is_seen_three_times(self):
+        q = pattern.bits(7, 8, 400)
+        q[200] ^= 1
+        good, counted = pattern.follows(q[8:], 7)
+        self.assertEqual(counted - good, 3)        # itself, and the two it helps to make
+
+    def test_the_next_word_is_made_from_the_last_bits_and_from_itself(self):
+        # A word of 8 of the sequence of 7: the last two of its bits are made from its first.
+        terms = pattern.terms(7, 8)
+        self.assertEqual(terms[0], (("a", 6), ("a", 5)))
+        self.assertEqual(terms[6], (("a", 0), ("x", 0)))
+        self.assertEqual(terms[7], (("x", 0), ("x", 1)))
+        # A word of 8 of the sequence of 31: all from bits made before it, and 31 of them held.
+        self.assertTrue(all(a[0] == "a" and b[0] == "a" for a, b in pattern.terms(31, 8)))
+        self.assertEqual(pattern.length(31, 8), 31)
+        self.assertEqual(pattern.length(7, 8), 8)
+
+
+class TestEmitPattern(unittest.TestCase):
+    """The IP's own test pattern generator (--pattern)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.design = engine.design_link(LinkSpec(name="lanner", word=8, pattern=7))
+        cls.texts = emit_blocks(cls.design)
+        write_all(cls.design, cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_the_generator_is_a_block_of_its_own(self):
+        pat = self.texts["lanner_pat.v"]
+        self.assertIn("module lanner_pat (clk, rstb, next, w);", pat)
+        self.assertIn("reg [7:0] a = 0;", pat)
+        self.assertIn("assign x[0] = ~(a[6] ^ a[5]);", pat)
+        self.assertIn("assign x[6] = ~(a[0] ^ x[0]);", pat)
+        self.assertIn("assign x[7] = ~(x[0] ^ x[1]);", pat)
+        self.assertIn("assign w = {a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]};", pat)
+        self.assertIn("always @(negedge clk or negedge rstb)\n    if (!rstb) a <= 0;\n"
+                      "    else if (next) a <= {x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]};", pat)
+        self.assertIn("2**7 - 1 bits (x^7 + x^6 + 1), inverted", pat)
+        self.assertIn("give it the transmitter's clock for clk", pat)
+
+    def test_a_longer_sequence_holds_more_bits_than_the_word(self):
+        pat = emit_blocks(engine.design_link(LinkSpec(name="lanner", word=8, pattern=31, ser="tree")))["lanner_pat.v"]
+        self.assertIn("reg [30:0] a = 0;", pat)
+        self.assertIn("assign x[0] = ~(a[30] ^ a[27]);", pat)
+        self.assertIn("assign x[7] = ~(a[23] ^ a[20]);", pat)
+        self.assertIn("else if (next) a <= {a[22:0], x[0], x[1], x[2], x[3], x[4], x[5], x[6],\n"
+                      "                    x[7]};", pat)
+        self.assertIn("give it the serializer's word clock (tclk) for clk", pat)
+
+    def test_without_the_option_there_is_none(self):
+        texts = emit_blocks(engine.design_link(LinkSpec(name="lanner", word=8)))
+        self.assertNotIn("lanner_pat.v", texts)
+        self.assertNotIn("PGRIN_PATTERN", texts["lanner_tb.vams"])
+        self.assertIn(".tdata(tdata)", texts["lanner_tb.vams"])
+
+    def test_the_order_is_one_of_those_it_has(self):
+        with self.assertRaisesRegex(ValueError, "pattern is one of 7, 9, 11, 15, 23, 31"):
+            LinkSpec(pattern=8).resolved().validate()
+
+    def test_the_testbench_can_send_it_and_then_checks_it(self):
+        tb = self.texts["lanner_tb.vams"]
+        self.assertIn("`ifdef PGRIN_PATTERN\n  // The IP's own pattern in place of the testbench's words.\n"
+                      "  reg [6:0] pchk = 0;\n  wire [7:0] tword;\n"
+                      "  lanner_pat  u_pat  (.clk(clk_tx), .rstb(1'b1), .next(tnext), .w(tword));\n"
+                      "`else\n  wire [7:0] tword = tdata;\n`endif\n", tb)
+        self.assertIn(".tdata(tword)", tb)
+        self.assertIn("`ifdef PGRIN_PATTERN\n      if (bitv !== ~(pchk[6] ^ pchk[5])) nerr = nerr + 1;\n`else\n"
+                      "      if (bitv !== (chk[6] ^ chk[5])) nerr = nerr + 1;\n`endif\n", tb)
+        self.assertIn("`ifdef PGRIN_PATTERN\n    pchk = {pchk[5:0], bitv};\n`endif\n", tb)
+
+    def test_with_a_tree_it_steps_on_the_word_clock_once_the_clock_runs(self):
+        tb = emit_blocks(engine.design_link(LinkSpec(name="lanner", word=8, pattern=31, ser="tree", des="tree")))[
+            "lanner_tb.vams"]
+        self.assertIn("lanner_pat  u_pat  (.clk(tclk), .rstb(1'b1), .next(tnext && tgo), .w(tword));", tb)
+        self.assertIn("if (bitv !== ~(pchk[30] ^ pchk[27])) nerr = nerr + 1;", tb)
+        # The words are checked by the same rule.
+        self.assertIn("if (wseen >= 31 && rdata[j] !== ~(wchk[30] ^ wchk[27])) nwerr = nwerr + 1;", tb)
+        self.assertIn("reg [30:0] wchk = 0;", tb)
+
+    def test_the_report_and_the_summary_say_what_it_is(self):
+        from peregrine.emit.report import report_text
+        self.assertIn("| Test pattern | The pseudo-random sequence of 2^7 - 1 bits (x^7 + x^6 + 1), inverted, "
+                      "made a word at a time by 8 flip-flops |", report_text(self.design))
+        self.assertNotIn("| Test pattern |", report_text(engine.design_link(LinkSpec(name="lanner", word=8))))
+
+    def test_cli_takes_the_pattern(self):
+        out = os.path.join(self.tmp, "cli")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(main(["gen", "--name", "lanner", "--word", "8", "--pattern", "31", "-o", out]), 0)
+        self.assertIn("test pattern      the pseudo-random sequence of 2^31 - 1 bits (x^31 + x^28 + 1)", said.getvalue())
+        self.assertTrue(os.path.isfile(os.path.join(out, "vams", "lanner_pat.v")))
+        with open(os.path.join(out, "lanner.json")) as f:
+            self.assertEqual(json.load(f)["spec"]["pattern"], 31)
+
+    def test_the_link_check_asks_for_an_ip_that_has_one(self):
+        from peregrine.check import check
+        plain = os.path.join(self.tmp, "plain")
+        write_all(engine.design_link(LinkSpec(name="lanner", word=8)), plain)
+        with self.assertRaisesRegex(ValueError, "has no pattern generator: generate it with --pattern"):
+            check(plain, pattern=True)
+        lanes = os.path.join(self.tmp, "lanes")
+        write_all(engine.design_link(LinkSpec(name="lanner", word=8, pattern=7, lanes=2, mm_offset=2e-3)), lanes)
+        with self.assertRaisesRegex(ValueError, "is a module: its testbench gives each lane a stream of its own"):
+            check(lanes, pattern=True)
+
+    @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
+    def test_digital_and_structural_modules_elaborate(self):
+        elaborate(self, self.tmp, self.texts, "lanner_tb")
+
+
+PAT_BENCH = r"""`timescale 1fs/1fs
+// The pattern generator giving a serializer its words: the bits that come out, one read in each bit.
+module tb;
+  reg clk = 1'b0, rstb = %(rst0)s, go = 1'b0, hold = 1'b0;
+  wire tnext, d;
+  wire [%(wm1)d:0] w;
+  %(ser)s
+  t_pat u_pat (.clk(%(pclk)s), .rstb(rstb), .next(%(pnext)s && !hold), .w(w));
+  initial begin #500; go = 1'b1; forever begin %(tick)s end end
+  %(read)s
+  initial begin %(events)s #(%(stop)d) $finish; end
+endmodule
+"""
+
+
+@unittest.skipUnless(have_vvp(), "iverilog and a vvp that runs are not on PATH")
+class TestPatternLogic(unittest.TestCase):
+    """The generated pattern generator through the generated serializers
+    (Icarus Verilog): what is sent is the pattern."""
+
+    def sent(self, word, order, ser="shift", repair=0, nbits=900, rst0="1'b1", events=""):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        spec = LinkSpec(name="t", word=word, pattern=order, ser=ser, repair=repair)
+        texts = emit_blocks(engine.design_link(spec))
+        files = ["tb.v"]
+        for f in ("t_pat.v", "t_ser.v", "t_tree.v", "t_frm.v"):
+            if f in texts:
+                with open(os.path.join(tmp, f), "w") as out:
+                    out.write(texts[f])
+                files.append(f)
+        tree = ser == "tree"
+        with open(os.path.join(tmp, "tb.v"), "w") as f:
+            f.write(PAT_BENCH % dict(
+                wm1=word - 1, rst0=rst0, events=events, stop=1000 * nbits,
+                ser=("wire tclk; t_ser u_ser (.clk(clk), .tdata(w), .tnext(tnext), .tclk(tclk), .d(d));" if tree
+                     else "t_ser u_ser (.clk(clk), .tdata(w), .tnext(tnext), .d(d));"),
+                pclk="tclk" if tree else "clk", pnext="tnext && go" if tree else "tnext",
+                # A tree sends a bit on each edge of its clock, a shift register on each rising edge.
+                tick="clk = ~clk; #1000;" if tree else "clk = 1'b1; #500 clk = 1'b0; #500;",
+                read=('always @(clk) #300 if (go) $display("B %b", d);' if tree
+                      else 'always @(posedge clk) #300 $display("B %b", d);')))
+        run = subprocess.run(["iverilog", "-g2005", "-o", "tb.vvp", "-s", "tb"] + files, cwd=tmp,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        out = subprocess.run(["vvp", "tb.vvp"], cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             universal_newlines=True).stdout
+        bits = [l.split()[1] for l in out.splitlines() if l.startswith("B ")]
+        self.assertTrue(all(b in "01" for b in bits), out[-300:])
+        return [int(b) for b in bits], spec
+
+    def on_the_line(self, spec, n):
+        """The first n bits the line carries: the pattern, and with a repair its blocks' parity."""
+        data = pattern.bits(spec.pattern, spec.word, 2 * n)
+        if not spec.repair:
+            return data[:n]
+        line = []
+        for i in range(0, len(data) - spec.repair, spec.repair):
+            block = data[i:i + spec.repair]
+            line += block + [sum(block) & 1]
+        return line[:n]
+
+    def is_the_pattern(self, word, order, ser, repair=0):
+        got, spec = self.sent(word, order, ser, repair)
+        late = ser_latency(spec)
+        want = self.on_the_line(spec, len(got) - late)
+        self.assertEqual(got[late:], want, "word %d, order %d, %s, repair %d" % (word, order, ser, repair))
+        self.assertEqual(set(got[:late]), {0} if late else set())
+
+    def test_through_the_shift_register(self):
+        for word, order in ((8, 7), (8, 31), (16, 7), (2, 9), (64, 15), (12, 23)):
+            self.is_the_pattern(word, order, "shift")
+
+    def test_through_the_tree(self):
+        for word, order in ((8, 7), (8, 31), (16, 7), (2, 11), (64, 23)):
+            self.is_the_pattern(word, order, "tree")
+
+    def test_with_a_repair_the_blocks_have_their_parity(self):
+        self.is_the_pattern(8, 9, "tree", 64)
+        self.is_the_pattern(8, 7, "shift", 16)
+        self.is_the_pattern(16, 31, "tree", 16)
+
+    def test_reset_holds_it_at_its_start_and_lets_it_go_from_there(self):
+        # Reset low for the first 40 bits: zeros; then the pattern from its start.
+        got, spec = self.sent(8, 7, "shift", rst0="1'b0", events="#40000 rstb = 1'b1;")
+        self.assertEqual(set(got[:40]), {0})
+        first = got.index(1)
+        self.assertEqual(got[first - 8:first - 8 + 300], pattern.bits(7, 8, 300))
+
+    def test_it_waits_while_next_is_low(self):
+        # Held from bit 100 for 64 bits: the word it had ready goes out for every word taken until it
+        # may step again, nine times, and then it goes on from there.
+        got, spec = self.sent(8, 7, "shift", events="#100200 hold = 1'b1; #64000 hold = 1'b0;")
+        want = pattern.bits(7, 8, 400)
+        self.assertEqual(got[:104], want[:104])
+        self.assertEqual(got[104:176], want[104:112] * 9)
+        self.assertEqual(got[176:400], want[112:336])
 
 
 if __name__ == "__main__":

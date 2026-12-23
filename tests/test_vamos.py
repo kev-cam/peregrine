@@ -401,5 +401,78 @@ class TestTreeOnVamos(unittest.TestCase):
         self.assertGreater(res["xtalk_rms"], 5e-3)
 
 
+class TestDesTreeAndPatternOnVamos(unittest.TestCase):
+    """Links whose deserializer is the tree of 1:2 cells, checked by the
+    words it gives on its word clock as well as by the bits; and links sent
+    the IP's own test pattern."""
+
+    def run_check(self, pattern=False, **spec):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        design = engine.design_link(LinkSpec(name="saker", **spec))
+        write_all(design, tmp)
+        res = check(tmp, pattern=pattern)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual(res["errors"], 0)
+        self.assertLess(res["line_rms"], 0.01 * design.spec.swing)
+        return res
+
+    def test_the_words_of_a_tree_deserializer_are_the_data(self):
+        res = self.run_check(word=8, des="tree")
+        self.assertEqual(res["bits"], 450)
+        # 450 bits are counted: 56 words of eight, give or take the one the count begins or ends in.
+        self.assertIn(res["words"], (55, 56, 57))
+        self.assertEqual(res["word_errors"], 0)
+        self.assertIn("words", [c[0] for c in res["checks"]])
+
+    def test_a_tree_at_each_end(self):
+        res = self.run_check(word=16, ser="tree", des="tree")
+        self.assertIn(res["words"], (27, 28, 29))
+        self.assertEqual(res["word_errors"], 0)
+
+    def test_a_tree_of_one_stage(self):
+        res = self.run_check(word=2, des="tree")
+        self.assertEqual(res["word_errors"], 0)
+        self.assertGreater(res["words"], 200)
+
+    def test_the_ip_s_own_pattern_through_the_shift_register(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        design = engine.design_link(LinkSpec(name="saker", word=8, pattern=7))
+        write_all(design, tmp)
+        res = check(tmp, pattern=True)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual((res["bits"], res["errors"]), (450, 0))
+        # The engine's line is the pattern's, from its word of zeros on.
+        self.assertLess(res["line_rms"], 0.01 * design.spec.swing)
+
+    def test_a_longer_pattern_through_trees_at_both_ends(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        design = engine.design_link(LinkSpec(name="saker", word=8, pattern=31, ser="tree", des="tree"))
+        write_all(design, tmp)
+        res = check(tmp, pattern=True)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual((res["errors"], res["word_errors"]), (0, 0))
+        self.assertLess(res["line_rms"], 0.01 * design.spec.swing)
+        # And the same IP with the testbench's own words, the pattern generator left idle.
+        res = check(tmp)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+
+    def test_the_lanes_of_a_module_with_tree_deserializers(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        design = engine.design_link(LinkSpec(name="saker", word=8, des="tree", lanes=2, mm_offset=2e-3))
+        write_all(design, tmp)
+        res = check(tmp)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual(res["errors"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

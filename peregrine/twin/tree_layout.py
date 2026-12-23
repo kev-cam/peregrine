@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 D. Kevin Cameron
 # Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
-"""A layout of the serializer's tree on IHP SG13G2, and the circuit
-extracted from it.
+"""A layout of a standard-cell twin on IHP SG13G2 (the serializer's tree,
+the deserializer's, the pattern generator), and the circuit extracted from it.
 
   place and route   OpenROAD, with the PDK's LEF and Liberty files: the
                     twin's cells as they are (nothing resized, buffered or
@@ -37,7 +37,7 @@ import subprocess
 import sys
 
 from ..pdk import sg13g2
-from . import tree_sg13g2 as cells
+from . import stdcell_sg13g2 as cells
 
 # % of the core the cells are given to fill: the first that places.  The rows
 # are whole and the core is cut to them, so a small tree may not fit the first.
@@ -199,10 +199,10 @@ def _reference(text, pdk_root=None):
     return "\n".join(out) + "\n"
 
 
-def extract(work, sub, text, pdk_root=None):
+def extract(work, sub, text, pdk_root=None, title="The serializer's multiplexer tree"):
     """Extract <sub>.def of `work` with layopt, compare it with the twin's
     netlist `text`, and return (the extracted circuit as a subckt with the
-    twin's ports, dict of what was found)."""
+    twin's ports, dict of what was found).  `title` heads the circuit."""
     if layopt() is None:
         raise ValueError("layopt not found: set PGRIN_LAYOPT to the directory that holds the package")
     from layopt import compare, extract as lx, geom, lefdef, rc, tech
@@ -302,10 +302,10 @@ def extract(work, sub, text, pdk_root=None):
             at = metal[0] if metal else net.shapes[0]
         lines.append("rn_%s %s %s 1m" % (net.name, net.name, node(at)))
     found.update(fingers=fingers, resistors=n_r, capacitors=n_c, wiring=1e-15 * c_all, idle_pieces=idle)
-    deck = ("* The serializer's multiplexer tree as extracted from its layout (IHP SG13G2), written by pgrin.\n"
+    deck = ("* %s as extracted from its layout (IHP SG13G2), written by pgrin.\n"
             "* %d transistors of %d fingers; %d resistors and %d capacitors of the wiring, %.1f fF in all.\n"
             "* Simulate it with the PDK's models.\n.subckt %s %s\n%s\n.ends\n"
-            % (found["transistors"], fingers, n_r, n_c, c_all, sub + "_layout", " ".join(ports), "\n".join(lines)))
+            % (title, found["transistors"], fingers, n_r, n_c, c_all, sub + "_layout", " ".join(ports), "\n".join(lines)))
     return deck, found
 
 
@@ -341,7 +341,7 @@ def stream_out(work, sub, pdk_root=None):
     return out
 
 
-def build(twins_dir, sub, text, period, pdk_root=None, log=print):
+def build(twins_dir, sub, text, period, pdk_root=None, log=print, title="The serializer's multiplexer tree"):
     """Lay the twin `text` out in twins_dir/<sub>_layout/ and write the
     circuit extracted from it as twins_dir/<sub>_layout.sp.  Returns the
     layout's record."""
@@ -360,7 +360,7 @@ def build(twins_dir, sub, text, period, pdk_root=None, log=print):
     log("  layout: %.1f x %.1f um, %d%% of its rows filled, %.0f um of wire, %s routing violations" % (
         1e6 * pnr["die"][0], 1e6 * pnr["die"][1], round(100 * (pnr["utilization"] or 0)),
         1e6 * (pnr["wire_length"] or 0), pnr["violations"]))
-    deck, found = extract(work, sub, text, pdk_root)
+    deck, found = extract(work, sub, text, pdk_root, title)
     log("  extracted: %d transistors, %s the twin's netlist; %.0f fF of wiring" % (
         found["transistors"], "the same as" if found["matches"] else "NOT the same as", 1e15 * found["wiring"]))
     with open(os.path.join(twins_dir, sub + "_layout.sp"), "w") as f:

@@ -6,7 +6,7 @@
 from dataclasses import asdict
 
 from ..spec import eng
-from .. import __version__
+from .. import __version__, pattern
 
 
 def design_record(design):
@@ -73,6 +73,20 @@ def ser_text(spec):
     return ("a tree of 2:1 multiplexers, %d stage%s for words of %d bits, on a clock of %s (half the "
             "bit rate)%s" % (k, "" if k == 1 else "s", spec.word, eng(spec.rate / 2.0, "Hz"),
                              "; a framer before it puts in the repair's parity" if spec.repair else ""))
+
+
+def des_text(spec):
+    """What a tree deserializer is, in a line."""
+    k = spec.word.bit_length() - 1
+    return ("a tree of 1:2 cells, %d stage%s for words of %d bits, on a clock of %s (half the bit rate); "
+            "the word comes with a word clock" % (k, "" if k == 1 else "s", spec.word, eng(spec.rate / 2.0, "Hz")))
+
+
+def pattern_text(spec):
+    """What the IP's test pattern is, in a line."""
+    return ("the pseudo-random sequence of 2^%d - 1 bits (x^%d + x^%d + 1), inverted, made a word at a time "
+            "by %d flip-flops" % (spec.pattern, spec.pattern, pattern.POLYNOMIALS[spec.pattern],
+                                  pattern.length(spec.pattern, spec.word)))
 
 
 def tolerance_text(r):
@@ -174,7 +188,9 @@ def report_text(design):
         "| Pads | %s at the transmitter, %s at the receiver |" % (eng(s.c_tx, "F"), eng(s.c_rx, "F")),
         "| Driver | %s swing, %s output resistance, %s edge |" % (
             eng(s.swing, "V"), eng(s.r_tx, "ohm"), eng(s.t_edge, "s")),
-    ] + (["| Serializer | %s |" % (ser_text(s)[0].upper() + ser_text(s)[1:])] if s.ser == "tree" else []) + [
+    ] + (["| Serializer | %s |" % (ser_text(s)[0].upper() + ser_text(s)[1:])] if s.ser == "tree" else []) + (
+        ["| Deserializer | %s |" % (des_text(s)[0].upper() + des_text(s)[1:])] if s.des == "tree" else []) + (
+        ["| Test pattern | %s |" % (pattern_text(s)[0].upper() + pattern_text(s)[1:])] if s.pattern else []) + [
         "| Termination | %s |" % ("%s to %s" % (eng(s.r_term, "ohm"), eng(s.v_term, "V"))
                                   if s.r_term > 0 else "none"),
         "| Channel, as UCIe grades one | %s |" % channel_text(r),

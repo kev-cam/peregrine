@@ -8,9 +8,10 @@ import os
 import sys
 
 from . import __version__
-from .emit.report import (ber_text, channel_text, module_lines, repair_text, rx_noise_text, ser_text, tolerance_text,
+from .emit.report import (ber_text, channel_text, des_text, module_lines, pattern_text, repair_text, rx_noise_text,
+                          ser_text, tolerance_text,
                           xtalk_text)
-from .spec import LinkSpec, CHANNEL_PRESETS, PROCESS_PROFILES, parse_si, eng
+from .spec import LinkSpec, CHANNEL_PRESETS, PATTERNS, PROCESS_PROFILES, parse_si, eng
 
 # (option, LinkSpec field, unit for parsing, help)
 _NUMBERS = [
@@ -106,6 +107,15 @@ def _link_arguments(p):
                         "a tree of 2:1 multiplexers on divided clocks, whose clock is at half the bit "
                         "rate and whose word (--word) is a power of two; the tree is the one that "
                         "reaches 4 Gb/s as SG13G2 standard cells (default shift)")
+    p.add_argument("--des", choices=("shift", "tree"),
+                   help="the deserializer: shift, a shift register that fills at the bit rate, or tree, "
+                        "a tree of 1:2 cells on divided clocks, which takes a bit on each edge of a clock "
+                        "at half the bit rate and gives the word (--word, a power of two) with a word "
+                        "clock (default shift)")
+    p.add_argument("--pattern", type=int, choices=sorted(PATTERNS), metavar="ORDER",
+                   help="give the IP a generator of a test pattern for its transmitter: the pseudo-random "
+                        "sequence of 2**ORDER - 1 bits (ORDER one of %s), a word at a time"
+                        % ", ".join(str(n) for n in sorted(PATTERNS)))
     p.add_argument("--track", action="store_true",
                    help="each lane goes on finding its trim (--trim-steps) as long as it runs: that "
                         "is then its timing loop, and the module has no timing loop of its own")
@@ -125,6 +135,10 @@ def _spec(args):
         kw["track"] = True
     if args.ser:
         kw["ser"] = args.ser
+    if args.des:
+        kw["des"] = args.des
+    if args.pattern:
+        kw["pattern"] = args.pattern
     if "xtalk_db" in kw and ("xtalk_c" in kw or "xtalk_l" in kw):
         raise ValueError("give the coupling (--xtalk-c, --xtalk-l) or the crosstalk it is to "
                          "give (--xtalk-db), not both")
@@ -143,7 +157,9 @@ def _summary(design):
         "%s: %s%s NRZ over %s of %s" % (s.name, "%d lanes of " % s.lanes if s.lanes > 1 else "",
                                         eng(s.rate, "b/s"), eng(s.length, "m"), s.channel),
     ] + (["  repair            " + repair_text(design)] if s.repair else []) + (
-        ["  serializer        " + ser_text(s)] if s.ser == "tree" else []) + [
+        ["  serializer        " + ser_text(s)] if s.ser == "tree" else []) + (
+        ["  deserializer      " + des_text(s)] if s.des == "tree" else []) + (
+        ["  test pattern      " + pattern_text(s)] if s.pattern else []) + [
         "  channel           " + channel_text(r),
         "  matchers          %d (history %d)" % (r["matchers"], s.history),
         "  window            starts %s after the data edge" % eng(r["tau"], "s"),
@@ -232,12 +248,14 @@ def cmd_swing(args):
 def cmd_check(args):
     from .check import check, format_result
     from .check import load
-    from .twin import twin_paths, IN_THE_LINK
+    from .twin import twin_paths, IN_THE_LINK, STANDARD_CELLS
     twins = {}
     for t in args.twin or []:
-        if t == "tree":
-            print("pgrin: the tree's twin is standard cells, run on its own bench by `pgrin twin %s tree`: "
-                  "the link check does not take it; --twin takes %s" % (args.dir, ", ".join(IN_THE_LINK)),
+        if t in STANDARD_CELLS:
+            print("pgrin: the %s's twin is standard cells, run on its own bench by `pgrin twin %s %s`: "
+                  "the link check does not take it; --twin takes %s" % (
+                      {"tree": "tree", "dtree": "deserializer tree", "pat": "pattern generator"}[t], args.dir, t,
+                      ", ".join(IN_THE_LINK)),
                   file=sys.stderr)
             return 2
         if "=" not in t:
@@ -263,7 +281,7 @@ def cmd_check(args):
                 twins=twins, keep=args.keep,
                 xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
                 drift=parse_si(args.drift, "s") if args.drift else 0.0,
-                noise=parse_si(args.noise, "V") if args.noise else 0.0)
+                noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern)
     print(format_result(res))
     return 0 if res["ok"] else 1
 
@@ -319,6 +337,9 @@ def main(argv=None):
                                    "lanes that repair (--repair).  The bits wrong before the repair and "
                                    "after it are then counted against what the engine expects for that "
                                    "noise; the alignment loops are held where they start, as with --hold")
+    p.add_argument("--pattern", action="store_true",
+                   help="send the IP's own test pattern (an IP generated with --pattern) in place of the "
+                        "testbench's words, and check the bits as that")
     p.add_argument("--twin", action="append", metavar="BLOCK",
                    help="simulate a block as its twin: a short name (dint) for the twin "
                         "`pgrin twin` wrote, or MODULE=FILE:SUBCKT for any SPICE subckt (may repeat)")
@@ -327,17 +348,20 @@ def main(argv=None):
 
     p = sub.add_parser("twin", help="build the transistor twin of a block of a generated IP")
     p.add_argument("dir", help="directory written by `pgrin gen --process ...`")
-    p.add_argument("block", choices=["dint", "tree"],
-                   help="the block: dint = difference integrator; tree = the serializer's multiplexer "
-                        "tree (--ser tree), as the process's standard cells")
+    p.add_argument("block", choices=["dint", "tree", "dtree", "pat"],
+                   help="the block: dint = difference integrator; and, as the process's standard cells: "
+                        "tree = the serializer's multiplexer tree (--ser tree), dtree = the deserializer's "
+                        "tree (--des tree), pat = the pattern generator with the serializer's tree it "
+                        "sends through (--pattern, --ser tree)")
     p.add_argument("--pdk-root", help="where the PDK is (default: $PDK_ROOT)")
     p.add_argument("--layout", action="store_true",
-                   help="for the tree: place and route it (OpenROAD), extract the circuit from the layout "
+                   help="for tree, dtree and pat: place and route it (OpenROAD), extract the circuit from the layout "
                         "(layopt: set PGRIN_LAYOPT to the directory that holds the package) and run that "
                         "as well; KLayout, if it is there, writes the GDS and runs the PDK's design rules")
     p.add_argument("--no-run", action="store_true",
-                   help="for the tree: write the twin, and its layout with --layout, and run nothing; "
-                        "`pgrin twin DIR tree` then makes the runs, here or where the directory is copied to")
+                   help="for tree, dtree and pat: write the twin, and its layout with --layout, and run "
+                        "nothing; `pgrin twin DIR BLOCK` then makes the runs, here or where the directory is "
+                        "copied to ($PGRIN_JOBS of them at once)")
     p.set_defaults(func=cmd_twin)
 
     args = parser.parse_args(argv)

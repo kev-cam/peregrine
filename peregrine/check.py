@@ -21,6 +21,7 @@ import numpy as np
 from scipy.signal import fftconvolve
 
 from . import __version__, rawfile
+from . import pattern as test_pattern
 from .emit.vams import ser_latency
 from .engine import design_link
 from .spec import LinkSpec, eng
@@ -108,7 +109,7 @@ def load(ip_dir):
 
 
 def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, keep=False,
-          timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0):
+          timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False):
     """Run the link testbench of an IP and compare it with the design.
 
     symbols, settle: symbols to send, and how many of them pass before errors
@@ -131,6 +132,8 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         the size that makes errors in a short run moves them about, which
         the engine's figures do not have in them.
     twins: {block: (spice file, subckt)}: simulate a block as that subckt.
+    pattern: the words are the IP's own test pattern's (--pattern) and not
+        the testbench's: a lane alone has that in its testbench.
     timeout: seconds of wall-clock time the simulation may take.
     Returns a dict; res["ok"] is the verdict.
     """
@@ -144,6 +147,11 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
     if swing is not None and module:
         raise ValueError("%s is a module: its lanes' swings are set when it is generated "
                          "(--mm-swing)" % name)
+    if pattern and not s.pattern:
+        raise ValueError("%s has no pattern generator: generate it with --pattern" % name)
+    if pattern and module:
+        raise ValueError("%s is a module: its testbench gives each lane a stream of its own, and does not "
+                         "use the pattern generator" % name)
     track = bool(module and s.track)
     if track and hold:
         raise ValueError("%s's lanes keep their own timing: there is no shared alignment to hold" % name)
@@ -211,6 +219,8 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
             cmd.append("+define+PGRIN_XSKEW_FS=%d" % int(round(xskew * 1e15)))
         if hold:
             cmd.append("+define+PGRIN_HOLD=1")
+        if pattern:
+            cmd.append("+define+PGRIN_PATTERN=1")
         if track:
             cmd.append("+define+PGRIN_DRIFT_FS=%d" % int(round(drift * 1e15)))
         if count:
@@ -300,6 +310,14 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                     + ("; by lane, wrong: %s, dubious: %s" % (
                         " ".join(str(x["errors"]) for x in per_lane),
                         " ".join(str(x["dubious"]) for x in per_lane)) if module else ""))
+        if s.des == "tree" and not module:
+            # The words the deserializer's tree gives, as the testbench read them.
+            w = re.search(r"^PGRIN words=(\d+) worderrors=(\d+)$", out, re.M)
+            words, wrong = (int(x) for x in w.groups()) if w else (0, 0)
+            res.update(words=words, word_errors=wrong)
+            verdict("words", bool(w) and words > 0 and wrong == 0,
+                    "%d taken from the deserializer on its word clock, %d of their bits wrong" % (words, wrong)
+                    if w else "the run gave no count of them")
 
         raw = os.path.join(hdir, name + ".raw")
         if not os.path.exists(raw):
@@ -381,7 +399,8 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                                   if xrms else ""))
         elif swing is None and nsym > 40:
             lat = ser_latency(s)
-            bits_tx = _after(lat, _prbs7(nsym))
+            bits_tx = _after(lat, np.array(test_pattern.bits(s.pattern, s.word, nsym), dtype=float)
+                             if pattern else _prbs7(nsym))
             up = np.zeros(nsym * design.osr)
             up[::design.osr] = 2.0 * bits_tx - 1.0
             tt = np.arange(len(up)) * design.dt

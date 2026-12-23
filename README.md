@@ -59,9 +59,13 @@ taken from the system clock generator.
 ./pgrin twin gyr dint          # build the transistor twin of its difference integrator
 ./pgrin check gyr --twin dint  # the link again, with the twin in place of the block
 
-./pgrin gen --name gyrt --rate 4G --process sg13g2 --word 8 --ser tree   # its serializer a tree of multiplexers
-./pgrin twin gyrt tree --layout   # the tree as the process's standard cells, placed and routed, and
-                                  # the circuit extracted from the layout run at 4 Gb/s and faster
+./pgrin gen --name gyrt --rate 4G --process sg13g2 --word 8 --ser tree --des tree --pattern 7
+                                  # trees for serializer and deserializer, and a test pattern generator
+./pgrin twin gyrt tree --layout   # the serializer's tree as the process's standard cells, placed and routed,
+                                  # and the circuit extracted from the layout run at 4 Gb/s and faster
+./pgrin twin gyrt dtree --layout  # the deserializer's tree likewise
+./pgrin twin gyrt pat --layout    # and the pattern generator with the serializer's tree it sends through
+./pgrin check gyrt --pattern      # the link sent the IP's own pattern
 ```
 
 `pgrin gen` prints the design summary and writes:
@@ -89,10 +93,14 @@ device models from your own copy of the PDK: set `PDK_ROOT` to the directory
 that holds `ihp-sg13g2`. With ngspice and openvaf-r on `PATH` it also runs
 each twin on ngspice with the PDK's own library, and with KLayout on `PATH`
 it has the PDK's cell generators draw the twin's devices, to say what they
-cover. The serializer's tree is standard cells and needs only ngspice; its
-layout (`--layout`) needs OpenROAD on `PATH`, a layout extractor of ours
-(layopt, wherever `PGRIN_LAYOPT` says) and, for the GDS and the design
-rules, KLayout.
+cover. The serializer's tree, the deserializer's and the pattern generator
+are standard cells and need only ngspice; a layout of one (`--layout`) needs
+OpenROAD on `PATH`, a layout extractor of ours (layopt, wherever
+`PGRIN_LAYOPT` says) and, for the GDS and the design rules, KLayout. Their
+runs are a dozen or more each, of a few minutes apiece: `PGRIN_JOBS` says
+how many may go at once (one, unless it is set), and
+`PGRIN_NGSPICE_THREADS` how many threads each has, where one is the best use
+of a machine's processors when several runs share it.
 
 ## The model
 
@@ -116,6 +124,8 @@ only wire blocks together; they declare their analog nets `electrical` under
 | `<name>_sync` | analog | holds the winning mismatches and integrates them into the delay and gain controls |
 | `<name>_tgen` | digital | divides the symbol into ticks: reset, integrate, hold, decide, and the template phases |
 | `<name>_des` | digital | decision, deserializer, "dubious" tags and the alignment strobes |
+| `<name>_dtree` | digital | with `--des tree`: the deserializer as a tree of 1:2 cells on divided clocks, its own clock at half the bit rate |
+| `<name>_pat` | digital | with `--pattern`: a test pattern for the transmitter, a pseudo-random sequence made a word at a time |
 
 With `--history 0` the receiver has two matchers instead of four.
 
@@ -146,6 +156,39 @@ tree and the generated shift register, given the same words on Icarus
 Verilog, send the same stream for words of 2 to 64 bits, with a repair's
 parity and without. `pgrin check` allows for the delay when it compares the
 line with the engine's.
+
+`--des tree` makes the deserializer the same thing the other way round: a
+tree of 1:2 cells on divided clocks in place of the shift register that
+fills at the bit rate. Each 1:2 cell takes one bit on the falling edge of
+its clock, in a latch that is open while the clock is high, and the next on
+the rising edge, in a flip-flop; the same rising edge moves the first from
+the latch to a flip-flop of its own, so the two leave together. Each stage's
+clock is the one before divided by two and changes on its falling edges,
+half way between the changes of what the stage takes; the last stage's
+outputs are the word. The decision block (`_des`) makes the tree's clock, at
+half the bit rate with an edge half a symbol after each decision, and sends
+the bits through one tree and their "dubious" tags through another. For
+whatever takes the words:
+
+- `rvalid` is the trees' word clock. `rdata` and `rdub` are new on its rising
+  edge and stay for a word: take them on its falling edge. (With the shift
+  register it is a pulse of one symbol when a word is complete.)
+- Bit 0 of a word is the first received, as before, and a word is given
+  3W/2 - 2 bits after the edge that took its first bit.
+- The testbench checks the words as well as the bits: read on that falling
+  edge and strung together, they have to be the stream that was sent.
+
+`--pattern N` gives the IP a generator of a test pattern for its transmitter
+(`_pat`): the pseudo-random sequence of 2^N - 1 bits, for N of 7, 9, 11, 15,
+23 or 31, made a word at a time, so that it runs at the word rate. It holds
+the last bits it made and works out the next word from them, each bit from
+the two that the sequence's polynomial names. The sequence is sent inverted
+(a bit is the inverse of the sum of the two), so that the flip-flops' reset,
+all zeros, is a state it goes through and not the one it would stay in. It
+is a block beside the transmitter, not inside it: give it the serializer's
+word clock and `tnext`, and its word to `tdata`. `pgrin check --pattern`
+runs the link with it in place of the testbench's words, and checks what is
+received by the same rule.
 
 With `--lanes N`, or with matcher errors (`--mm-offset`, `--mm-gain`,
 `--mm-swing`), the receiver is a module: lanes, and what they share.
@@ -558,11 +601,13 @@ that the Verilog has no use for:
   wires on it the circuit extracted from the layout worked at 4 Gb/s and at
   5 lost count, its word clock coming every 10 bits.
 
-What then sets the limit is the last flip-flop, which has half a period of
-the clock to bring out its bit before the multiplexer turns to it. The eye
-is some 60 ps short of the bit at every rate, and that is the multiplexer's:
-it answers its select 110 to 160 ps after the edge, according to which way
-it turns and which way the output goes.
+What then sets the limit as cells is the last flip-flop, which has half a
+period of the clock to bring out its bit before the multiplexer turns to it.
+From the layout it is the divided clock again: at 5.5 Gb/s the word clock
+comes every 9.4 bits and not every 8. The eye is some 60 ps short of the bit
+at every rate, and that is the multiplexer's: it answers its select 110 to
+160 ps after the edge, according to which way it turns and which way the
+output goes.
 
 The shift register it replaces, mapped to the same cells by yosys (26 cells,
 789 um2, no layout), serializes up to 1.3 Gb/s for 0.69 mW and fails at 1.4.
@@ -574,6 +619,107 @@ the resistance of the supply rails, and any error in the clock's two halves,
 which are exactly equal here. Nothing drives a pad from it: its output has
 5 fF on it. The framer of a repair is logic at the word rate and has not
 been mapped to cells.
+
+### The deserializer's tree and the pattern generator in the same cells
+
+`pgrin twin DIR dtree` writes the tree of a `--des tree` link as the same
+standard cells, cell for cell what `<name>_dtree.v` describes: a latch and
+two flip-flops for each 1:2 cell, and a flip-flop with an inverter for each
+divided clock. `pgrin twin DIR pat` writes the pattern generator of a
+`--pattern` link together with the serializer's tree it sends through, as
+one block: the flip-flops that hold the pattern, an exclusive-NOR gate for
+each bit of the next word, and the tree's cells as above. A clock at half
+the bit rate and a reset go in, and the pattern comes out a bit at a time.
+`--layout` lays each out and extracts its circuit as for the serializer's
+tree.
+
+Each has a bench of its own on ngspice. The deserializer's bits come from an
+ideal source, a pseudo-random sequence with edges as long as the clock's,
+and its clock is ideal too: the words it gives, read on the falling edge of
+its word clock, have to be that sequence, each where the one before left
+off. At the rate it is run eight times, with the clock's edge at each eighth
+of the bit, which says where in a bit the edge may be. The pattern generator
+needs no source: every bit that comes out has to be the inverse of the sum
+of the two that make it.
+
+For 8-bit words at 4 Gb/s (`pgrin gen --rate 4G --process sg13g2 --word 8
+--ser tree --des tree --pattern 7`):
+
+| the deserializer's tree | the pattern generator with the serializer's tree |
+|---|---|
+| ![The 1:8 tree placed and routed on SG13G2: rows of standard cells, the pins along the lower edge](docs/dtree_layout_sg13g2.png) | ![The pattern generator and its 8:1 tree placed and routed on SG13G2](docs/pat_layout_sg13g2.png) |
+
+The deserializer's tree, 1:8:
+
+| | as cells | from the layout |
+|---|---|---|
+| what it is | 31 cells: 17 flip-flops, 7 latches, 3 buffers, 3 inverters and a tie cell, which cover 1121 um2 | the same cells placed and routed: 41.4 x 41.4 um (1717 um2), its rows 89% cells, 919 um of wire |
+| checks | | routed with no violations; clean on the PDK's KLayout design rules (density left out); the 692 transistors extracted are the netlist's, net for net; 326 fF of wiring |
+| at 4 Gb/s | deserializes: 24 words read, each where the one before left off | deserializes: 24 words read, each where the one before left off |
+| supply at 1.2 V | 1.09 mW, 0.27 pJ a bit | 1.32 mW, 0.33 pJ a bit |
+| the clock's edge may be | anywhere from 0.125 to 0.875 of a bit after the bit begins: over 188 ps of the 250 ps | anywhere from 0.125 to 0.75 of a bit after the bit begins: over 156 ps of the 250 ps |
+| faster | deserializes at 6 Gb/s, the fastest tried | deserializes at 5 Gb/s, not at 5.5 |
+| slow corner (ss transistors, 1.08 V, 125 C) | does not deserialize at 4 Gb/s; does at 3 | does not deserialize at 4 Gb/s; does at 3 |
+| fast corner (ff transistors, 1.32 V, -40 C) | deserializes | deserializes |
+
+The pattern generator (the sequence of 2^7 - 1 bits) with its 8:1 tree:
+
+| | as cells | from the layout |
+|---|---|---|
+| what it is | 57 cells: 25 flip-flops, 7 latches, 7 multiplexers, 8 exclusive-NOR gates, 6 buffers, 3 inverters and a tie cell, which cover 1776 um2 | the same cells placed and routed: 51.1 x 51.1 um (2613 um2), its rows 92% cells, 1498 um of wire |
+| checks | | routed with no violations; clean on the PDK's KLayout design rules (density left out); the 1138 transistors extracted are the netlist's, net for net; 522 fF of wiring |
+| at 4 Gb/s | sends its pattern; the eye is 193 ps of the 250 ps wide and 1.20 V high | sends its pattern; the eye is 186 ps of the 250 ps wide and 1.19 V high |
+| supply at 1.2 V | 1.47 mW, 0.37 pJ a bit | 1.80 mW, 0.45 pJ a bit |
+| faster | sends its pattern at 6 Gb/s (eye 104 ps of 167 ps), the fastest tried | sends its pattern at 5 Gb/s (eye 133 ps of 200 ps), not at 5.5 |
+| slow corner (ss transistors, 1.08 V, 125 C) | does not send its pattern at 4 Gb/s; does at 3 (eye 246 ps of 333 ps) | does not send its pattern at 4 Gb/s; does at 3 (eye 232 ps of 333 ps) |
+| fast corner (ff transistors, 1.32 V, -40 C) | sends its pattern; eye 216 ps wide | sends its pattern; eye 211 ps wide |
+
+As in the serializer's tree, the clocks are taken where each path has its
+time:
+
+- **Stage 1 has the clock through a buffer, and the first divider has it
+  inverted from the pin**, a buffer's delay earlier. Stage 2 is clocked by
+  that divider and so takes stage 1's two streams about half way between
+  their changes, with a bit's time on either side; each later divider is
+  clocked by the inverter of the one before, and changes while the stage
+  before holds its outputs.
+- **The first divider is two flip-flops with one input**, as in the
+  serializer's tree: one goes round the loop that divides, and the other
+  drives stage 2.
+
+The first cell takes a bit in a flip-flop on the clock's rising edge and the
+next in a latch as the clock falls, both a buffer's delay after the edge at
+the pin. As cells the words are right with that edge anywhere from an eighth
+to seven eighths of the way through the bit, and with the layout's wires
+from an eighth to three quarters, 156 ps of the 250; with the edge on the
+bit's own boundary they are wrong. Whatever makes the bits has to put the
+edge there: in the model the decision block does, half a symbol after each
+decision.
+
+What gives out first from the layout is the first divider, as in the
+serializer's tree: at 5.5 Gb/s the extracted circuit's word clock comes
+every 12 bits and not every 8, though as cells alone the tree still counts
+at 6 Gb/s, the fastest tried. Its loop's inverter has more to drive here
+than there: both of the first divider's flip-flops and the next divider's
+clock. The slow corner at 4 Gb/s fails the same way.
+
+The pattern's flip-flops step on the falling edge of the tree's word clock,
+half a word from where the tree takes the word, and the gates between them
+have the rest of the word's time, so the pattern generator is as fast as its
+tree: from the layout its word clock, too, loses count at 5.5 Gb/s. It is 17
+cells more than the tree alone: eight flip-flops, eight gates and the
+inverter that clocks them. From the layouts that is 0.28 mW more at 4 Gb/s,
+1.80 mW against the tree's 1.52, and 700 um2 more of block. A longer pattern
+is more flip-flops: the sequence of 2^31 - 1 bits holds 31 where this one
+holds 8, which makes 82 cells and 2932 um2 of them (not laid out).
+
+What these leave out, beyond what the serializer's tree leaves out: the
+deserializer's bits and its clock are ideal here. In a receiver they come
+from the decision circuit and the timing generator, which do not exist as
+transistors, and how well those can place the clock's edge in the bit is not
+known. The receiver has a second tree for the "dubious" tags, which doubles
+the first's figures. The pattern generator has no checker at the other end:
+the testbench checks what is received.
 
 ## How it has been checked
 
@@ -601,6 +747,21 @@ lane at 4 and at 16 Gb/s, trees of one stage and of five, a lane with the
 repair's framer, and a lane beside neighbours that send from trees too. The
 line is within 0.2 to 0.4% of the swing of the engine's once the tree's
 delay is allowed for.
+
+So do links whose deserializer is the tree (`--des tree`), and there the
+words are checked too: a lane with words of 2, 8 and 16 bits, with a tree at
+the other end as well, and the lanes of a module. On Icarus Verilog the
+decision block gives the bits it decided as words, in order, for words of 2
+to 64 bits, each word as many bits after its first as the block says. The
+pattern generator (`--pattern`) sends its sequence through the shift
+register and through the tree, with a repair's parity and without, for
+every sequence it has, and holds while it is told to; a link sent its own
+pattern, of 2^7 - 1 bits through a shift register and of 2^31 - 1 through
+trees at both ends, recovers it without error, the line again as the engine
+has it. The twins' netlists are also run as gates, on Icarus Verilog with
+the PDK's own Verilog models of the cells, before any transistor is
+simulated: the deserializer's words are its bits in order, the pattern
+generator sends its pattern, and the serializer's tree its words.
 
 The BER estimate has been compared with a Monte Carlo of the decision rule at
 noise levels where errors can be counted; they agree to a few percent.
@@ -1137,14 +1298,16 @@ which `pgrin twin` puts in the `twins` directory).
 - The model has been simulated on vamos only, not on a commercial Verilog-AMS
   simulator.
 - Twins of the other blocks, corners and mismatch for the integrator's,
-  supply pins on the blocks, and a layout of anything but the serializer's
-  tree.
-- The serializer beyond its block. The tree (`--ser tree`) has cells and a
-  layout, and the circuit extracted from the layout serializes at 4 Gb/s on
-  SG13G2 at the typical and fast corners; at the slow corner it reaches
-  3 Gb/s, not 4. The extraction has no capacitance between wires and ideal
-  supplies, nothing drives a pad from the block, and it has not been placed
-  beside anything else. The framer of a repair, the receiver's deserializer
-  and the repair logic have not been mapped to cells at all. The default
-  serializer is still the shift register, which those cells take to
-  1.3 Gb/s.
+  supply pins on the blocks, and a layout of anything but the three blocks
+  in standard cells.
+- The serializer, the deserializer and the pattern generator beyond their
+  blocks. The trees (`--ser tree`, `--des tree`) and the pattern generator
+  (`--pattern`) have cells and layouts, and the circuits extracted from the
+  layouts work at 4 Gb/s on SG13G2 at the typical and fast corners, and up
+  to 5 Gb/s; at the slow corner they reach 3 Gb/s, not 4. The extractions
+  have no capacitance between wires and ideal supplies, nothing drives a pad
+  from a block, the deserializer's bits and clock are ideal, and no block
+  has been placed beside another. The framer of a repair and the repair
+  logic have not been mapped to cells at all, and the pattern generator has
+  no checker. The default serializer and deserializer are still the shift
+  registers; the serializer's, in those cells, goes to 1.3 Gb/s.

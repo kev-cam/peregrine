@@ -11,7 +11,7 @@ only wire blocks together.  A block is therefore the unit that a transistor
 twin replaces: same name, same ports.
 """
 
-from .. import channel
+from .. import channel, pattern
 from ..engine import timing_class, full_scale
 from ..spec import eng
 
@@ -196,6 +196,105 @@ endmodule
 endmodule
 """.format(n=n, wm1=w - 1)
     return out
+
+
+def des_latency(spec):
+    """Bits from the edge that takes the first bit of a word to the edge of
+    the deserializer's word clock that gives the word (a tree's)."""
+    return 3 * spec.word // 2 - 2
+
+
+def _tree_deserializer(design):
+    """The deserializer as a tree of 1:2 cells: {file: text}."""
+    s = design.spec
+    n, w = s.name, s.word
+    k = w.bit_length() - 1
+    body = []
+    for j in range(2, k + 1):
+        body.append("  reg c%d = 1'b0;" % j)
+    for j in range(2, k + 1):
+        body.append("  always @(negedge %s) c%d <= ~c%d;" % ("clk" if j == 2 else "c%d" % (j - 1), j, j))
+    for j in range(1, k + 1):
+        cells = 1 << (j - 1)
+        ck = "clk" if j == 1 else "c%d" % j
+        vec = "" if cells == 1 else "[%d:0] " % (cells - 1)
+        src = "d" if j == 1 else "s%d" % (j - 1)
+        body.append("  // Stage %d: %d cell%s on %s, whose period is %d bits." % (j, cells, "" if cells == 1 else "s", ck, 1 << j))
+        body.append("  reg %sm%d = 0, o%d = 0, e%d = 0;" % (vec, j, j, j))
+        body.append("  always @(%s or %s) if (%s) m%d <= %s;" % (ck, src, ck, j, src))
+        body.append("  always @(posedge %s) begin o%d <= m%d; e%d <= %s; end" % (ck, j, j, j, src))
+        body.append("  wire [%d:0] s%d = {e%d, o%d};" % (2 * cells - 1, j, j, j))
+    return {n + "_dtree.v": _header(design, (n + "_dtree", "deserializer's tree"), "Digital") + """`timescale 1fs/1fs
+
+// A tree of 1:2 cells on divided clocks: the first bit taken is w bit 0.
+// clk is at half the bit rate, and a bit is taken on each of its edges, so
+// its two halves must be the same length and its edges must fall inside the
+// bits.  The word is new on the rising edge of wclk, the word clock the tree
+// makes: take it on the falling one.
+//
+// Each 1:2 cell takes a bit on the falling edge of its clock, in a latch (m)
+// that is open while the clock is high, and the next on the rising edge, in a
+// flip-flop (e); the same rising edge moves the first from the latch to a
+// flip-flop (o), so the two leave together, o the earlier.  Stage j's clock
+// has one period for 2**j bits and changes on the falling edges of stage
+// j-1's, half way between the changes of what it takes; stage {k}'s outputs
+// are the word.  The word is given {lat} bits after the edge that took its
+// first bit.
+module {n}_dtree (clk, d, wclk, w);
+  input clk, d;
+  output wclk;
+  output [{wm1}:0] w;
+{body}
+  assign wclk = {wclk};
+  assign w = s{k};
+endmodule
+""".format(n=n, wm1=w - 1, k=k, lat=des_latency(s), body="\n".join(body), wclk="clk" if k == 1 else "c%d" % k)}
+
+
+def _pattern_generator(design):
+    """The generator of the IP's test pattern: {file: text}."""
+    s = design.spec
+    n, w, order = s.name, s.word, s.pattern
+    tap = pattern.POLYNOMIALS[order]
+    held = pattern.length(order, w)
+
+    def bit(kind, i):
+        return "%s[%d]" % (kind, i)
+
+    nxt = ["  assign x[%d] = ~(%s ^ %s);" % (i, bit(*a), bit(*b)) for i, (a, b) in enumerate(pattern.terms(order, w))]
+
+    def listed(names, indent):
+        """The names in a concatenation, eight to a line."""
+        rows = [", ".join(names[i:i + 8]) for i in range(0, len(names), 8)]
+        return (",\n" + indent).join(rows)
+
+    tree = s.ser == "tree"
+    return {n + "_pat.v": _header(design, (n + "_pat", "test pattern generator"), "Digital") + """`timescale 1fs/1fs
+
+// A test pattern for the transmitter: the pseudo-random sequence of
+// 2**{order} - 1 bits (x^{order} + x^{tap} + 1), inverted, a word at a time.  Each bit is
+// the inverse of the sum of the bits {order} and {tap} places before it, so that
+// the reset, all zeros, is a state the sequence goes through.  a holds the
+// last {held} bits made, a[0] the latest; the word is the latest {w} of them, w
+// bit 0 the first to go.  It steps on the falling edge of clk while next is
+// high: give it {clkname} for clk and tnext for next, and its w
+// to tdata.  rstb low holds it at its start.
+module {n}_pat (clk, rstb, next, w);
+  input clk, rstb, next;
+  output [{wm1}:0] w;
+  reg [{hm1}:0] a = 0;
+  wire [{wm1}:0] x;                           // the next word, bit 0 the first to go
+{nxt}
+  assign w = {{{wbits}}};
+  always @(negedge clk or negedge rstb)
+    if (!rstb) a <= 0;
+    else if (next) a <= {{{abits}}};
+endmodule
+""".format(n=n, order=order, tap=tap, held=held, w=w, wm1=w - 1, hm1=held - 1, nxt="\n".join(nxt),
+           clkname="the serializer's word clock (tclk)" if tree else "the transmitter's clock",
+           wbits=listed(["a[%d]" % i for i in range(w)], "              "),
+           abits=listed((["a[%d:0]" % (held - w - 1)] if held > w + 1 else ["a[0]"] if held == w + 1 else [])
+                        + ["x[%d]" % i for i in range(w)], "                    "))}
 
 
 def matcher_names(design):
@@ -502,6 +601,7 @@ endmodule
     # A lane with a skew trim also tells its trim detector which mismatch to
     # keep: by direction of the edge and by where the training put the window.
     trn = s.trim_steps > 0
+    dtree = s.des == "tree"
     out[n + "_des.v"] = _header(design, (n + "_des", "decision, deserializer and alignment strobes"),
                                 "Digital") + """`timescale 1fs/1fs
 
@@ -510,21 +610,17 @@ endmodule
 // trust: such a bit is tagged dubious.  On an edge (a bit that differs from
 // the one before) the alignment block is told to keep the winner's mismatch,
 // by direction of the edge and by the half of the amplitude dither (gd)
-// the symbol was matched with.  rdata fills from bit 0; rvalid is high for
-// one symbol when a word is complete.{trnnote}
+// the symbol was matched with.  {wordnote}{trnnote}
 module {n}_des (smp, rst, c, ql, qh, sync_en, bitv, dub, rdata, rdub, rvalid,
                s1p, s1m, s0p, s0m, gd{trnports});
   input smp, rst, sync_en;
   input [{cm1}:0] c, ql, qh;
   output bitv, dub, rvalid, s1p, s1m, s0p, s0m, gd;
   output [{wm1}:0] rdata, rdub;{trndecl}
-  reg bitv = 1'b0, dub = 1'b0, rvalid = 1'b0;
-  reg r1p = 1'b0, r1m = 1'b0, r0p = 1'b0, r0m = 1'b0, gd_r = 1'b0;
-  reg [{wm1}:0] rdata = 0, rdub = 0, sr = 0, sd = 0;
+{wordregs}
   parameter integer TSTB = {tstb};            // fs, width of an alignment strobe
   reg prev = 1'b0, b, q;
-  integer n = 0;
-  assign s1p = r1p;
+{wordcount}  assign s1p = r1p;
   assign s1m = r1m;
   assign s0p = r0p;
   assign s0m = r0m;
@@ -534,14 +630,7 @@ module {n}_des (smp, rst, c, ql, qh, sync_en, bitv, dub, rdata, rdub, rvalid,
     q = {qsel};
     bitv <= b;
     dub <= q;
-    sr = {{b, sr[{wm1}:1]}};
-    sd = {{q, sd[{wm1}:1]}};
-    if (n == {wm1}) begin
-      rdata <= sr; rdub <= sd; rvalid <= 1'b1; n = 0;
-    end else begin
-      rvalid <= 1'b0; n = n + 1;
-    end
-    if (sync_en && b != prev) begin
+{wordfill}    if (sync_en && b != prev) begin
       if (b) begin
         if (gd_r) r1p = 1'b1; else r1m = 1'b1;
       end else begin
@@ -555,8 +644,35 @@ module {n}_des (smp, rst, c, ql, qh, sync_en, bitv, dub, rdata, rdub, rvalid,
   // The amplitude dither changes sign while the integrators are being reset.
   // Written so that an unknown value cannot persist.
   always @(posedge rst) gd_r <= (gd_r === 1'b1) ? 1'b0 : 1'b1;
-endmodule
+{wordtree}endmodule
 """.format(n=n, cm1=len(design.contexts) - 1, wm1=s.word - 1, tstb=_fs(0.75 * design.tick),
+           wordnote=("rdata fills from bit 0; rvalid is high for\n// one symbol when a word is complete."
+                     if not dtree else
+                     "The bits and their dubious tags each go\n"
+                     "// through a tree of 1:2 cells ({n}_dtree) on hck, a clock at half the bit rate with\n"
+                     "// an edge half a symbol after each decision.  rdata and rdub are new on the\n"
+                     "// rising edge of rvalid, the trees' word clock, bit 0 the first taken: take\n"
+                     "// them on its falling edge.".format(n=n)),
+           wordregs=("  reg bitv = 1'b0, dub = 1'b0, rvalid = 1'b0;\n"
+                     "  reg r1p = 1'b0, r1m = 1'b0, r0p = 1'b0, r0m = 1'b0, gd_r = 1'b0;\n"
+                     "  reg [{wm1}:0] rdata = 0, rdub = 0, sr = 0, sd = 0;".format(wm1=s.word - 1) if not dtree else
+                     "  reg bitv = 1'b0, dub = 1'b0, hck = 1'b0;\n"
+                     "  reg r1p = 1'b0, r1m = 1'b0, r0p = 1'b0, r0m = 1'b0, gd_r = 1'b0;\n"
+                     "  wire dvalid;\n"
+                     "  parameter integer THALF = {half};          // fs, half a symbol".format(half=_fs(design.ui) // 2)),
+           wordcount="  integer n = 0;\n" if not dtree else "",
+           wordfill=("    sr = {{b, sr[{wm1}:1]}};\n"
+                     "    sd = {{q, sd[{wm1}:1]}};\n"
+                     "    if (n == {wm1}) begin\n"
+                     "      rdata <= sr; rdub <= sd; rvalid <= 1'b1; n = 0;\n"
+                     "    end else begin\n"
+                     "      rvalid <= 1'b0; n = n + 1;\n"
+                     "    end\n".format(wm1=s.word - 1) if not dtree else ""),
+           wordtree=("" if not dtree else
+                     "  // The deserializers' clock: an edge half a symbol after each decision.\n"
+                     "  always @(posedge smp) #(THALF) hck = ~hck;\n"
+                     "  {n}_dtree u_data (.clk(hck), .d(bitv), .wclk(rvalid), .w(rdata));\n"
+                     "  {n}_dtree u_dub  (.clk(hck), .d(dub), .wclk(dvalid), .w(rdub));\n".format(n=n)),
            trnnote=("\n// While the lane's trim is trained (train), an edge's winning mismatch is also\n"
                     "// kept by where the training had put the window: late (td) or early."
                     if trn else ""),
@@ -578,6 +694,10 @@ endmodule
            bsel=("prev ? c[1] : c[0]" if hist else "c[0]"),
            qsel=("prev ? (ql[1] & ~qh[1]) : (ql[0] & ~qh[0])" if hist else "ql[0] & ~qh[0]"))
 
+    if dtree:
+        out.update(_tree_deserializer(design))
+    if s.pattern:
+        out.update(_pattern_generator(design))
     if s.ser == "tree":
         out.update(_tree_serializer(design))
     elif s.repair:
@@ -734,6 +854,9 @@ def _testbench(design):
     half = ui_fs // 2
     coupled = channel.coupled(s)
     tree = s.ser == "tree"
+    dtree = s.des == "tree"
+    order = s.pattern
+    tap = pattern.POLYNOMIALS[order] if order else 0
 
     def clock(name, go=None):
         if tree:
@@ -780,7 +903,7 @@ def _testbench(design):
     return _header(design, (n + "_tb", "link testbench"), "Testbench") + """`timescale 1fs/1fs
 
 // A PRBS7 stream through {n}_tx, the channel and {n}_rx, checked against
-// itself.{treenote}  Plusargs are not used: the defines below set the run.
+// itself.{treenote}{dtreenote}  Plusargs are not used: the defines below set the run.
 //   PGRIN_UI_FS     symbol period, fs
 //   PGRIN_SKEW_FS   receiver clock offset from the transmitter's, fs
 {xhelp}//   PGRIN_COARSE    receiver coarse tick (the generator's value by default)
@@ -788,7 +911,7 @@ def _testbench(design):
 //   PGRIN_SETTLE    symbols before errors count
 //   PGRIN_HOLD      defined: the alignment loops stay where they start, as in
 //                   a lane whose alignment is set by another's
-`ifndef PGRIN_SKEW_FS
+{pathelp}`ifndef PGRIN_SKEW_FS
  `define PGRIN_SKEW_FS 0
 `endif
 {xdef}`ifndef PGRIN_COARSE
@@ -815,8 +938,8 @@ module {n}_tb;
 `endif
   integer i;
   integer nbits = 0, nerr = 0, ndub = 0, nones = 0, seen = 0;
-
-  {n}_tx   u_tx   (.clk(clk_tx), .tdata(tdata), .tnext(tnext),{ctclk} .pad(pad_tx));
+{worddecl}{patdecl}
+  {n}_tx   u_tx   (.clk(clk_tx), .tdata({tword}), .tnext(tnext),{ctclk} .pad(pad_tx));
 {xinst}  {n}_chan u_chan (.a(pad_tx), .b(pad_rx){xports});
   {n}_rx   u_rx   (.pad(pad_rx), .clk(clk_rx), .init(init), .sync_en(sync_en), .coarse(coarse),
       .bitv(bitv), .bclk(bclk), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),
@@ -861,26 +984,70 @@ module {n}_tb;
     seen = seen + 1;
     if (seen > `PGRIN_SETTLE) begin
       nbits = nbits + 1;
-      if (bitv !== (chk[6] ^ chk[5])) nerr = nerr + 1;
-      if (dub === 1'b1) ndub = ndub + 1;
+{bitcheck}      if (dub === 1'b1) ndub = ndub + 1;
       if (bitv === 1'b1) nones = nones + 1;
     end
     chk = {{chk[5:0], bitv}};
-    if (seen == `PGRIN_NSYM) begin
+{patshift}    if (seen == `PGRIN_NSYM) begin
       $display("PGRIN bits=%0d errors=%0d dubious=%0d ones=%0d", nbits, nerr, ndub, nones);
-      // A stuck output also satisfies the XOR check, so the ones must be
+{wordsay}      // A stuck output also satisfies the XOR check, so the ones must be
       // about half the bits as well.
-      if (nerr == 0 && nbits > 0 && 3 * nones > nbits && 3 * nones < 2 * nbits)
+      if (nerr == 0 && nbits > 0 && 3 * nones > nbits && 3 * nones < 2 * nbits{wordok})
         $display("PGRIN PASS");
       else $display("PGRIN FAIL");
       $finish;
     end
   end
-endmodule
+{wordcheck}endmodule
 """.format(n=n, wm1=s.word - 1, w=s.word, ui=ui_fs, half=half, coarse=b["tgen"]["coarse"],
            wtclk="tclk, " if tree else "", ctclk=" .tclk(tclk)," if tree else "",
            txclock=clock("clk_tx", "tgo"), first=first, tgo="\n  reg tgo = 1'b0;" if tree else "",
            take=("always @(negedge tclk) if (tnext && tgo) next_word;" if tree
                  else "always @(posedge clk_tx) if (tnext) next_word;"),
            treenote=("  The transmitter's clock is at half the\n// bit rate, and words are given on the "
-                     "falling edge of its word clock." if tree else ""), **xtext)
+                     "falling edge of its word clock." if tree else ""),
+           dtreenote=("  The words the receiver gives\n// (rdata, taken on the falling edge of rvalid, its "
+                      "word clock) are checked\n// the same way." if dtree else ""),
+           pathelp=("//   PGRIN_PATTERN   defined: the words are the IP's own test pattern's ({n}_pat), the\n"
+                    "//                   sequence of 2**{o} - 1 bits inverted, and are checked as that\n"
+                    .format(n=n, o=order) if order else ""),
+           worddecl=("  reg [{om1}:0] wchk = 0;\n  integer j, nwords = 0, nwerr = 0, wseen = 0;\n"
+                     .format(om1=max(order, 7) - 1) if dtree else ""),
+           patdecl=("""`ifdef PGRIN_PATTERN
+  // The IP's own pattern in place of the testbench's words.
+  reg [{om1}:0] pchk = 0;
+  wire [{wm1}:0] tword;
+  {n}_pat  u_pat  (.clk({pclk}), .rstb(1'b1), .next({pnext}), .w(tword));
+`else
+  wire [{wm1}:0] tword = tdata;
+`endif
+""".format(n=n, om1=order - 1, wm1=s.word - 1, pclk="tclk" if tree else "clk_tx",
+           pnext="tnext && tgo" if tree else "tnext") if order else ""),
+           tword="tword" if order else "tdata",
+           bitcheck=("      if (bitv !== (chk[6] ^ chk[5])) nerr = nerr + 1;\n" if not order else
+                     "`ifdef PGRIN_PATTERN\n"
+                     "      if (bitv !== ~(pchk[{o}] ^ pchk[{t}])) nerr = nerr + 1;\n"
+                     "`else\n"
+                     "      if (bitv !== (chk[6] ^ chk[5])) nerr = nerr + 1;\n"
+                     "`endif\n".format(o=order - 1, t=tap - 1)),
+           patshift=("`ifdef PGRIN_PATTERN\n    pchk = {{pchk[{o}:0], bitv}};\n`endif\n".format(o=order - 2)
+                     if order else ""),
+           wordsay=('      $display("PGRIN words=%0d worderrors=%0d", nwords, nwerr);\n' if dtree else ""),
+           wordok=" && nwerr == 0 && nwords > 0" if dtree else "",
+           wordcheck=("""  // The receiver's words, taken on the falling edge of its word clock: bit 0 is
+  // the first received, and the bits check themselves as above.
+  always @(negedge rvalid) if (init === 1'b0 && seen > `PGRIN_SETTLE) begin
+    for (j = 0; j < {w}; j = j + 1) begin
+{expect}      wchk = {{wchk[{top}:0], rdata[j]}};
+      wseen = wseen + 1;
+    end
+    nwords = nwords + 1;
+  end
+""".format(w=s.word, top=max(order, 7) - 2,
+           expect=("      if (wseen >= 7 && rdata[j] !== (wchk[6] ^ wchk[5])) nwerr = nwerr + 1;\n" if not order else
+                   "`ifdef PGRIN_PATTERN\n"
+                   "      if (wseen >= {o1} && rdata[j] !== ~(wchk[{o}] ^ wchk[{t}])) nwerr = nwerr + 1;\n"
+                   "`else\n"
+                   "      if (wseen >= 7 && rdata[j] !== (wchk[6] ^ wchk[5])) nwerr = nwerr + 1;\n"
+                   "`endif\n".format(o1=order, o=order - 1, t=tap - 1))) if dtree else ""),
+           **xtext)

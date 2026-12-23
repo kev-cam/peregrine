@@ -6,6 +6,8 @@
 from dataclasses import dataclass, asdict
 import re
 
+from .pattern import POLYNOMIALS as PATTERNS
+
 _SI = {
     "T": 1e12, "G": 1e9, "M": 1e6, "k": 1e3, "K": 1e3, "": 1.0,
     "m": 1e-3, "u": 1e-6, "n": 1e-9, "p": 1e-12, "f": 1e-15, "a": 1e-18,
@@ -164,6 +166,11 @@ class LinkSpec:
     ser: str = "shift"               # the serializer: "shift", a shift register on a clock at the bit
                                      # rate, or "tree", a tree of 2:1 multiplexers on divided clocks,
                                      # whose input clock is at half the bit rate
+    des: str = "shift"               # the deserializer: "shift", a shift register that fills at the bit
+                                     # rate, or "tree", a tree of 1:2 cells on divided clocks, which
+                                     # takes a bit on each edge of a clock at half the bit rate
+    pattern: int = 0                 # the order of the test pattern the IP makes for itself (a
+                                     # pseudo-random sequence of 2**order - 1 bits); 0 = none
 
     @property
     def mismatch(self):
@@ -281,6 +288,13 @@ class LinkSpec:
         if self.ser == "tree" and self.word & (self.word - 1):
             # Each stage of the tree halves the streams: the word is a power of two.
             raise ValueError("a tree serializer takes words of 2, 4, 8, 16 ... bits (word is %d)" % self.word)
+        if self.des not in ("shift", "tree"):
+            raise ValueError("des is shift or tree")
+        if self.des == "tree" and self.word & (self.word - 1):
+            raise ValueError("a tree deserializer gives words of 2, 4, 8, 16 ... bits (word is %d)" % self.word)
+        if self.pattern and self.pattern not in PATTERNS:
+            raise ValueError("pattern is one of %s (the order of the sequence), or 0 for none"
+                             % ", ".join(str(n) for n in sorted(PATTERNS)))
         if self.temperature < 0 or self.rx_gm < 0 or self.cmp_noise < 0:
             raise ValueError("temperature, rx_gm and cmp_noise must not be negative")
         if self.c_int <= 0:

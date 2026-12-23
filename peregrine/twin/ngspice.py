@@ -46,6 +46,14 @@ def compile_models(cache_dir, pdk_root=None):
     return out
 
 
+def _threads():
+    """A line that tells ngspice how many threads to evaluate devices with:
+    $PGRIN_NGSPICE_THREADS, or nothing (ngspice's own choice).  Several runs
+    at once ($PGRIN_JOBS) are better off with few threads each."""
+    n = os.environ.get("PGRIN_NGSPICE_THREADS", "")
+    return "set num_threads=%d\n" % int(n) if n.isdigit() and int(n) > 0 else ""
+
+
 class Trace:
     """One node's waveform, with the calls the twin's measurements use."""
 
@@ -98,12 +106,21 @@ def run(netlist, node, tstep, tstop, cache_dir, pdk_root=None, timeout=600.0):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=3000.0, corner="mos_tt",
+def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None, corner="mos_tt",
           temp=None):
     """Simulate `netlist` at a corner of the PDK's library and return
     (time, [the waveform of each of `signals`]); a signal is what ngspice
     calls it, v(node) or i(source).
+
+    timeout: seconds the run may take; by default $PGRIN_NGSPICE_TIMEOUT, or
+    three hours (a circuit extracted from a layout, on one thread of a
+    machine that is running a dozen others, takes the better part of one).
     """
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("PGRIN_NGSPICE_TIMEOUT", "") or 10800.0)
+        except ValueError:
+            timeout = 10800.0
     models = compile_models(cache_dir, pdk_root)
     lib = os.path.join(sg13g2.pdk_root(pdk_root), sg13g2.PDK, "libs.tech", "ngspice", "models")
     work = tempfile.mkdtemp(prefix="pgrin-ngspice-")
@@ -117,8 +134,8 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=3000
                     ".lib cornerMOSlv.lib %s\n.temp %g\n%s\n.save %s\n.end\n"
                     % (corner, sg13g2.TEMP if temp is None else temp, netlist, " ".join(signals)))
         with open(os.path.join(work, "run.sp"), "w") as f:
-            f.write("* run\n.control\n%s\nsource deck.cir\ntran %.6g %.6g\nwrdata out.txt %s\nquit\n.endc\n.end\n"
-                    % ("\n".join("osdi " + m for m in models), tstep, tstop, " ".join(signals)))
+            f.write("* run\n.control\n%s%s\nsource deck.cir\ntran %.6g %.6g\nwrdata out.txt %s\nquit\n.endc\n.end\n"
+                    % (_threads(), "\n".join("osdi " + m for m in models), tstep, tstop, " ".join(signals)))
         proc = subprocess.Popen(["ngspice", "-b", "run.sp"], cwd=work, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, universal_newlines=True, start_new_session=True)
         try:
