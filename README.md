@@ -1002,3 +1002,9 @@ which `pgrin twin` puts in the `twins` directory).
   simulator.
 - Twins of the other blocks, corners and mismatch for the one that exists,
   supply pins on the blocks, and layout.
+- A serializer for the rate. `<name>_ser` is a shift register clocked at the
+  bit rate. Mapped as it is to SG13G2's standard cells (26 of them for 8-bit
+  words, 789 um2; yosys, then ngspice with the PDK's cell netlists and
+  models, typical corner, no wiring) it serializes up to 1.3 Gb/s for
+  0.69 mW and fails at 1.4. A 4 Gb/s lane on that process needs a
+  multiplexer tree on divided clocks, which the generator does not write.

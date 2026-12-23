@@ -453,7 +453,8 @@ module {n}_ser (clk, tdata, tnext, d);
   reg tnext = 1'b0, d_r = 1'b0, par = 1'b0;
   reg [{wm1}:0] sh = 0;
   parameter integer NDATA = {nd};             // data bits of a block
-  integer n = 0, k = 0;
+  reg [{nm1}:0] n = 0;                        // place in the word
+  reg [{km1}:0] k = 0;                        // place in the block
   assign d = d_r;
   always @(posedge clk) begin
     if (k == NDATA) begin
@@ -475,7 +476,8 @@ module {n}_ser (clk, tdata, tnext, d);
   end
 endmodule
 """.format(n=n, wm1=s.word - 1, nd=s.repair, nb=s.block, words=s.repair // s.word,
-           pl="" if s.repair == s.word else "s")
+           pl="" if s.repair == s.word else "s", nm1=max(1, (s.word - 1).bit_length()) - 1,
+           km1=s.repair.bit_length() - 1)
     else:
         out[n + "_ser.v"] = _header(design, (n + "_ser", "serializer"), "Digital") + """`timescale 1fs/1fs
 
@@ -487,7 +489,7 @@ module {n}_ser (clk, tdata, tnext, d);
   output tnext, d;
   reg tnext = 1'b0, d_r = 1'b0;
   reg [{wm1}:0] sh = 0;
-  integer n = 0;
+  reg [{nm1}:0] n = 0;                        // place in the word
   assign d = d_r;
   always @(posedge clk) begin
     if (n == 0) begin
@@ -499,7 +501,7 @@ module {n}_ser (clk, tdata, tnext, d);
     n = (n == {wm1}) ? 0 : n + 1;
   end
 endmodule
-""".format(n=n, wm1=s.word - 1)
+""".format(n=n, wm1=s.word - 1, nm1=max(1, (s.word - 1).bit_length()) - 1)
 
     # ------------------------------------------------------------- structural
     out[n + "_tx.vams"] = _header(design, (n + "_tx", "transmitter"), "Structural") + """`timescale 1fs/1fs
