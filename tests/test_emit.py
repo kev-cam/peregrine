@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from peregrine import engine
 from peregrine.cli import main
 from peregrine.emit import write_all
-from peregrine.emit.vams import emit_blocks, matcher_names
+from peregrine.emit.vams import emit_blocks, matcher_names, ser_latency
 from peregrine.spec import LinkSpec
 
 
@@ -994,6 +994,205 @@ class TestRepairLogic(unittest.TestCase):
             self.assertEqual(r[0] % nb, nb - 1)                 # it ends at a parity bit as sent
             self.assertEqual(r[4], sum(b << i for i, b in enumerate(sent[r[0] - nd:r[0]])))
             self.assertEqual(r[3], 0)
+
+
+class TestEmitTree(unittest.TestCase):
+    """The serializer as a tree of 2:1 multiplexers (--ser tree)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.design = engine.design_link(LinkSpec(name="hobby", word=8, ser="tree"))
+        cls.texts = emit_blocks(cls.design)
+        write_all(cls.design, cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_the_tree_has_a_stage_for_each_halving_of_the_word(self):
+        tree = self.texts["hobby_tree.v"]
+        self.assertIn("module hobby_tree (clk, w, wclk, d);", tree)
+        # Stage 3 takes the word, four cells of it; stage 1 is the one cell that sends.
+        self.assertIn("always @(posedge c3) begin p3 <= w[3:0]; b3 <= w[7:4]; end", tree)
+        self.assertIn("always @(posedge c2) begin p2 <= s3[1:0]; b2 <= s3[3:2]; end", tree)
+        self.assertIn("always @(posedge clk) begin p1 <= s2[0]; b1 <= s2[1]; end", tree)
+        # A latch holds one input while the other is sent; a bit goes out on each edge of the clock.
+        self.assertIn("always @(clk or b1) if (!clk) n1 = b1;", tree)
+        self.assertIn("assign d = clk ? n1 : p1;", tree)
+        # Each divided clock changes on the rising edges of the one before.
+        self.assertIn("always @(posedge clk) c2 <= ~c2;", tree)
+        self.assertIn("always @(posedge c2) c3 <= ~c3;", tree)
+        self.assertIn("assign wclk = c3;", tree)
+        self.assertNotIn("c4", tree)
+
+    def test_the_serializer_gives_its_word_clock(self):
+        ser = self.texts["hobby_ser.v"]
+        self.assertIn("module hobby_ser (clk, tdata, tnext, tclk, d);", ser)
+        self.assertIn("hobby_tree u_tree (.clk(clk), .w(tdata), .wclk(tclk), .d(d));", ser)
+        self.assertIn("assign tnext = 1'b1;", ser)
+        self.assertNotIn("hobby_frm.v", self.texts)
+        self.assertIn("module hobby_tx (clk, tdata, tnext, tclk, pad);", self.texts["hobby_tx.vams"])
+
+    def test_the_testbench_clocks_it_at_half_the_bit_rate(self):
+        tb = self.texts["hobby_tb.vams"]
+        ui = int(round(self.design.ui * 1e15))
+        self.assertIn("forever begin clk_tx = ~clk_tx; #(%d) ; end" % ui, tb)
+        # The words are counted from the clock's first edge, and the first is given after time 0:
+        # the word clock is a net, and its coming to 0 at time 0 is no edge to give a word on.
+        self.assertIn("always @(negedge tclk) if (tnext && tgo) next_word;", tb)
+        self.assertIn("initial #1 next_word;", tb)
+        self.assertIn("    tgo = 1'b1;\n    forever begin clk_tx", tb)
+        self.assertNotIn("posedge clk_tx", tb)
+        # The receiver's clock is what it was.
+        self.assertIn("forever begin clk_rx = 1'b1; #(%d) clk_rx = 1'b0; #(%d - %d) ; end" % (ui // 2, ui, ui // 2), tb)
+
+    def test_a_shift_register_is_what_it_was(self):
+        texts = emit_blocks(engine.design_link(LinkSpec(name="hobby", word=8)))
+        self.assertNotIn("hobby_tree.v", texts)
+        self.assertIn("module hobby_ser (clk, tdata, tnext, d);", texts["hobby_ser.v"])
+        self.assertIn("always @(posedge clk_tx) if (tnext) next_word;", texts["hobby_tb.vams"])
+        self.assertEqual(ser_latency(LinkSpec(word=8)), 0)
+
+    def test_the_word_is_a_power_of_two(self):
+        with self.assertRaises(ValueError):
+            engine.design_link(LinkSpec(word=12, ser="tree"))
+        with self.assertRaises(ValueError):
+            engine.design_link(LinkSpec(ser="ring"))
+        for word in (2, 4, 16, 64):
+            texts = emit_blocks(engine.design_link(LinkSpec(name="w", word=word, ser="tree")))
+            self.assertIn("assign wclk = %s;" % ("clk" if word == 2 else "c%d" % (word.bit_length() - 1)),
+                          texts["w_tree.v"])
+
+    def test_how_long_a_word_is_in_the_tree(self):
+        self.assertEqual([ser_latency(LinkSpec(word=w, ser="tree")) for w in (2, 4, 8, 16)], [1, 5, 13, 29])
+        # With a repair the framer has it for a word clock first.
+        self.assertEqual(ser_latency(LinkSpec(word=8, ser="tree", repair=64)), 21)
+
+    def test_with_a_repair_a_framer_puts_in_the_parity(self):
+        design = engine.design_link(LinkSpec(name="hobby", word=8, ser="tree", repair=64))
+        texts = emit_blocks(design)
+        frm = texts["hobby_frm.v"]
+        self.assertIn("module hobby_frm (tclk, tdata, tnext, w);", frm)
+        self.assertIn("parameter integer NWORDS = 8;", frm)
+        ser = texts["hobby_ser.v"]
+        self.assertIn("hobby_frm  u_frm  (.tclk(tclk), .tdata(tdata), .tnext(tnext), .w(w));", ser)
+        self.assertIn("hobby_tree u_tree (.clk(clk), .w(w), .wclk(tclk), .d(d));", ser)
+        tb = texts["hobby_tb.vams"]
+        self.assertIn("hobby_tx   u_tx0 (.clk(clk_t0), .tdata(tdata0), .tnext(tnext0), .tclk(tclk0), .pad(pad_t0));", tb)
+        self.assertIn("always @(negedge tclk0) if (tnext0 && tgo0) next_word0;", tb)
+        self.assertIn("initial #1 next_word0;", tb)
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        write_all(design, tmp)
+        if shutil.which("iverilog"):
+            elaborate(self, tmp, texts, "hobby_tb")
+
+    def test_the_report_and_the_summary_say_what_it_is(self):
+        from peregrine.emit.report import report_text, ser_text
+        self.assertIn("| Serializer | A tree of 2:1 multiplexers, 3 stages for words of 8 bits, on a clock of "
+                      "8 GHz (half the bit rate) |", report_text(self.design))
+        self.assertNotIn("| Serializer |", report_text(engine.design_link(LinkSpec(name="hobby", word=8))))
+        self.assertIn("a framer before it puts in the repair's parity",
+                      ser_text(LinkSpec(word=8, ser="tree", repair=64)))
+
+    def test_cli_takes_the_serializer(self):
+        out = os.path.join(self.tmp, "cli")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(main(["gen", "--name", "hobby", "--word", "8", "--ser", "tree", "-o", out]), 0)
+        self.assertIn("serializer        a tree of 2:1 multiplexers, 3 stages", said.getvalue())
+        self.assertTrue(os.path.isfile(os.path.join(out, "vams", "hobby_tree.v")))
+        with open(os.path.join(out, "hobby.json")) as f:
+            self.assertEqual(json.load(f)["spec"]["ser"], "tree")
+
+    def test_the_link_check_does_not_take_the_tree_s_twin(self):
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(main(["check", self.tmp, "--twin", "tree"]), 2)
+        self.assertIn("run on its own bench by `pgrin twin", said.getvalue())
+
+    @unittest.skipUnless(shutil.which("iverilog"), "iverilog not on PATH")
+    def test_digital_and_structural_modules_elaborate(self):
+        elaborate(self, self.tmp, self.texts, "hobby_tb")
+
+
+TREE_BENCH = r"""`timescale 1fs/1fs
+// The same words to a shift register and to a tree, a bit of each read in the middle of every bit.
+module eq;
+  reg clk1 = 1'b0, clk2 = 1'b0;
+  reg [%(wm1)d:0] ta = 0, tb = 0;
+  reg [6:0] la = 7'h5a, lb = 7'h5a;
+  wire na, nb, tclk, da, db;
+  integer i, m;
+  sh_ser u_a (.clk(clk1), .tdata(ta), .tnext(na), .d(da));
+  tr_ser u_b (.clk(clk2), .tdata(tb), .tnext(nb), .tclk(tclk), .d(db));
+  task next_a; begin for (i = 0; i < %(w)d; i = i + 1) begin ta[i] = la[6] ^ la[5]; la = {la[5:0], la[6] ^ la[5]}; end end endtask
+  task next_b; begin for (i = 0; i < %(w)d; i = i + 1) begin tb[i] = lb[6] ^ lb[5]; lb = {lb[5:0], lb[6] ^ lb[5]}; end end endtask
+  reg go = 1'b0;
+  initial next_a;
+  initial #1 next_b;
+  initial begin #500; forever begin clk1 = 1'b1; #500 clk1 = 1'b0; #500; end end
+  initial begin #500; go = 1'b1; forever begin clk2 = ~clk2; #1000; end end
+  always @(posedge clk1) if (na) next_a;
+  always @(negedge tclk) if (nb && go) next_b;
+  initial begin
+    #1000;
+    for (m = 0; m < %(n)d; m = m + 1) begin $display("B %%b %%b %%b", da, db, tclk); #1000; end
+    $finish;
+  end
+endmodule
+"""
+
+
+@unittest.skipUnless(have_vvp(), "iverilog and a vvp that runs are not on PATH")
+class TestTreeLogic(unittest.TestCase):
+    """The generated tree against the generated shift register (Icarus
+    Verilog): the same words in, the same bits out, the tree's later."""
+
+    def streams(self, word, repair=0, n=2400):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        files = []
+        for name, ser in (("sh", "shift"), ("tr", "tree")):
+            texts = emit_blocks(engine.design_link(LinkSpec(name=name, word=word, ser=ser, repair=repair)))
+            for f in (name + "_ser.v", name + "_tree.v", name + "_frm.v"):
+                if f in texts:
+                    with open(os.path.join(tmp, f), "w") as out:
+                        out.write(texts[f])
+                    files.append(f)
+        with open(os.path.join(tmp, "eq.v"), "w") as f:
+            f.write(TREE_BENCH % dict(w=word, wm1=word - 1, n=n))
+        run = subprocess.run(["iverilog", "-g2005", "-o", "eq.vvp", "eq.v"] + files, cwd=tmp,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        out = subprocess.run(["vvp", "eq.vvp"], cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             universal_newlines=True).stdout
+        rows = [l.split()[1:] for l in out.splitlines() if l.startswith("B ")]
+        self.assertEqual(len(rows), n, out[-400:])
+        return [r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows]
+
+    def same_but_later(self, word, repair=0):
+        shift, tree, _ = self.streams(word, repair)
+        late = ser_latency(LinkSpec(word=word, ser="tree", repair=repair))
+        self.assertEqual(tree[late:], shift[:len(shift) - late], "word %d, repair %d" % (word, repair))
+        # Until its first word is out the tree sends zeros, and the stream is not a stuck one.
+        self.assertEqual(set(tree[:late]), {"0"})
+        self.assertTrue(0.4 * len(shift) < shift.count("1") < 0.6 * len(shift))
+
+    def test_the_tree_sends_what_the_shift_register_sends(self):
+        for word in (2, 4, 8, 16, 64):
+            self.same_but_later(word)
+
+    def test_with_the_repair_s_parity_too(self):
+        # Blocks of one word, of several, and of words of two bits.
+        for word, repair in ((8, 64), (8, 8), (16, 64), (2, 2), (4, 64)):
+            self.same_but_later(word, repair)
+
+    def test_the_word_clock_has_one_period_for_each_word(self):
+        _, _, tclk = self.streams(8, n=400)
+        rises = [i for i in range(1, len(tclk)) if tclk[i - 1] == "0" and tclk[i] == "1"]
+        self.assertEqual(set(b - a for a, b in zip(rises, rises[1:])), {8})
 
 
 if __name__ == "__main__":

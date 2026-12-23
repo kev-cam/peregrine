@@ -8,6 +8,7 @@ simulations also need vamos.  Sizing and characterizing a twin takes about
 half a minute, the link with four twins about two.
 """
 
+import json
 import math
 import os
 import re
@@ -27,7 +28,7 @@ from peregrine.emit.vams import emit_blocks
 from peregrine.pdk import sg13g2
 from peregrine.spec import LinkSpec
 from peregrine import twin
-from peregrine.twin import bench, dint_sg13g2, ngspice
+from peregrine.twin import bench, dint_sg13g2, ngspice, tree_layout, tree_sg13g2
 
 HAVE_PDK = bool(os.environ.get("PDK_ROOT")) and os.path.isdir(
     os.path.join(os.environ.get("PDK_ROOT", ""), sg13g2.PDK, "libs.tech"))
@@ -414,6 +415,381 @@ class TestTwinOnVamos(unittest.TestCase):
         # they follow the integral of what they are given, with their own gain
         self.assertGreater(res["matchers"]["gain"], 0.5)
         self.assertLess(res["matchers"]["rms"], 0.1 * self.design.spec.int_range)
+
+
+class TestTreeTwinReading(unittest.TestCase):
+    """How the tree twin's bench reads a serializer's output: the bits, the
+    eye, and whether they are the word source's words in order."""
+
+    def line(self, bits, ui, late=None, v=1.2, edge=40e-12, at=0.3e-9):
+        """Bits as a waveform with straight edges; `late` moves each bit's
+        start by so much."""
+        late = np.zeros(len(bits)) if late is None else late
+        t, y = [0.0], [v * bits[0]]
+        for i in range(1, len(bits)):
+            if bits[i] != bits[i - 1]:
+                x = at + i * ui + late[i]
+                t += [x - edge / 2, x + edge / 2]
+                y += [v * bits[i - 1], v * bits[i]]
+        t.append(at + len(bits) * ui)
+        y.append(v * bits[-1])
+        tt = np.linspace(0.0, t[-1], 40 * len(bits))
+        return tt, np.interp(tt, t, y)
+
+    def words(self, word, n, start=0):
+        w, out = start, []
+        for _ in range(n):
+            out += [(w >> i) & 1 for i in range(word)]
+            w = tree_sg13g2.step(w, word)
+        return out
+
+    def test_the_source_goes_through_every_state_but_one(self):
+        for word in (2, 4, 8, 16):
+            w, seen = 0, set()
+            while w not in seen:
+                seen.add(w)
+                w = tree_sg13g2.step(w, word)
+            self.assertEqual((len(seen), w), (2 ** word - 1, 0), word)
+        self.assertEqual(sorted(tree_sg13g2.TAPS), [2, 4, 8, 16, 32, 64])
+
+    def test_bits_are_read_in_the_middle_of_the_eye(self):
+        ui = 250e-12
+        bits = self.words(8, 30)
+        t, v = self.line(bits, ui)
+        got, width, height = tree_sg13g2.read_bits(t, v, ui, 2e-9, 1.2)
+        self.assertIn(tree_sg13g2.in_order(got, 8), (len(got) // 8, len(got) // 8 - 1))
+        self.assertGreater(len(got), 200)
+        self.assertAlmostEqual(width, ui, delta=3e-12)
+        self.assertAlmostEqual(height, 1.2, delta=0.01)
+
+    def test_edges_that_wander_narrow_the_eye(self):
+        ui = 250e-12
+        bits = self.words(8, 30)
+        late = np.where(np.arange(len(bits)) % 2, 25e-12, -25e-12)      # every other bit late
+        t, v = self.line(bits, ui, late)
+        got, width, _ = tree_sg13g2.read_bits(t, v, ui, 2e-9, 1.2)
+        self.assertIn(tree_sg13g2.in_order(got, 8), (len(got) // 8, len(got) // 8 - 1))
+        self.assertAlmostEqual(width, ui - 50e-12, delta=4e-12)
+
+    def test_words_out_of_order_are_not_taken(self):
+        bits = self.words(8, 30)
+        self.assertEqual(tree_sg13g2.in_order(bits, 8), 30)
+        self.assertEqual(tree_sg13g2.in_order(bits[3:], 8), 29)         # wherever a word begins
+        swapped = list(bits)
+        swapped[80], swapped[81] = 1 - swapped[80], 1 - swapped[81]     # two bits of one word
+        self.assertEqual(tree_sg13g2.in_order(swapped, 8), 0)
+        # Bits in another order within each word: what a tree wired wrongly would send.
+        mixed = [bits[8 * (i // 8) + (i % 8 ^ 1)] for i in range(len(bits))]
+        self.assertEqual(tree_sg13g2.in_order(mixed, 8), 0)
+        self.assertEqual(tree_sg13g2.in_order([0] * 240, 8), 0)         # nor a line that is stuck
+
+    def test_a_line_that_does_not_move(self):
+        t = np.linspace(0.0, 10e-9, 2000)
+        self.assertIsNone(tree_sg13g2.read_bits(t, np.zeros(len(t)), 250e-12, 1e-9, 1.2))
+
+
+@unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
+class TestTreeTwinNetlist(unittest.TestCase):
+    """The serializer's tree as the PDK's standard cells."""
+
+    OUTPUTS = ("Q", "Q_N", "X", "Y", "L_HI")
+
+    def cells(self, word):
+        pins = tree_sg13g2.cell_pins()
+        text, count = tree_sg13g2.netlist("t_tree_sg13g2", word, pins)
+        inst = []
+        for line in text.splitlines():
+            if line.startswith("x"):
+                f = line.split()
+                inst.append((f[0], f[-1], dict(zip(pins[f[-1]], f[1:-1]))))
+        return text, count, inst
+
+    def test_a_cell_of_the_tree_is_two_flip_flops_a_latch_and_a_multiplexer(self):
+        text, count, inst = self.cells(8)
+        self.assertIn(".subckt t_tree_sg13g2 clk w0 w1 w2 w3 w4 w5 w6 w7 wclk d vdd vss", text)
+        # Seven 2:1 cells for eight bits; a divider for each clock below the first, the first
+        # divider's loop in a flip-flop of its own.
+        self.assertEqual((count[tree_sg13g2.FF], count[tree_sg13g2.LATCH], count[tree_sg13g2.MUX],
+                          count[tree_sg13g2.DIV], count[tree_sg13g2.INV]), (15, 7, 7, 2, 2))
+        self.assertEqual(sum(count.values()), len(inst))
+        for word, n in ((2, 1), (4, 3), (16, 15), (64, 63)):
+            self.assertEqual(self.cells(word)[1][tree_sg13g2.MUX], n)
+        with self.assertRaises(ValueError):
+            tree_sg13g2.netlist("t", 12, tree_sg13g2.cell_pins())
+
+    def test_every_net_has_one_driver(self):
+        for word in (2, 8, 16):
+            text, _, inst = self.cells(word)
+            ports = text.split(".subckt")[1].splitlines()[0].split()[1:]
+            drivers, loads = {}, set()
+            for name, cell, nets in inst:
+                for pin, net in nets.items():
+                    if pin in ("VDD", "VSS"):
+                        self.assertEqual(net, pin.lower())
+                    elif pin in self.OUTPUTS:
+                        drivers.setdefault(net, []).append(name)
+                    else:
+                        loads.add(net)
+            self.assertEqual([n for n, d in drivers.items() if len(d) > 1], [])
+            inputs = {"clk"} | {"w%d" % i for i in range(word)}
+            self.assertEqual(loads - set(drivers), inputs)
+            self.assertEqual({"wclk", "d"} - set(drivers), set())
+            self.assertEqual(set(ports), inputs | {"wclk", "d", "vdd", "vss"})
+
+    def test_the_word_goes_in_at_the_last_stage_bit_0_first(self):
+        _, _, inst = self.cells(8)
+        d = {name: nets for name, cell, nets in inst}
+        # Stage 3's cell r has bits r and r + 4; stage 1 sends first what came by its p flip-flop.
+        self.assertEqual([(d["xp3_%d" % r]["D"], d["xb3_%d" % r]["D"]) for r in range(4)],
+                         [("w0", "w4"), ("w1", "w5"), ("w2", "w6"), ("w3", "w7")])
+        self.assertEqual((d["xp1_0"]["D"], d["xb1_0"]["D"]), ("s2_0", "s2_1"))
+        self.assertEqual((d["xm1_0"]["A0"], d["xm1_0"]["A1"], d["xm1_0"]["X"]), ("p1_0", "n1_0", "d"))
+
+    def test_the_clock_is_taken_at_three_taps(self):
+        _, _, inst = self.cells(8)
+        d = {name: nets for name, cell, nets in inst}
+        # The first divider has the earliest, stage 1's latch the middle one, its flip-flops and
+        # multiplexer the latest; stage 2's multiplexers are switched by the divider itself.
+        self.assertEqual(d["xdiv2"]["CLK"], "ck_e")
+        self.assertEqual(d["xn1_0"]["GATE_N"], "ck_m")
+        self.assertEqual((d["xp1_0"]["CLK"], d["xb1_0"]["CLK"], d["xm1_0"]["S"]), ("ck_l", "ck_l", "ck_l"))
+        self.assertEqual((d["xm2_0"]["S"], d["xm2_1"]["S"]), ("c2q", "c2q"))
+        self.assertNotEqual(d["xp2_0"]["CLK"], "c2q")
+        self.assertEqual(d["xdiv3"]["CLK"], "c2q")
+
+    def test_the_first_divider_s_loop_drives_nothing_else(self):
+        _, _, inst = self.cells(8)
+        d = {name: nets for name, cell, nets in inst}
+        # One flip-flop goes round the loop, through its inverter; another, given the same input,
+        # drives the divided clock.
+        self.assertEqual((d["xdiv2"]["Q"], d["xdvn2"]["A"], d["xdvn2"]["Y"], d["xdiv2"]["D"]), ("c2t", "c2t", "c2n", "c2n"))
+        self.assertEqual((d["xdrv2"]["D"], d["xdrv2"]["Q"], d["xdrv2"]["CLK"]), ("c2n", "c2q", "ck_e"))
+        loads = [(name, pin) for name, nets in d.items() for pin, net in nets.items() if net == "c2t" and pin != "Q"]
+        self.assertEqual(loads, [("xdvn2", "A")])
+        # The later dividers have a clock period of several bits for theirs.
+        self.assertEqual((d["xdiv3"]["Q"], d["xdvn3"]["A"]), ("c3q", "c3q"))
+        self.assertNotIn("xdrv3", d)
+
+    def test_what_the_cells_cover(self):
+        areas = tree_sg13g2.cell_areas()
+        _, count, _ = self.cells(8)
+        total = sum(areas[c] * n for c, n in count.items())
+        self.assertAlmostEqual(areas[tree_sg13g2.FF], 48.99e-12, delta=0.01e-12)
+        self.assertTrue(1.0e-9 < total < 1.4e-9, total)
+
+    def test_the_word_source_is_a_shift_register_with_feedback(self):
+        text = tree_sg13g2.source("src", 8, tree_sg13g2.cell_pins())
+        self.assertIn(".subckt src ck rstb s0 s1 s2 s3 s4 s5 s6 s7 vdd vss", text)
+        self.assertEqual(len(re.findall(r"(?m)^xs\d+ .* %s$" % tree_sg13g2.FF, text)), 8)
+        self.assertEqual(len(re.findall(r"xor2_1$", text, re.M)), 2)
+        self.assertEqual(len(re.findall(r"xnor2_1$", text, re.M)), 1)
+
+
+@unittest.skipUnless(HAVE_PDK and ngspice.available(), "needs PDK_ROOT, ngspice and openvaf-r")
+class TestTreeTwinOnNgspice(unittest.TestCase):
+    """The tree in cells, run with the PDK's models: a tree for words of two
+    bits at 1 Gb/s, which takes a minute or two for the seven runs."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.ip = os.path.join(cls.tmp, "kite")
+        cls.design = engine.design_link(LinkSpec(name="kite", process="sg13g2", rate=1e9, word=2, ser="tree"))
+        write_all(cls.design, cls.ip)
+        cls.said = []
+        cls.record = twin.build(cls.ip, "tree", log=cls.said.append)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_it_serializes_at_the_rate_and_faster(self):
+        m = self.record["measured"]
+        a = m["at_rate"]
+        self.assertTrue(a["ok"], self.said)
+        self.assertGreater(a["words"], 20)
+        self.assertGreater(a["eye_width"], 0.85e-9)
+        self.assertGreater(a["eye_height"], 1.1)
+        self.assertAlmostEqual(a["word_clock_bits"], 2.0, delta=0.01)
+        self.assertTrue(20e-6 < a["power"] < 400e-6, a["power"])
+        self.assertEqual([f["ok"] for f in m["faster"]], [True] * 4)
+        self.assertEqual([round(f["rate"] / 1e9, 3) for f in m["faster"]], [1.125, 1.25, 1.375, 1.5])
+        self.assertTrue(m["corners"]["slow"]["ok"] and m["corners"]["fast"]["ok"])
+        # More from a faster clock, and from the fast corner's higher supply.
+        self.assertGreater(m["faster"][-1]["power"], a["power"])
+        self.assertGreater(m["corners"]["fast"]["power"], m["corners"]["slow"]["power"])
+
+    def test_the_twin_is_written_with_its_record(self):
+        path, sub = twin.twin_paths(self.ip, "kite", "tree", "sg13g2")
+        self.assertEqual(sub, "kite_tree_sg13g2")
+        with open(path) as f:
+            text = f.read()
+        self.assertIn(".subckt kite_tree_sg13g2 clk w0 w1 wclk d vdd vss", text)
+        self.assertEqual(self.record["cells"][tree_sg13g2.MUX], 1)
+        self.assertTrue(150e-12 < self.record["area"] < 250e-12)
+        with open(os.path.join(self.ip, "twins", sub + ".json")) as f:
+            self.assertEqual(json.load(f)["measured"]["at_rate"]["ok"], True)
+
+    def test_summary(self):
+        text = tree_sg13g2.summary(self.record, self.design)
+        self.assertIn("kite_tree_sg13g2", text)
+        self.assertIn("as cells          at 1 Gb/s it serializes:", text)
+        self.assertIn("layout            none:", text)
+        self.assertIn("faster            serializes at 1.5 Gb/s", text)
+        self.assertIn("slow corner       serializes", text)
+        self.assertIn("(ss transistors, 1.08 V, 125 C)", text)
+
+    def test_a_shift_register_has_no_tree_to_twin(self):
+        ip = os.path.join(self.tmp, "shift")
+        write_all(engine.design_link(LinkSpec(name="shift", process="sg13g2", rate=1e9, word=2)), ip)
+        with self.assertRaises(ValueError):
+            twin.build(ip, "tree", log=lambda *_: None)
+
+
+HAVE_LAYOUT = HAVE_PDK and tree_layout.available()
+
+
+@unittest.skipUnless(HAVE_LAYOUT, "needs PDK_ROOT, openroad and layopt (PGRIN_LAYOPT)")
+class TestTreeLayout(unittest.TestCase):
+    """The tree placed and routed, and the circuit extracted from the layout:
+    a tree for words of four bits, which takes some ten seconds to lay out."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.ip = os.path.join(cls.tmp, "kite")
+        cls.design = engine.design_link(LinkSpec(name="kite", process="sg13g2", rate=2e9, word=4, ser="tree"))
+        write_all(cls.design, cls.ip)
+        cls.said = []
+        cls.record = twin.build(cls.ip, "tree", log=cls.said.append, layout=True, run=False)
+        cls.twins = os.path.join(cls.ip, "twins")
+        with open(os.path.join(cls.twins, "kite_tree_sg13g2_layout.sp")) as f:
+            cls.deck = f.read()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_it_is_placed_and_routed(self):
+        p = self.record["layout"]["place_and_route"]
+        self.assertEqual(p["violations"], 0, self.said)
+        self.assertTrue(20e-6 < p["die"][0] < 50e-6 and 20e-6 < p["die"][1] < 50e-6, p["die"])
+        self.assertTrue(p["core"][0] < p["die"][0] and p["core"][1] < p["die"][1])
+        self.assertTrue(0.6 < p["utilization"] <= 1.0, p["utilization"])
+        # No less than the cells themselves, and wire to join them.
+        self.assertGreater(p["core"][0] * p["core"][1], self.record["area"])
+        self.assertAlmostEqual(p["cells_area"], self.record["area"], delta=2e-12)
+        self.assertGreater(p["wire_length"], 100e-6)
+        work = os.path.join(self.twins, self.record["layout"]["dir"])
+        for f in ("kite_tree_sg13g2.def", "kite_tree_sg13g2.v", "kite_tree_sg13g2_pnr.tcl"):
+            self.assertTrue(os.path.isfile(os.path.join(work, f)), f)
+
+    def test_what_is_extracted_is_the_twin_s_netlist(self):
+        x = self.record["layout"]["extracted"]
+        self.assertTrue(x["matches"], x)
+        self.assertEqual(x["transistors"], x["reference"])
+        # A finger for each gate: no fewer than the transistors.
+        self.assertGreaterEqual(x["fingers"], x["transistors"])
+        self.assertEqual(len(re.findall(r"(?m)^x\d+ .* sg13_lv_[np]mos ", self.deck)), x["fingers"])
+        self.assertTrue(50e-15 < x["wiring"] < 400e-15, x["wiring"])
+        self.assertGreater(x["idle_pieces"], 0)                # the filler cells' own metal
+
+    def test_the_reference_is_the_cells_transistors(self):
+        with open(os.path.join(self.twins, "kite_tree_sg13g2.sp")) as f:
+            ref = tree_layout._reference(f.read())
+        lines = ref.splitlines()
+        self.assertEqual(len(lines), self.record["layout"]["extracted"]["reference"])
+        self.assertTrue(all(re.match(r"M\d+ \S+ \S+ \S+ (VDD|VSS) sg13_lv_[np]mos W=\S+U L=0.13U$", l) for l in lines))
+
+    def test_the_extracted_circuit_has_the_twin_s_ports(self):
+        with open(os.path.join(self.twins, "kite_tree_sg13g2.sp")) as f:
+            ports = re.search(r"(?m)^\.subckt kite_tree_sg13g2 (.*)$", f.read()).group(1)
+        self.assertIn(".subckt kite_tree_sg13g2_layout " + ports, self.deck)
+        # Each of the twin's nets has its name on a node of the circuit.
+        for net in ("clk", "w0", "w3", "wclk", "d", "c2q", "c2n", "ck_e", "ck_m", "ck_l"):
+            self.assertEqual(len(re.findall(r"(?m)^rn_%s %s z\d+_\d+ 1m$" % (net, net), self.deck)), 1, net)
+
+    def test_every_node_has_a_path_to_a_transistor_or_a_port(self):
+        kinds, parent = {}, {}
+
+        def find(a):
+            while parent.setdefault(a, a) != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        for line in self.deck.splitlines():
+            t = line.split()
+            if not t or t[0][0] not in "xrc":
+                continue
+            if t[0][0] == "x":
+                for n in t[1:4]:
+                    kinds.setdefault(n, set()).add("x")
+            elif t[0][0] == "r":
+                kinds.setdefault(t[1], set()).add("r")
+                kinds.setdefault(t[2], set()).add("r")
+                parent[find(t[1])] = find(t[2])
+            else:
+                kinds.setdefault(t[1], set()).add("c")
+                self.assertEqual(t[2], "vss")
+        self.assertEqual([n for n, k in kinds.items() if k == {"c"}], [])
+        # Every net is one piece: the rectangles of a net are joined to one another.
+        pieces = {}
+        for n in kinds:
+            m = re.match(r"z(\d+)_\d+$", n)
+            if m:
+                pieces.setdefault(m.group(1), set()).add(find(n))
+        self.assertEqual([k for k, v in pieces.items() if len(v) > 1], [])
+        self.assertEqual(len(pieces) + 2, self.record["layout"]["extracted"]["nets"])     # and the two supplies
+
+    @unittest.skipUnless(shutil.which("klayout"), "klayout not on PATH")
+    def test_the_layout_is_streamed_out_and_meets_the_design_rules(self):
+        o = self.record["layout"]["stream"]
+        work = os.path.join(self.twins, self.record["layout"]["dir"])
+        self.assertTrue(os.path.getsize(os.path.join(work, o["gds"])) > 10000)
+        self.assertTrue(os.path.getsize(os.path.join(work, o["picture"])) > 10000)
+        self.assertIs(o["drc_clean"], True)
+
+    def test_summary_and_a_later_build_keep_the_layout(self):
+        text = tree_sg13g2.summary(self.record, self.design)
+        self.assertIn("  layout            ", text)
+        self.assertIn("routed with no violations", text)
+        self.assertIn("the same as the twin's netlist", text)
+        self.assertIn("from the layout   not run yet", text)
+        again = twin.build(self.ip, "tree", log=lambda *_: None, run=False)
+        self.assertEqual(again["layout"]["extracted"], self.record["layout"]["extracted"])
+        self.assertEqual(again["layout"]["file"], "kite_tree_sg13g2_layout.sp")
+
+    def test_only_the_tree_is_laid_out(self):
+        with self.assertRaises(ValueError):
+            twin.build(self.ip, "dint", log=lambda *_: None, layout=True)
+
+    @unittest.skipUnless(ngspice.available(), "ngspice or openvaf-r not found")
+    def test_the_extracted_circuit_serializes(self):
+        m = tree_sg13g2.simulate("kite_tree_sg13g2_layout", self.deck, 4, 2e9, self.twins)
+        self.assertTrue(m["ok"], m)
+        self.assertGreater(m["words"], 20)
+        self.assertGreater(m["eye_width"], 0.38e-9)
+        self.assertTrue(100e-6 < m["power"] < 1.5e-3, m["power"])
+
+
+class TestTreeAsVerilog(unittest.TestCase):
+    """The twin's netlist as Verilog for place and route (no PDK needed: the
+    cells' pins are given)."""
+
+    PINS = {"sg13g2_buf_2": ["X", "A", "VDD", "VSS"], "sg13g2_dfrbpq_1": ["Q", "CLK", "D", "RESET_B", "VDD", "VSS"],
+            "sg13g2_tiehi": ["L_HI", "VDD", "VSS"]}
+
+    def test_cells_become_instances_and_the_supplies_are_left_out(self):
+        text = (".subckt t clk w0 q vdd vss\nxtie hi vdd vss sg13g2_tiehi\nxb ck clk vdd vss sg13g2_buf_2\n"
+                "xf q ck w0 hi vdd vss sg13g2_dfrbpq_1\n.ends\n")
+        v = tree_sg13g2.as_verilog(text, self.PINS)
+        self.assertIn("module t (clk, w0, q);", v)
+        self.assertIn("  input clk;\n  input w0;\n  output q;", v)
+        self.assertIn("  wire ck;\n  wire hi;", v)
+        self.assertIn("  sg13g2_dfrbpq_1 f (.Q(q), .CLK(ck), .D(w0), .RESET_B(hi));", v)
+        self.assertNotIn("vdd", v.lower().replace("// vdd", ""))
+        self.assertTrue(v.rstrip().endswith("endmodule"))
 
 
 if __name__ == "__main__":

@@ -98,6 +98,47 @@ def run(netlist, node, tstep, tstop, cache_dir, pdk_root=None, timeout=600.0):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=3000.0, corner="mos_tt",
+          temp=None):
+    """Simulate `netlist` at a corner of the PDK's library and return
+    (time, [the waveform of each of `signals`]); a signal is what ngspice
+    calls it, v(node) or i(source).
+    """
+    models = compile_models(cache_dir, pdk_root)
+    lib = os.path.join(sg13g2.pdk_root(pdk_root), sg13g2.PDK, "libs.tech", "ngspice", "models")
+    work = tempfile.mkdtemp(prefix="pgrin-ngspice-")
+    try:
+        with open(os.path.join(work, ".spiceinit"), "w") as f:
+            f.write("setcs sourcepath = ( $sourcepath %s )\n" % lib)
+        with open(os.path.join(work, "deck.cir"), "w") as f:
+            # Only what is asked for is kept: a circuit extracted from a layout has
+            # thousands of nodes, and their waveforms are gigabytes.
+            f.write("* pgrin: a twin on ngspice with the PDK's library\n"
+                    ".lib cornerMOSlv.lib %s\n.temp %g\n%s\n.save %s\n.end\n"
+                    % (corner, sg13g2.TEMP if temp is None else temp, netlist, " ".join(signals)))
+        with open(os.path.join(work, "run.sp"), "w") as f:
+            f.write("* run\n.control\n%s\nsource deck.cir\ntran %.6g %.6g\nwrdata out.txt %s\nquit\n.endc\n.end\n"
+                    % ("\n".join("osdi " + m for m in models), tstep, tstop, " ".join(signals)))
+        proc = subprocess.Popen(["ngspice", "-b", "run.sp"], cwd=work, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True, start_new_session=True)
+        try:
+            log, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise ValueError("ngspice gave no result after %g s" % timeout)
+        out = os.path.join(work, "out.txt")
+        if not os.path.isfile(out) or os.path.getsize(out) == 0:
+            tail = "\n".join(l[:200] for l in log.strip().splitlines()[-12:])
+            raise ValueError("ngspice wrote no waveform:\n%s" % tail)
+        data = np.loadtxt(out)
+        if data.ndim != 2 or len(data) < 10 or data[-1, 0] < 0.99 * tstop:
+            raise ValueError("ngspice stopped at %s of %g s" % (data[-1, 0] if data.ndim == 2 else "?", tstop))
+        return data[:, 0], [data[:, 2 * i + 1] for i in range(len(signals))]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def noise_current(netlist, sense, source, cache_dir=None, pdk_root=None, f_lo=1e4, f_hi=1e11,
                   models=True, timeout=300.0):
     """Noise current through the voltage source `sense` of `netlist` (SPICE

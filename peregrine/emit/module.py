@@ -723,10 +723,24 @@ def _testbench(design, own_drv):
     fix, nd = s.repair > 0, s.repair
     nzb = b["repair"]["nz_bits"] if fix else 0
     tbits = max(1, (2 * s.trim_steps).bit_length())
+    tree = s.ser == "tree"
     for i, (order, tap, seed) in enumerate(prbs):
         fs = _fs(late.get(i, 0.0) * design.ui)
         decl.append("  reg clk_t%d = 1'b0;\n  reg [%d:0] tdata%d = 0;\n  reg [%d:0] lfsr%d = %d'h%x;\n"
-                    "  wire tnext%d;" % (i, w - 1, i, order - 1, i, order, seed, i))
+                    "  wire tnext%d%s;" % (i, w - 1, i, order - 1, i, order, seed, i,
+                                             ", tclk%d;\n  reg tgo%d = 1'b0" % (i, i) if tree else ""))
+        # A tree serializer's clock is at half the bit rate, with an edge where
+        # a clock at the bit rate would rise; its words are given on the
+        # falling edge of the word clock it makes.  That clock is a net and
+        # comes to its first level at time 0, which a simulator may take for a
+        # falling edge: the words are counted from the transmitter clock's
+        # first edge, and the first is given after time 0.
+        clock = ("tgo%d = 1'b1;\n    forever begin clk_t%d = ~clk_t%d; #(%d) ; end" % (i, i, i, ui) if tree else
+                 "forever begin clk_t%d = 1'b1; #(%d) clk_t%d = 1'b0; #(%d - %d) ; end" % (i, half, i, ui, half))
+        take = ("always @(negedge tclk%d) if (tnext%d && tgo%d) next_word%d;" % (i, i, i, i) if tree else
+                "always @(posedge clk_t%d) if (tnext%d) next_word%d;" % (i, i, i))
+        first = "#1 " if tree else ""
+        wck = " .tclk(tclk%d)," % i if tree else ""
         gen.append("""  // Line {i}: PRBS{order} (x^{order} + x^{tap} + 1){latenote}.
   task next_word{i};
     begin
@@ -736,21 +750,21 @@ def _testbench(design, own_drv):
       end
     end
   endtask
-  initial next_word{i};
+  initial {first}next_word{i};
   initial begin
     #({half} + ({fs})) ;
-    forever begin clk_t{i} = 1'b1; #({half}) clk_t{i} = 1'b0; #({ui} - {half}) ; end
+    {clock}
   end
-  always @(posedge clk_t{i}) if (tnext{i}) next_word{i};
-""".format(i=i, order=order, tap=tap, om1=order - 1, om2=order - 2, tm1=tap - 1, w=w, half=half, ui=ui,
-           fs=fs, latenote=(", its data %+d fs from the others'" % fs) if fs else ""))
+  {take}
+""".format(i=i, order=order, tap=tap, om1=order - 1, om2=order - 2, tm1=tap - 1, w=w, half=half,
+           fs=fs, clock=clock, take=take, first=first, latenote=(", its data %+d fs from the others'" % fs) if fs else ""))
         if own_drv:
             decl.append("  wire d%d;" % i)
-            tx.append("  %s_ser   u_ser%d (.clk(clk_t%d), .tdata(tdata%d), .tnext(tnext%d), .d(d%d));\n"
-                      "  %s_drv%d u_drv%d (.d(d%d), .pad(pad_t%d));" % (n, i, i, i, i, i, n, i, i, i, i))
+            tx.append("  %s_ser   u_ser%d (.clk(clk_t%d), .tdata(tdata%d), .tnext(tnext%d),%s .d(d%d));\n"
+                      "  %s_drv%d u_drv%d (.d(d%d), .pad(pad_t%d));" % (n, i, i, i, i, wck, i, n, i, i, i, i))
         else:
-            tx.append("  %s_tx   u_tx%d (.clk(clk_t%d), .tdata(tdata%d), .tnext(tnext%d), .pad(pad_t%d));"
-                      % (n, i, i, i, i, i))
+            tx.append("  %s_tx   u_tx%d (.clk(clk_t%d), .tdata(tdata%d), .tnext(tnext%d),%s .pad(pad_t%d));"
+                      % (n, i, i, i, i, wck, i))
     for lane, line in enumerate(of_lane):
         order, tap, _ = prbs[line]
         decl.append("  reg [%d:0] chk%d = 0;\n  reg done%d = 1'b0;\n"

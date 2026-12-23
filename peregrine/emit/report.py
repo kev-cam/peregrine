@@ -67,6 +67,14 @@ def repair_text(design):
     return text
 
 
+def ser_text(spec):
+    """What a tree serializer is, in a line."""
+    k = spec.word.bit_length() - 1
+    return ("a tree of 2:1 multiplexers, %d stage%s for words of %d bits, on a clock of %s (half the "
+            "bit rate)%s" % (k, "" if k == 1 else "s", spec.word, eng(spec.rate / 2.0, "Hz"),
+                             "; a framer before it puts in the repair's parity" if spec.repair else ""))
+
+
 def tolerance_text(r):
     """How far a lane may be from where the alignment sits."""
     t, g, ui = r["timing_tolerance"], r["gain_tolerance"], r["ui"]
@@ -166,6 +174,7 @@ def report_text(design):
         "| Pads | %s at the transmitter, %s at the receiver |" % (eng(s.c_tx, "F"), eng(s.c_rx, "F")),
         "| Driver | %s swing, %s output resistance, %s edge |" % (
             eng(s.swing, "V"), eng(s.r_tx, "ohm"), eng(s.t_edge, "s")),
+    ] + (["| Serializer | %s |" % (ser_text(s)[0].upper() + ser_text(s)[1:])] if s.ser == "tree" else []) + [
         "| Termination | %s |" % ("%s to %s" % (eng(s.r_term, "ohm"), eng(s.v_term, "V"))
                                   if s.r_term > 0 else "none"),
         "| Channel, as UCIe grades one | %s |" % channel_text(r),

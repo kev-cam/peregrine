@@ -56,6 +56,148 @@ _ANALOG_TOP = """`include "disciplines.vams"
 """
 
 
+def ser_latency(spec):
+    """Bits from the first edge of the transmitter's clock to the first bit of
+    the first word on the serializer's output."""
+    if spec.ser != "tree":
+        return 0
+    # A word is one period of each stage's clock in that stage's flip-flops
+    # before the next stage takes it, and half a period of the last; with a
+    # repair it is one word clock in the framer before that.
+    return 2 * spec.word - 3 + (spec.word if spec.repair else 0)
+
+
+def _tree_serializer(design):
+    """The serializer as a tree of 2:1 multiplexers: {file: text}."""
+    s = design.spec
+    n, w = s.name, s.word
+    k = w.bit_length() - 1
+    out = {}
+    body = []
+    for j in range(2, k + 1):
+        body.append("  reg c%d = 1'b0;" % j)
+    for j in range(2, k + 1):
+        body.append("  always @(posedge %s) c%d <= ~c%d;" % ("clk" if j == 2 else "c%d" % (j - 1), j, j))
+    for j in range(k, 0, -1):
+        cells = 1 << (j - 1)
+        ck = "clk" if j == 1 else "c%d" % j
+        vec = "" if cells == 1 else "[%d:0] " % (cells - 1)
+        src = "w" if j == k else "s%d" % (j + 1)
+        lo = "%s[0]" % src if cells == 1 else "%s[%d:0]" % (src, cells - 1)
+        hi = "%s[1]" % src if cells == 1 else "%s[%d:%d]" % (src, 2 * cells - 1, cells)
+        body.append("  // Stage %d: %d cell%s on %s, whose period is %d bits." % (j, cells, "" if cells == 1 else "s", ck, 1 << j))
+        body.append("  reg %sp%d = 0, b%d = 0, n%d = 0;" % (vec, j, j, j))
+        body.append("  always @(posedge %s) begin p%d <= %s; b%d <= %s; end" % (ck, j, lo, j, hi))
+        body.append("  always @(%s or b%d) if (!%s) n%d = b%d;" % (ck, j, ck, j, j))
+        if j > 1:
+            body.append("  wire %ss%d = %s ? n%d : p%d;" % (vec, j, ck, j, j))
+    out[n + "_tree.v"] = _header(design, (n + "_tree", "serializer's multiplexer tree"), "Digital") + """`timescale 1fs/1fs
+
+// A tree of 2:1 multiplexers on divided clocks: w bit 0 goes first.  clk is
+// at half the bit rate, and a bit goes out on each of its edges, so its two
+// halves must be the same length.  A word is taken on the rising edge of
+// wclk, the word clock the tree makes.
+//
+// Each 2:1 cell holds its two inputs in flip-flops (p, b) on the rising edge
+// of its clock, gives b half a period more in a latch (n), and sends p while
+// the clock is low and n while it is high: what it is sending never changes
+// under it.  Stage j's clock has one period for 2**j bits and changes on the
+// rising edges of stage j-1's; stage {k}'s inputs are the word.  The first
+// bit of a word is out {lat} bits after the edge that took it.
+module {n}_tree (clk, w, wclk, d);
+  input clk;
+  input [{wm1}:0] w;
+  output wclk, d;
+{body}
+  assign wclk = {wclk};
+  assign d = clk ? n1 : p1;
+endmodule
+""".format(n=n, wm1=w - 1, k=k, lat=2 * w - 3, body="\n".join(body), wclk="clk" if k == 1 else "c%d" % k)
+
+    head = """`timescale 1fs/1fs
+
+// Sends tdata bit 0 first.  clk is at half the bit rate: a bit goes out on
+// each of its edges ({n}_tree).  tclk is the word clock the serializer makes;
+// a word is taken on its rising edge.  tnext says the word then on tdata was
+// taken: present the next one after that edge and before the next (the
+// testbench does on tclk's falling edge).
+"""
+    if s.repair:
+        cb = w.bit_length() - 1                 # nleft counts 0 to w
+        kb = max(1, (s.repair // w - 1).bit_length()) - 1
+        out[n + "_frm.v"] = _header(design, (n + "_frm", "serializer's framer"), "Digital") + """`timescale 1fs/1fs
+
+// Makes the line's words of the data's.  After every {nd} bits of data
+// ({words} word{pl}: a block) it puts in one more, their parity, so that the {nb}
+// bits of a block have an even number of ones; the receiver uses it to repair
+// the block's least certain bit ({n}_fix).  The line's words then no longer
+// begin where the data's do: the bits that do not fit wait for the next word,
+// and when a whole word is waiting it goes with no word of data taken
+// (tnext low after that edge).
+module {n}_frm (tclk, tdata, tnext, w);
+  input tclk;
+  input [{wm1}:0] tdata;
+  output tnext;
+  output [{wm1}:0] w;
+  parameter integer NWORDS = {words};          // words of data in a block
+  reg [{wm1}:0] w_r = 0;                      // the line's word
+  reg [{wm1}:0] left = 0;                     // bits waiting for the next one
+  reg [{cb}:0] nleft = 0;                        // how many they are: 0 to {w}
+  reg [{kb}:0] k = 0;                        // words of this block so far
+  reg par = 1'b0, tnext_r = 1'b0, pnow;
+  reg [{w2m1}:0] all;                           // the bits waiting, the word, and its block's parity
+  assign w = w_r;
+  assign tnext = tnext_r;
+  always @(posedge tclk) begin
+    if (nleft == {w}) begin
+      w_r <= left;
+      left <= 0;
+      nleft <= 0;
+      tnext_r <= 1'b0;
+    end else begin
+      pnow = par ^ (^tdata);
+      all = tdata;
+      all = (all << nleft) | left;
+      if (k == NWORDS - 1) begin
+        all[nleft + {w}] = pnow;
+        par <= 1'b0;
+        k <= 0;
+        nleft <= nleft + 1;
+      end else begin
+        par <= pnow;
+        k <= k + 1;
+      end
+      w_r <= all[{wm1}:0];
+      left <= all[{w2m1}:{w}];
+      tnext_r <= 1'b1;
+    end
+  end
+endmodule
+""".format(n=n, w=w, wm1=w - 1, w2m1=2 * w - 1, cb=cb, kb=kb, nd=s.repair, nb=s.block,
+           words=s.repair // w, pl="" if s.repair == w else "s")
+        out[n + "_ser.v"] = _header(design, (n + "_ser", "serializer"), "Digital") + head + """// After every {nd} bits of data the line carries their parity ({n}_frm), so
+// now and then a word clock takes no word.
+module {n}_ser (clk, tdata, tnext, tclk, d);
+  input clk;
+  input [{wm1}:0] tdata;
+  output tnext, tclk, d;
+  wire [{wm1}:0] w;
+  {n}_frm  u_frm  (.tclk(tclk), .tdata(tdata), .tnext(tnext), .w(w));
+  {n}_tree u_tree (.clk(clk), .w(w), .wclk(tclk), .d(d));
+endmodule
+""".format(n=n, wm1=w - 1, nd=s.repair)
+    else:
+        out[n + "_ser.v"] = _header(design, (n + "_ser", "serializer"), "Digital") + head + """module {n}_ser (clk, tdata, tnext, tclk, d);
+  input clk;
+  input [{wm1}:0] tdata;
+  output tnext, tclk, d;
+  assign tnext = 1'b1;
+  {n}_tree u_tree (.clk(clk), .w(tdata), .wclk(tclk), .d(d));
+endmodule
+""".format(n=n, wm1=w - 1)
+    return out
+
+
 def matcher_names(design):
     """[(ctx, sym, suffix)] for every matcher, in a fixed order."""
     return [(c, a, "%d%d" % (c, a)) for c in design.contexts for a in (0, 1)]
@@ -436,7 +578,9 @@ endmodule
            bsel=("prev ? c[1] : c[0]" if hist else "c[0]"),
            qsel=("prev ? (ql[1] & ~qh[1]) : (ql[0] & ~qh[0])" if hist else "ql[0] & ~qh[0]"))
 
-    if s.repair:
+    if s.ser == "tree":
+        out.update(_tree_serializer(design))
+    elif s.repair:
         # A parity bit after every block of words, for the receiver's repair.
         out[n + "_ser.v"] = _header(design, (n + "_ser", "serializer"), "Digital") + """`timescale 1fs/1fs
 
@@ -504,21 +648,23 @@ endmodule
 """.format(n=n, wm1=s.word - 1, nm1=max(1, (s.word - 1).bit_length()) - 1)
 
     # ------------------------------------------------------------- structural
+    tree = s.ser == "tree"
     out[n + "_tx.vams"] = _header(design, (n + "_tx", "transmitter"), "Structural") + """`timescale 1fs/1fs
 
-module {n}_tx (clk, tdata, tnext, pad);
+module {n}_tx (clk, tdata, tnext, {tclk}pad);
   input clk;
   input [{wm1}:0] tdata;
-  output tnext;
+  output tnext{otclk};
   inout pad;
 `ifdef __VAMS_ENABLE__
   electrical pad;
 `endif
   wire d;
-  {n}_ser u_ser (.clk(clk), .tdata(tdata), .tnext(tnext), .d(d));
+  {n}_ser u_ser (.clk(clk), .tdata(tdata), .tnext(tnext),{ctclk} .d(d));
   {n}_drv u_drv (.d(d), .pad(pad));
 endmodule
-""".format(n=n, wm1=s.word - 1)
+""".format(n=n, wm1=s.word - 1, tclk="tclk, " if tree else "", otclk=", tclk" if tree else "",
+           ctclk=" .tclk(tclk)," if tree else "")
 
     m = matcher_names(design)
     analog_nets = (["clk_dl"] + ["e%s" % x[2] for x in m] + ["d%s" % x[2] for x in m])
@@ -587,6 +733,18 @@ def _testbench(design):
     ui_fs = _fs(design.ui)
     half = ui_fs // 2
     coupled = channel.coupled(s)
+    tree = s.ser == "tree"
+
+    def clock(name, go=None):
+        if tree:
+            # At half the bit rate: an edge where the bit-rate clock would rise.
+            return "%s = 1'b1;\n    forever begin %s = ~%s; #(%d) ; end" % (go, name, name, ui_fs)
+        return "forever begin %s = 1'b1; #(%d) %s = 1'b0; #(%d - %d) ; end" % (name, half, name, ui_fs, half)
+
+    # A word clock is a net: it comes to its first level at time 0, which a
+    # simulator may take for a falling edge.  The words are counted from the
+    # transmitter clock's first edge, and the first is given after time 0.
+    first = "#1 " if tree else ""
     # The neighbouring lanes: two more transmitters on one PRBS9 stream, so
     # that both push the lane the same way at once.
     xtext = dict(xhelp="", xdef="", xdecl="", xnets="", xports="", xinst="", xgen="")
@@ -595,12 +753,13 @@ def _testbench(design):
             xhelp="//   PGRIN_XSKEW_FS  the neighbouring lanes' clock offset from the transmitter's, fs\n",
             xdef="`ifndef PGRIN_XSKEW_FS\n `define PGRIN_XSKEW_FS 0\n`endif\n",
             xdecl="  reg clk_x = 1'b0;\n  reg [{wm1}:0] xdata = 0;\n  reg [8:0] xlfsr = 9'h1b5;\n"
-                  "  wire xnext, xnext2;\n".format(wm1=s.word - 1),
+                  "  wire xnext, xnext2{xw};\n".format(
+                      wm1=s.word - 1, xw=", xclk, xclk2;\n  reg xgo = 1'b0" if tree else ""),
             xnets=", pad_x1, pad_x2", xports=", .a1(pad_x1), .a2(pad_x2)",
             xinst="  // The neighbouring lanes send the same PRBS9 (x^9 + x^5 + 1) stream.\n"
-                  "  {n}_tx   u_tx1  (.clk(clk_x), .tdata(xdata), .tnext(xnext), .pad(pad_x1));\n"
-                  "  {n}_tx   u_tx2  (.clk(clk_x), .tdata(xdata), .tnext(xnext2), .pad(pad_x2));\n"
-                  .format(n=n),
+                  "  {n}_tx   u_tx1  (.clk(clk_x), .tdata(xdata), .tnext(xnext),{c1} .pad(pad_x1));\n"
+                  "  {n}_tx   u_tx2  (.clk(clk_x), .tdata(xdata), .tnext(xnext2),{c2} .pad(pad_x2));\n"
+                  .format(n=n, c1=" .tclk(xclk)," if tree else "", c2=" .tclk(xclk2)," if tree else ""),
             xgen="""  task next_xword;
     begin
       for (i = 0; i < {w}; i = i + 1) begin
@@ -609,17 +768,19 @@ def _testbench(design):
       end
     end
   endtask
-  initial next_xword;
+  initial {first}next_xword;
   initial begin
     #({half} + `PGRIN_XSKEW_FS) ;
-    forever begin clk_x = 1'b1; #({half}) clk_x = 1'b0; #({ui} - {half}) ; end
+    {xclock}
   end
-  always @(posedge clk_x) if (xnext) next_xword;
-""".format(w=s.word, ui=ui_fs, half=half))
+  {xtake}
+""".format(w=s.word, half=half, first=first,
+           xclock=clock("clk_x", "xgo"), xtake=("always @(negedge xclk) if (xnext && xgo) next_xword;" if tree
+                                                 else "always @(posedge clk_x) if (xnext) next_xword;")))
     return _header(design, (n + "_tb", "link testbench"), "Testbench") + """`timescale 1fs/1fs
 
 // A PRBS7 stream through {n}_tx, the channel and {n}_rx, checked against
-// itself.  Plusargs are not used: the defines below set the run.
+// itself.{treenote}  Plusargs are not used: the defines below set the run.
 //   PGRIN_UI_FS     symbol period, fs
 //   PGRIN_SKEW_FS   receiver clock offset from the transmitter's, fs
 {xhelp}//   PGRIN_COARSE    receiver coarse tick (the generator's value by default)
@@ -644,7 +805,7 @@ module {n}_tb;
   reg clk_tx = 1'b0, clk_rx = 1'b0, init = 1'b1, sync_en = 1'b0;
   reg [{wm1}:0] tdata = 0;
   reg [6:0] lfsr = 7'h5a, chk = 0;
-  wire tnext, bitv, bclk, dub, rvalid;
+  wire tnext, {wtclk}bitv, bclk, dub, rvalid;{tgo}
   wire [{wm1}:0] rdata, rdub;
   wire [7:0] coarse = `PGRIN_COARSE;
 {xdecl}`ifdef __VAMS_ENABLE__
@@ -655,7 +816,7 @@ module {n}_tb;
   integer i;
   integer nbits = 0, nerr = 0, ndub = 0, nones = 0, seen = 0;
 
-  {n}_tx   u_tx   (.clk(clk_tx), .tdata(tdata), .tnext(tnext), .pad(pad_tx));
+  {n}_tx   u_tx   (.clk(clk_tx), .tdata(tdata), .tnext(tnext),{ctclk} .pad(pad_tx));
 {xinst}  {n}_chan u_chan (.a(pad_tx), .b(pad_rx){xports});
   {n}_rx   u_rx   (.pad(pad_rx), .clk(clk_rx), .init(init), .sync_en(sync_en), .coarse(coarse),
       .bitv(bitv), .bclk(bclk), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),
@@ -671,16 +832,16 @@ module {n}_tb;
     end
   endtask
 
-  initial next_word;
+  initial {first}next_word;
   initial begin
     #({half}) ;
-    forever begin clk_tx = 1'b1; #({half}) clk_tx = 1'b0; #({ui} - {half}) ; end
+    {txclock}
   end
   initial begin
     #({half} + `PGRIN_SKEW_FS) ;
     forever begin clk_rx = 1'b1; #({half}) clk_rx = 1'b0; #({ui} - {half}) ; end
   end
-  always @(posedge clk_tx) if (tnext) next_word;
+  {take}
 {xgen}  initial begin
     #(6 * {ui}) init = 1'b0;
 `ifndef PGRIN_HOLD
@@ -716,4 +877,10 @@ module {n}_tb;
     end
   end
 endmodule
-""".format(n=n, wm1=s.word - 1, w=s.word, ui=ui_fs, half=half, coarse=b["tgen"]["coarse"], **xtext)
+""".format(n=n, wm1=s.word - 1, w=s.word, ui=ui_fs, half=half, coarse=b["tgen"]["coarse"],
+           wtclk="tclk, " if tree else "", ctclk=" .tclk(tclk)," if tree else "",
+           txclock=clock("clk_tx", "tgo"), first=first, tgo="\n  reg tgo = 1'b0;" if tree else "",
+           take=("always @(negedge tclk) if (tnext && tgo) next_word;" if tree
+                 else "always @(posedge clk_tx) if (tnext) next_word;"),
+           treenote=("  The transmitter's clock is at half the\n// bit rate, and words are given on the "
+                     "falling edge of its word clock." if tree else ""), **xtext)

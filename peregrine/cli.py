@@ -8,7 +8,7 @@ import os
 import sys
 
 from . import __version__
-from .emit.report import (ber_text, channel_text, module_lines, repair_text, rx_noise_text, tolerance_text,
+from .emit.report import (ber_text, channel_text, module_lines, repair_text, rx_noise_text, ser_text, tolerance_text,
                           xtalk_text)
 from .spec import LinkSpec, CHANNEL_PRESETS, PROCESS_PROFILES, parse_si, eng
 
@@ -101,6 +101,11 @@ def _link_arguments(p):
         p.add_argument(opt, help=text)
     for opt, _, text in _INTEGERS:
         p.add_argument(opt, type=int, help=text)
+    p.add_argument("--ser", choices=("shift", "tree"),
+                   help="the serializer: shift, a shift register on a clock at the bit rate, or tree, "
+                        "a tree of 2:1 multiplexers on divided clocks, whose clock is at half the bit "
+                        "rate and whose word (--word) is a power of two; the tree is the one that "
+                        "reaches 4 Gb/s as SG13G2 standard cells (default shift)")
     p.add_argument("--track", action="store_true",
                    help="each lane goes on finding its trim (--trim-steps) as long as it runs: that "
                         "is then its timing loop, and the module has no timing loop of its own")
@@ -118,6 +123,8 @@ def _spec(args):
             kw[key] = v
     if args.track:
         kw["track"] = True
+    if args.ser:
+        kw["ser"] = args.ser
     if "xtalk_db" in kw and ("xtalk_c" in kw or "xtalk_l" in kw):
         raise ValueError("give the coupling (--xtalk-c, --xtalk-l) or the crosstalk it is to "
                          "give (--xtalk-db), not both")
@@ -135,7 +142,8 @@ def _summary(design):
     return "\n".join([
         "%s: %s%s NRZ over %s of %s" % (s.name, "%d lanes of " % s.lanes if s.lanes > 1 else "",
                                         eng(s.rate, "b/s"), eng(s.length, "m"), s.channel),
-    ] + (["  repair            " + repair_text(design)] if s.repair else []) + [
+    ] + (["  repair            " + repair_text(design)] if s.repair else []) + (
+        ["  serializer        " + ser_text(s)] if s.ser == "tree" else []) + [
         "  channel           " + channel_text(r),
         "  matchers          %d (history %d)" % (r["matchers"], s.history),
         "  window            starts %s after the data edge" % eng(r["tau"], "s"),
@@ -224,9 +232,14 @@ def cmd_swing(args):
 def cmd_check(args):
     from .check import check, format_result
     from .check import load
-    from .twin import twin_paths
+    from .twin import twin_paths, IN_THE_LINK
     twins = {}
     for t in args.twin or []:
+        if t == "tree":
+            print("pgrin: the tree's twin is standard cells, run on its own bench by `pgrin twin %s tree`: "
+                  "the link check does not take it; --twin takes %s" % (args.dir, ", ".join(IN_THE_LINK)),
+                  file=sys.stderr)
+            return 2
         if "=" not in t:
             # a block by its short name: the twin `pgrin twin` wrote for it
             name, _, design = load(args.dir)
@@ -256,14 +269,14 @@ def cmd_check(args):
 
 
 def cmd_twin(args):
-    from .twin import build
-    from .twin import dint_sg13g2
+    from .twin import build, generator, IN_THE_LINK
     from .check import load
-    record = build(args.dir, args.block, pdk_root=args.pdk_root)
+    record = build(args.dir, args.block, pdk_root=args.pdk_root, layout=args.layout, run=not args.no_run)
     _, _, design = load(args.dir)
-    print(dint_sg13g2.summary(record, design))
+    print(generator(args.block, record["process"]).summary(record, design))
     print("  wrote %s" % os.path.join(args.dir, "twins", record["file"]))
-    print("Run the link with it: pgrin check %s --twin %s" % (args.dir, args.block))
+    if args.block in IN_THE_LINK:
+        print("Run the link with it: pgrin check %s --twin %s" % (args.dir, args.block))
     return 0
 
 
@@ -314,8 +327,17 @@ def main(argv=None):
 
     p = sub.add_parser("twin", help="build the transistor twin of a block of a generated IP")
     p.add_argument("dir", help="directory written by `pgrin gen --process ...`")
-    p.add_argument("block", choices=["dint"], help="the block: dint = difference integrator")
+    p.add_argument("block", choices=["dint", "tree"],
+                   help="the block: dint = difference integrator; tree = the serializer's multiplexer "
+                        "tree (--ser tree), as the process's standard cells")
     p.add_argument("--pdk-root", help="where the PDK is (default: $PDK_ROOT)")
+    p.add_argument("--layout", action="store_true",
+                   help="for the tree: place and route it (OpenROAD), extract the circuit from the layout "
+                        "(layopt: set PGRIN_LAYOPT to the directory that holds the package) and run that "
+                        "as well; KLayout, if it is there, writes the GDS and runs the PDK's design rules")
+    p.add_argument("--no-run", action="store_true",
+                   help="for the tree: write the twin, and its layout with --layout, and run nothing; "
+                        "`pgrin twin DIR tree` then makes the runs, here or where the directory is copied to")
     p.set_defaults(func=cmd_twin)
 
     args = parser.parse_args(argv)

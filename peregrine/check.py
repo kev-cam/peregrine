@@ -21,6 +21,7 @@ import numpy as np
 from scipy.signal import fftconvolve
 
 from . import __version__, rawfile
+from .emit.vams import ser_latency
 from .engine import design_link
 from .spec import LinkSpec, eng
 
@@ -379,7 +380,8 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                                   "; the other lanes' crosstalk in it is %s rms" % eng(xrms, "V")
                                   if xrms else ""))
         elif swing is None and nsym > 40:
-            bits_tx = _prbs7(nsym)
+            lat = ser_latency(s)
+            bits_tx = _after(lat, _prbs7(nsym))
             up = np.zeros(nsym * design.osr)
             up[::design.osr] = 2.0 * bits_tx - 1.0
             tt = np.arange(len(up)) * design.dt
@@ -387,12 +389,12 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
             if design.xpulses:
                 # Both neighbours send the PRBS9 stream, their edges xskew late.
                 xup = np.zeros(len(up))
-                xup[::design.osr] = 2.0 * _prbs(nsym, 9, 5, 0x1B5) - 1.0
+                xup[::design.osr] = 2.0 * _after(lat, _prbs(nsym, 9, 5, 0x1B5)) - 1.0
                 xt = sum(fftconvolve(xup, x)[:len(up)] for x in design.xpulses)
                 model = model + np.interp(tt - xskew, tt, xt, left=0.0)
-                res.update(xtalk_rms=float(np.sqrt(np.mean(xt[tt > 30 * ui] ** 2))))
+                res.update(xtalk_rms=float(np.sqrt(np.mean(xt[tt > (30 + lat) * ui] ** 2))))
             got = np.interp(half + tt, t, col("chan_b"))
-            skip = tt > 30 * ui
+            skip = tt > (30 + lat) * ui
             rms = float(np.sqrt(np.mean((got[skip] - model[skip]) ** 2)))
             res.update(line_rms=rms)
             verdict("line", rms <= 0.02 * s.swing,
@@ -535,11 +537,12 @@ def _module_lines(design, nsym, t, col, half):
     swing = {line: mod["swing"][lane] for lane, line in enumerate(of_lane)}
     tt = np.arange(nsym * osr) * design.dt
     sent = {}
+    lat = ser_latency(s)
     for line, (order, tap, seed) in enumerate(streams(s)):
         up = np.zeros(nsym * osr)
-        up[::osr] = 2.0 * _line_bits(s, nsym, order, tap, seed) - 1.0
+        up[::osr] = 2.0 * _after(lat, _line_bits(s, nsym, order, tap, seed)) - 1.0
         sent[line] = up
-    skip = tt > 30 * ui
+    skip = tt > (30 + lat) * ui
 
     def arrive(line, response):
         wave = swing.get(line, 1.0) * fftconvolve(sent[line], response)[:len(tt)]
@@ -572,6 +575,12 @@ def _prbs(n, order, tap, seed):
         out.append(bit)
         state = ((state << 1) | bit) & ((1 << order) - 1)
     return np.array(out, dtype=float)
+
+
+def _after(latency, bits):
+    """The bits as the line has them: a serializer that takes `latency` bits
+    to bring out the first sends zeros until then."""
+    return np.concatenate([np.zeros(latency, dtype=bits.dtype), bits])[:len(bits)] if latency else bits
 
 
 def _line_bits(spec, n, order, tap, seed):

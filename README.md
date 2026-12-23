@@ -58,6 +58,10 @@ taken from the system clock generator.
 ./pgrin gen --name gyr --rate 4G --process sg13g2     # a link meant for IHP SG13G2
 ./pgrin twin gyr dint          # build the transistor twin of its difference integrator
 ./pgrin check gyr --twin dint  # the link again, with the twin in place of the block
+
+./pgrin gen --name gyrt --rate 4G --process sg13g2 --word 8 --ser tree   # its serializer a tree of multiplexers
+./pgrin twin gyrt tree --layout   # the tree as the process's standard cells, placed and routed, and
+                                  # the circuit extracted from the layout run at 4 Gb/s and faster
 ```
 
 `pgrin gen` prints the design summary and writes:
@@ -85,7 +89,10 @@ device models from your own copy of the PDK: set `PDK_ROOT` to the directory
 that holds `ihp-sg13g2`. With ngspice and openvaf-r on `PATH` it also runs
 each twin on ngspice with the PDK's own library, and with KLayout on `PATH`
 it has the PDK's cell generators draw the twin's devices, to say what they
-cover.
+cover. The serializer's tree is standard cells and needs only ngspice; its
+layout (`--layout`) needs OpenROAD on `PATH`, a layout extractor of ours
+(layopt, wherever `PGRIN_LAYOPT` says) and, for the GDS and the design
+rules, KLayout.
 
 ## The model
 
@@ -97,7 +104,9 @@ only wire blocks together; they declare their analog nets `electrical` under
 
 | block | kind | what it does |
 |---|---|---|
-| `<name>_ser` | digital | serializer, bit 0 first |
+| `<name>_ser` | digital | serializer, bit 0 first: a shift register on a clock at the bit rate, or with `--ser tree` the tree and what feeds it |
+| `<name>_tree` | digital | with `--ser tree`: a tree of 2:1 multiplexers on divided clocks, its own clock at half the bit rate |
+| `<name>_frm` | digital | with `--ser tree` and `--repair`: makes the line's words of the data's, a parity bit after every block |
 | `<name>_drv` | analog | line driver: swing, edge time constant, output resistance |
 | `<name>_chan` | analog, testbench | pads, line (a ladder of pi sections) and termination; with crosstalk, the neighbouring lane on each side as well |
 | `<name>_pred00`, `01`, `10`, `11` | analog | expected waveform of a symbol after a previous symbol: a set of levels selected in turn by one-hot phases |
@@ -109,6 +118,34 @@ only wire blocks together; they declare their analog nets `electrical` under
 | `<name>_des` | digital | decision, deserializer, "dubious" tags and the alignment strobes |
 
 With `--history 0` the receiver has two matchers instead of four.
+
+`--ser tree` makes the serializer a tree of 2:1 multiplexers on divided
+clocks in place of the shift register. A shift register needs a clock at the
+bit rate and a path from one flip-flop to the next inside a bit, which the
+standard cells of a 130 nm process cannot do at 4 Gb/s. In the tree only the
+last 2:1 cell works at the bit rate, and on a clock at half of it: a bit goes
+out on each edge of that clock, so its two halves have to be the same
+length. Each 2:1 cell holds its two inputs in flip-flops, gives one of them
+half a period more in a latch, and sends first the one and then the other;
+each stage's clock is the one before divided by two, and the last stage's
+inputs are the word, whose width is then a power of two. Three things differ
+from the shift register for whatever drives the transmitter:
+
+- `clk` of `_tx` and `_ser` is at half the bit rate.
+- The serializer makes the word clock, `tclk`. A word is taken on its rising
+  edge; the next is to be presented after that edge and before the next one
+  (the testbench does on the falling edge). `tnext` says the word was taken:
+  without a repair it is always high.
+- The first bit of a word is on the line 2W - 3 bits after the edge that took
+  it, for words of W bits. With `--repair` the parity bits are put in by a
+  framer (`_frm`) before the tree, which holds a word for one word clock more
+  and now and then takes none.
+
+The bits on the line are the shift register's, only later: the generated
+tree and the generated shift register, given the same words on Icarus
+Verilog, send the same stream for words of 2 to 64 bits, with a repair's
+parity and without. `pgrin check` allows for the delay when it compares the
+line with the engine's.
 
 With `--lanes N`, or with matcher errors (`--mm-offset`, `--mm-gain`,
 `--mm-swing`), the receiver is a module: lanes, and what they share.
@@ -348,7 +385,10 @@ block's parameters, measured beside the block on the same inputs, and written
 to `DIR/twins/` with a record of what was measured. `pgrin check DIR --twin
 BLOCK` then runs the link with it.
 
-One twin exists so far.
+Two exist so far: the difference integrator, in transistors, and the
+serializer's multiplexer tree, in the process's standard cells. The link
+check takes the first; the second is run on a bench of its own, and has a
+layout.
 
 ### The difference integrator on IHP SG13G2
 
@@ -407,10 +447,10 @@ Not circuits yet inside this twin: the supply and the two bias currents are
 ideal sources, and the resistors and capacitors are ideal elements. The
 blocks have no supply pins, so each twin carries its own supply.
 
-There is no layout. What the devices cover is the sum of their cells as
-KLayout draws them from the PDK's generators (polysilicon unit resistors,
-metal-insulator-metal capacitors), with nothing placed, shared or wired: the
-least the twin could be. A layout will be larger, by an amount not known
+The integrator has no layout. What its devices cover is the sum of their
+cells as KLayout draws them from the PDK's generators (polysilicon unit
+resistors, metal-insulator-metal capacitors), with nothing placed, shared or
+wired: the least the twin could be. A layout will be larger, by an amount not known
 until one is made. A lane has four of these integrators: 1.9 mW and at
 least 840 um2 at 4 Gb/s, for that one block.
 
@@ -445,6 +485,96 @@ least 840 um2 at 4 Gb/s, for that one block.
   (the provisional's alternative) so that each matcher is compared only with
   itself.
 
+### The serializer's tree as SG13G2 standard cells, and its layout
+
+`pgrin twin DIR tree` writes the tree of a `--ser tree` link as the PDK's own
+standard cells (`sg13g2_stdcell`), cell for cell what `<name>_tree.v`
+describes: two flip-flops, a latch and a multiplexer for each 2:1 cell, and a
+flip-flop with an inverter for each divided clock (two flip-flops for the
+first, as below). It runs it on ngspice
+with the cells' transistor netlists and the PDK's models. The words come
+from a shift register with feedback, in cells of its own on a supply of its
+own, clocked by the tree's word clock as the testbench's words are; the bits
+that come out are read back as that register's words, each of which has to
+be the one that follows the one before.
+
+With `--layout` it also lays the tree out and runs the circuit extracted
+from the layout:
+
+- **Place and route**: OpenROAD with the PDK's LEF and Liberty files. The
+  cells go in as they are: nothing is resized or buffered and no clock tree
+  is made, since the netlist's own buffers are the clock's. The rows' supply
+  rails are on Metal1, joined by straps on Metal4; signals are on Metal2 and
+  Metal3.
+- **Extraction**: layopt, a layout extractor of ours in pure Python (not in
+  this repository: `PGRIN_LAYOPT` says where it is). It flattens the routed
+  design with the cells' own GDS, recognizes the transistors from the
+  geometry and follows every net's wiring. What it finds is compared with
+  the twin's netlist, device for device.
+- **The extracted circuit**: each transistor finger with its source and
+  drain as drawn, on the PDK's transistor wrappers; every conducting
+  rectangle a node, with the resistance of the wire and the vias between
+  them and each one's capacitance to the substrate.
+- **Stream out**: KLayout writes the GDS and a picture, and runs the PDK's
+  design-rule deck on it (without the density rules, which a block this
+  small cannot meet alone).
+
+For 8-bit words at 4 Gb/s (`pgrin gen --rate 4G --process sg13g2 --word 8
+--ser tree`):
+
+![The 8-bit tree placed and routed on SG13G2: ten rows of standard cells, the pins along the lower edge](docs/tree_layout_sg13g2.png)
+
+| | as cells | from the layout |
+|---|---|---|
+| what it is | 40 cells: 17 flip-flops, 7 latches, 7 multiplexers, 6 buffers, 2 inverters and a tie cell, which cover 1261 um2 | the same cells placed and routed: 43.7 x 43.7 um (1910 um2), its rows 86% cells, 1123 um of wire |
+| checks | | routed with no violations; clean on the PDK's KLayout design rules (density left out); the 800 transistors extracted are the netlist's, net for net; 376 fF of wiring |
+| at 4 Gb/s | serializes; the eye is 193 ps of the 250 ps wide and 1.20 V high | serializes; the eye is 184 ps of the 250 ps wide and 1.19 V high |
+| supply at 1.2 V | 1.26 mW, 0.31 pJ a bit | 1.52 mW, 0.38 pJ a bit |
+| faster | serializes at 6 Gb/s (eye 104 ps of 167 ps), the fastest tried | serializes at 5 Gb/s (eye 132 ps of 200 ps), not at 5.5 |
+| slow corner (ss transistors, 1.08 V, 125 C) | does not serialize at 4 Gb/s; does at 3 (eye 246 ps of 333 ps) | does not serialize at 4 Gb/s; does at 3 (eye 229 ps of 333 ps) |
+| fast corner (ff transistors, 1.32 V, -40 C) | serializes; eye 216 ps wide | serializes; eye 210 ps wide |
+
+A bit at 4 Gb/s is 250 ps, and a flip-flop of this library takes 160 ps from
+its clock to its output with next to nothing to drive and 250 ps with a
+stage's worth of clock pins on it. Three things are therefore in the twin
+that the Verilog has no use for:
+
+- **The clock is taken at three taps, a buffer apart.** The path with least
+  time runs from the first divider through stage 2's multiplexers to stage
+  1's flip-flops: 400 ps of the clock's 500. The divider has the earliest
+  tap and those flip-flops the latest, which gives that path 130 ps more.
+  Stage 1's latch has the middle one, so that its output changes after the
+  multiplexer has left it and well before it comes back. A first version,
+  with one buffer between the divider's clock and those flip-flops' and the
+  divider driving all of stage 2, serialized at 4 Gb/s and failed at 4.5.
+- **Stage 2's multiplexers are switched by the divider itself**, and what
+  else that clock drives is on a buffer.
+- **The first divider is two flip-flops with one input.** A divider is a
+  flip-flop with its output inverted to its input, and the first has one
+  period of the clock to go round that loop. One flip-flop goes round it
+  with only the inverter to drive; the other, given the same input, drives
+  the divided clock's loads. This came from the layout: as cells alone, one
+  flip-flop doing both serialized up to 5.5 Gb/s, but with the layout's
+  wires on it the circuit extracted from the layout worked at 4 Gb/s and at
+  5 lost count, its word clock coming every 10 bits.
+
+What then sets the limit is the last flip-flop, which has half a period of
+the clock to bring out its bit before the multiplexer turns to it. The eye
+is some 60 ps short of the bit at every rate, and that is the multiplexer's:
+it answers its select 110 to 160 ps after the edge, according to which way
+it turns and which way the output goes.
+
+The shift register it replaces, mapped to the same cells by yosys (26 cells,
+789 um2, no layout), serializes up to 1.3 Gb/s for 0.69 mW and fails at 1.4.
+
+What the extracted circuit leaves out: capacitance between neighbouring
+wires (every wire's capacitance is to the substrate: the LEF's figures for
+the metals, the PDK's Magic extraction file's for polysilicon over field),
+the resistance of the supply rails, and any error in the clock's two halves,
+which are exactly equal here. Nothing drives a pad from it: its output has
+5 fF on it. The framer of a repair is logic at the word rate and has not
+been mapped to cells.
+
 ## How it has been checked
 
 `pgrin check` runs the PRBS7 testbench on vamos (nvc for the digital blocks,
@@ -465,6 +595,12 @@ the default link (16 Gb/s NRZ, 2 mm interposer, 0.4 V swing, four matchers):
 The two-matcher receiver, the terminated organic channel and 32 Gb/s on the
 interposer also run without bit errors. A run of 900 symbols takes 10 to 30
 seconds.
+
+Links whose serializer is the tree (`--ser tree`) pass the same checks: a
+lane at 4 and at 16 Gb/s, trees of one stage and of five, a lane with the
+repair's framer, and a lane beside neighbours that send from trees too. The
+line is within 0.2 to 0.4% of the swing of the engine's once the tree's
+delay is allowed for.
 
 The BER estimate has been compared with a Monte Carlo of the decision rule at
 noise levels where errors can be counted; they agree to a few percent.
@@ -1000,11 +1136,15 @@ which `pgrin twin` puts in the `twins` directory).
   noise that is no longer small.
 - The model has been simulated on vamos only, not on a commercial Verilog-AMS
   simulator.
-- Twins of the other blocks, corners and mismatch for the one that exists,
-  supply pins on the blocks, and layout.
-- A serializer for the rate. `<name>_ser` is a shift register clocked at the
-  bit rate. Mapped as it is to SG13G2's standard cells (26 of them for 8-bit
-  words, 789 um2; yosys, then ngspice with the PDK's cell netlists and
-  models, typical corner, no wiring) it serializes up to 1.3 Gb/s for
-  0.69 mW and fails at 1.4. A 4 Gb/s lane on that process needs a
-  multiplexer tree on divided clocks, which the generator does not write.
+- Twins of the other blocks, corners and mismatch for the integrator's,
+  supply pins on the blocks, and a layout of anything but the serializer's
+  tree.
+- The serializer beyond its block. The tree (`--ser tree`) has cells and a
+  layout, and the circuit extracted from the layout serializes at 4 Gb/s on
+  SG13G2 at the typical and fast corners; at the slow corner it reaches
+  3 Gb/s, not 4. The extraction has no capacitance between wires and ideal
+  supplies, nothing drives a pad from the block, and it has not been placed
+  beside anything else. The framer of a repair, the receiver's deserializer
+  and the repair logic have not been mapped to cells at all. The default
+  serializer is still the shift register, which those cells take to
+  1.3 Gb/s.

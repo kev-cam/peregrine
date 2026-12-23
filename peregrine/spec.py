@@ -161,6 +161,9 @@ class LinkSpec:
     repair_common: float = 1.0       # share of the slow noise's variance that is the same for all
                                      # the bits of a block
     word: int = 16                   # parallel word width
+    ser: str = "shift"               # the serializer: "shift", a shift register on a clock at the bit
+                                     # rate, or "tree", a tree of 2:1 multiplexers on divided clocks,
+                                     # whose input clock is at half the bit rate
 
     @property
     def mismatch(self):
@@ -273,6 +276,11 @@ class LinkSpec:
             raise ValueError("rate, length and swing must be positive")
         if self.word < 2:
             raise ValueError("word must be at least 2")
+        if self.ser not in ("shift", "tree"):
+            raise ValueError("ser is shift or tree")
+        if self.ser == "tree" and self.word & (self.word - 1):
+            # Each stage of the tree halves the streams: the word is a power of two.
+            raise ValueError("a tree serializer takes words of 2, 4, 8, 16 ... bits (word is %d)" % self.word)
         if self.temperature < 0 or self.rx_gm < 0 or self.cmp_noise < 0:
             raise ValueError("temperature, rx_gm and cmp_noise must not be negative")
         if self.c_int <= 0:

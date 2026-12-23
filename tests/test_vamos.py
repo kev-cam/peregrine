@@ -361,5 +361,45 @@ class TestRepairOnVamos(unittest.TestCase):
         self.assertIn("goes from", str(e.exception))
 
 
+@unittest.skipUnless(find_vamos(), "vamos not found")
+class TestTreeOnVamos(unittest.TestCase):
+    """Links whose serializer is the tree of multiplexers: its clock at half
+    the bit rate, its words given on its word clock, and the line the engine
+    expects that much later."""
+
+    def run_check(self, **spec):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        design = engine.design_link(LinkSpec(name="hobby", ser="tree", **spec))
+        write_all(design, tmp)
+        res = check(tmp)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], format_result(res))
+        self.assertEqual(res["errors"], 0)
+        # The engine's line has the stream where the tree puts it: after the bits it takes to
+        # bring out its first word.
+        self.assertLess(res["line_rms"], 0.01 * design.spec.swing)
+        return res
+
+    def test_the_link_recovers_the_data(self):
+        res = self.run_check(word=8)
+        self.assertEqual(res["bits"], 450)
+
+    def test_a_tree_of_one_stage_and_one_of_five(self):
+        self.run_check(word=2)
+        self.run_check(word=32)
+
+    def test_with_the_repair_s_parity_from_the_framer(self):
+        res = self.run_check(repair=16)
+        r = res["repair"]
+        self.assertIn(r["blocks"], (25, 26, 27))
+        self.assertEqual((r["raw"], r["left"], r["repairs"]), (0, 0, 0))
+        self.assertTrue(all(x["found"] == 1 for x in r["lanes"]))
+
+    def test_beside_neighbours_that_send_from_trees_too(self):
+        res = self.run_check(word=8, channel="ucie-a", xtalk_db=-23.0)
+        self.assertGreater(res["xtalk_rms"], 5e-3)
+
+
 if __name__ == "__main__":
     unittest.main()
