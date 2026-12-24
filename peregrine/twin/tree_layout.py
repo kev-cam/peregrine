@@ -15,8 +15,9 @@ the deserializer's, the pattern generator), and the circuit extracted from it.
                     recognized from the geometry, every net's wiring.  What
                     it finds is compared with the twin's netlist, device for
                     device.
-  the circuit       the extracted transistors, a finger each with its source
-                    and drain as drawn, on the PDK's own wrappers; every
+  the circuit       the extracted transistors on the PDK's own wrappers, each
+                    finger on its own nodes as its share of the transistor
+                    it is a finger of, source and drain as drawn; every
                     conducting rectangle a node, with the resistance of the
                     wire and vias between them and each one's capacitance to
                     the substrate.
@@ -90,8 +91,8 @@ KLAYOUT = r"""# The DEF with the cells' own GDS, as one GDS and as a picture: wr
 import pya
 opt = pya.LoadLayoutOptions()
 cfg = opt.lefdef_config
-cfg.lef_files = [lib + "/lef/sg13g2_tech.lef", lib + "/lef/sg13g2_stdcell.lef"]
-cfg.macro_layout_files = [lib + "/gds/sg13g2_stdcell.gds"]
+cfg.lef_files = [lib + "/lef/sg13g2_tech.lef", lib + "/lef/sg13g2_stdcell.lef"] + [f for f in lefs.split(",") if f]
+cfg.macro_layout_files = [lib + "/gds/sg13g2_stdcell.gds"] + [f for f in libs.split(",") if f]
 cfg.macro_resolution_mode = 2
 cfg.map_file = tech + "/sg13g2.map"
 cfg.read_lef_with_def = False
@@ -106,7 +107,7 @@ view.set_config("background-color", "#ffffff")
 view.set_config("grid-visible", "false")
 view.set_config("text-visible", "false")
 view.zoom_fit()
-view.save_image(top + ".png", 1500, 1500)
+view.save_image(top + ".png", int(px), int(py))
 """
 
 
@@ -203,32 +204,73 @@ def extract(work, sub, text, pdk_root=None, title="The serializer's multiplexer 
     """Extract <sub>.def of `work` with layopt, compare it with the twin's
     netlist `text`, and return (the extracted circuit as a subckt with the
     twin's ports, dict of what was found).  `title` heads the circuit."""
+    ports = re.search(r"^\.subckt\s+\S+\s+(.*)$", text, re.M).group(1).split()
+    return circuit(work, sub, _reference(text, pdk_root), ports, pdk_root, title)
+
+
+def circuit(work, sub, reference, ports, pdk_root=None, title="", lefs=(), libs=(), labels=None,
+            resistors=(), head=(), cuts=None):
+    """Extract <sub>.def of `work` with layopt and compare its transistors
+    with `reference` (SPICE M lines, a device's fingers together).  Returns
+    (the circuit as the subckt <sub>_layout with `ports`, dict of what was
+    found).
+
+    lefs, libs   LEF and GDS files of cells besides the standard cells'
+    labels       {net: (layopt's layer, x, y in um)}: the names of nets that
+                 no wire or pin of the DEF is on (they are joined by the
+                 cells' own metal)
+    resistors    [dict(a=(x, y), b=(x, y), w=, l=)]: polysilicon resistors
+                 (the PDK's rppd) between first metal at a and b, um; the
+                 polysilicon under the PDK's resistor layer is the device
+                 and is cut out of the wiring
+    head         lines that go first in the subckt: its sources
+    cuts         {layopt's cut layer: ohm}: a contact's or a via's
+                 resistance, where layopt's own (the technology LEF's, the
+                 process's largest) is not the one wanted
+    """
     if layopt() is None:
         raise ValueError("layopt not found: set PGRIN_LAYOPT to the directory that holds the package")
     from layopt import compare, extract as lx, geom, lefdef, rc, tech
     t = tech.SG13G2
     t.carea.setdefault("poly", POLY_AREA)
     t.cfringe.setdefault("poly", POLY_EDGE)
+    if resistors:
+        t.layers.setdefault("polyres", (128, 0))
+        t.res_markers.setdefault("poly", "polyres")
     lib = os.path.dirname(os.path.dirname(cells.library_files(pdk_root)[0]))
     path = os.path.join(work, sub + ".def")
-    fl = lefdef.def2flat(path, [lib + "/lef/sg13g2_tech.lef", lib + "/lef/sg13g2_stdcell.lef"], "", t,
-                         gds_lib=lib + "/gds/sg13g2_stdcell.gds")
-    ex = lx.extract(fl, t)
-    d = lefdef.read_def(path)
+    fl = lefdef.def2flat(path, [lib + "/lef/sg13g2_tech.lef", lib + "/lef/sg13g2_stdcell.lef"] + list(lefs), "", t,
+                         gds_lib=[lib + "/gds/sg13g2_stdcell.gds"] + list(libs) if libs else lib + "/gds/sg13g2_stdcell.gds")
+    ex = lx.extract(fl, t, labels=dict(labels) if labels else None)
+    kept = dict(t.rvia)
+    t.rvia.update(cuts or {})
+    try:
+        return _deck(ex, t, lefdef.read_def(path), work, sub, reference, ports, title, labels, resistors, head)
+    finally:
+        t.rvia.clear()
+        t.rvia.update(kept)
+
+
+def _deck(ex, t, d, work, sub, reference, ports, title, labels, resistors, head):
+    """The extraction `ex` compared with the reference and written as a circuit."""
+    from layopt import compare, geom, rc
     ref = os.path.join(work, sub + "_ref.cir")
     with open(ref, "w") as f:
-        f.write(_reference(text, pdk_root))
+        f.write(reference)
     same = compare.compare_to_reference(ex, ref)
     found = dict(transistors=len(ex.devices), nets=same["our_nets"], reference=same["ref_devices"],
                  matches=bool(same["wl_match"] and same["isomorphic"] and same["degree_hist_match"]))
-    ports = re.search(r"^\.subckt\s+\S+\s+(.*)$", text, re.M).group(1).split()
+    if not found["matches"]:
+        found["differs"] = dict(only_layout=sorted("%s l=%g w=%g x%d" % (k + (n,)) for k, n in same["wl_only_ours"].items()),
+                                only_twin=sorted("%s l=%g w=%g x%d" % (k + (n,)) for k, n in same["wl_only_ref"].items()),
+                                same_graph=bool(same["isomorphic"]))
 
     def node(sid):
         n = ex.net_of_shape[sid]
         # A name no net of the twin has.
         return SUPPLY.get(ex.nets[n].name) or "z%d_%d" % (n, sid)
 
-    lines, fingers, n_r, n_c, c_all = [], 0, 0, 0, 0.0
+    lines, fingers, n_r, n_c, c_all, by_net = [], 0, 0, 0, 0.0, {}
     sd = geom.BinIndex()
     for sid, sh in enumerate(ex.shapes):
         if sh.layer.startswith("sd_"):
@@ -250,10 +292,13 @@ def extract(work, sub, text, pdk_root=None, title="The serializer's multiplexer 
             if (ex.net_of_shape[s_sid], ex.net_of_shape[d_sid]) != (dv.s, dv.d):
                 raise ValueError("%s: its finger's source and drain are not the device's" % dv.name)
             fingers += 1
-            lines.append("x%d %s %s %s %s %s w=%gu l=%gu ng=1 as=%gp ad=%gp ps=%gu pd=%gu" % (
+            # A finger is its share of the whole transistor (m = 1 / fingers), not a transistor of one
+            # finger: the PDK's model of a gate's edges depends on how many fingers there are, and its
+            # own netlists of the cells give a transistor whole, with its fingers counted.
+            lines.append("x%d %s %s %s %s %s w=%gu l=%gu ng=%d m=%.12g as=%gp ad=%gp ps=%gu pd=%gu" % (
                 fingers, node(d_sid), node(gsid), node(s_sid), "vdd" if dv.kind == "p" else "vss", dv.model,
-                round(dv.w / nf, 4), round(dv.l, 4), round(dv.as_ / nf, 5), round(dv.ad / nf, 5),
-                round(dv.ps / nf, 4), round(dv.pd / nf, 4)))
+                round(dv.w, 4), round(dv.l, 4), nf, 1.0 / nf, round(dv.as_, 5), round(dv.ad, 5),
+                round(dv.ps, 4), round(dv.pd, 4)))
     pins = {p.net or p.name: p for p in d.pins}
     scale = 1000.0 / d.dbu_per_um
     idle = 0
@@ -267,6 +312,8 @@ def extract(work, sub, text, pdk_root=None, title="The serializer's multiplexer 
             continue
         total = rc.net_rc(ex, n, with_segments=False).c_fF
         c_all += total
+        if not net.name[0].isdigit():
+            by_net[net.name] = 1e-15 * total
         for seg in rc.net_segments(ex, n):
             if node(seg.a) != node(seg.b):
                 n_r += 1
@@ -297,19 +344,30 @@ def extract(work, sub, text, pdk_root=None, title="The serializer's multiplexer 
                      + abs(0.5 * (ex.shapes[s].rect[1] + ex.shapes[s].rect[3]) - y), s)
                     for s in net.shapes if ex.shapes[s].layer == layer]
             at = min(near)[1] if near else None
+        if at is None and labels and net.name in labels:
+            at = rc.shape_at(ex, *labels[net.name])
         if at is None:
             metal = [s for s in net.shapes if ex.shapes[s].layer.startswith("met")]
             at = metal[0] if metal else net.shapes[0]
         lines.append("rn_%s %s %s 1m" % (net.name, net.name, node(at)))
-    found.update(fingers=fingers, resistors=n_r, capacitors=n_c, wiring=1e-15 * c_all, idle_pieces=idle)
+    for k, r in enumerate(resistors):
+        ends = [rc.shape_at(ex, "met1", *r[e]) for e in ("a", "b")]
+        if None in ends or ex.net_of_shape[ends[0]] == ex.net_of_shape[ends[1]]:
+            raise ValueError("a resistor of the layout has no two ends")
+        lines.append("xr%d %s %s vss rppd w=%gu l=%gu" % (k + 1, node(ends[0]), node(ends[1]), r["w"], r["l"]))
+    found.update(fingers=fingers, resistors=n_r, capacitors=n_c, wiring=1e-15 * c_all, idle_pieces=idle,
+                 wiring_of=by_net)
+    if resistors:
+        found["poly_resistors"] = len(resistors)
     deck = ("* %s as extracted from its layout (IHP SG13G2), written by pgrin.\n"
             "* %d transistors of %d fingers; %d resistors and %d capacitors of the wiring, %.1f fF in all.\n"
             "* Simulate it with the PDK's models.\n.subckt %s %s\n%s\n.ends\n"
-            % (title, found["transistors"], fingers, n_r, n_c, c_all, sub + "_layout", " ".join(ports), "\n".join(lines)))
+            % (title, found["transistors"], fingers, n_r, n_c, c_all, sub + "_layout", " ".join(ports),
+               "\n".join(list(head) + lines)))
     return deck, found
 
 
-def stream_out(work, sub, pdk_root=None):
+def stream_out(work, sub, pdk_root=None, lefs=(), libs=(), picture=(1500, 1500)):
     """<sub>.gds and <sub>.png of the DEF in `work` with KLayout, and the
     PDK's design-rule check (its density rules left out: a block this small
     cannot meet them alone).  Returns dict(gds, picture, drc_clean), each
@@ -323,7 +381,8 @@ def stream_out(work, sub, pdk_root=None):
     with open(os.path.join(work, sub + "_stream.py"), "w") as f:
         f.write(KLAYOUT)
     _run(["klayout", "-zz", "-r", sub + "_stream.py", "-rd", "top=" + sub, "-rd", "lib=" + lib,
-          "-rd", "tech=" + tech], work, 600, "KLayout")
+          "-rd", "tech=" + tech, "-rd", "lefs=" + ",".join(lefs), "-rd", "libs=" + ",".join(libs),
+          "-rd", "px=%d" % picture[0], "-rd", "py=%d" % picture[1]], work, 600, "KLayout")
     if os.path.isfile(os.path.join(work, sub + ".gds")):
         out["gds"] = sub + ".gds"
     if os.path.isfile(os.path.join(work, sub + ".png")):

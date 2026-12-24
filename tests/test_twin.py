@@ -30,7 +30,7 @@ from peregrine.pdk import sg13g2
 from peregrine.spec import LinkSpec
 from peregrine import twin
 from peregrine import pattern
-from peregrine.twin import (bench, cmp_sg13g2, dint_sg13g2, drv_sg13g2, dtree_sg13g2, ngspice, pat_sg13g2,
+from peregrine.twin import (bench, cmp_sg13g2, dint_sg13g2, drv_sg13g2, dtree_sg13g2, ngspice, pat_sg13g2, rows,
                             stdcell_sg13g2, tree_layout, tree_sg13g2)
 
 HAVE_PDK = bool(os.environ.get("PDK_ROOT")) and os.path.isdir(
@@ -1241,13 +1241,17 @@ class TestStandardCellTwins(unittest.TestCase):
         self.assertIn("  slow corner       sends its pattern, eye 190 ps of 250 ps wide, 1.19 V high at 4 Gb/s", text)
         self.assertIn("  layout            none: `pgrin twin DIR pat --layout` makes one", text)
 
-    def test_layouts_are_for_the_twins_of_standard_cells(self):
+    def test_layouts_are_for_the_twins_that_have_one(self):
         self.assertEqual(twin.STANDARD_CELLS, ("tree", "dtree", "pat"))
+        self.assertEqual(twin.LAID_OUT, ("tree", "dtree", "pat", "drv", "cmp"))
         tmp = tempfile.mkdtemp(prefix="pgrin-test-")
         self.addCleanup(shutil.rmtree, tmp, True)
         write_all(engine.design_link(LinkSpec(name="x", process="sg13g2", rate=4e9)), tmp)
-        with self.assertRaisesRegex(ValueError, "are for the twins of standard cells: tree, dtree, pat"):
+        with self.assertRaisesRegex(ValueError, "are for the twins that have a layout: tree, dtree, pat, drv, cmp"):
             twin.build(tmp, "dint", log=lambda *_: None, run=False)
+        # the line driver is sized by running it
+        with self.assertRaisesRegex(ValueError, "--no-run is not for it"):
+            twin.build(tmp, "drv", log=lambda *_: None, run=False)
 
     def test_a_run_can_be_told_how_many_threads_to_use(self):
         old = os.environ.pop("PGRIN_NGSPICE_THREADS", None)
@@ -1465,8 +1469,10 @@ class TestDrvTwinNetlist(unittest.TestCase):
         self.assertAlmostEqual(17 * drv_sg13g2.FINGER / (3.0 * w["f_dn"]), 7.0, delta=0.05)
         self.assertAlmostEqual(w["f_up"] / w["m_up"], drv_sg13g2.TAPER, delta=0.05)
         self.assertGreaterEqual(min(w.values()), drv_sg13g2.W_LEAST)
-        # a PMOS is twice its NMOS
-        self.assertIn("xu4p gu cu vdd vdd sg13_lv_pmos w=%.6g" % (2.0 * w["f_up"]), self.net)
+        # a PMOS is twice its NMOS, each as wide as its fingers in the cells' rows are drawn
+        self.assertIn("xu4p gu cu vdd vdd sg13_lv_pmos w=%.6g l=1.3e-07 ng=10" % rows.drawn(2.0 * w["f_up"], "p"), self.net)
+        self.assertIn("xu4n gu cu 0 0 sg13_lv_nmos w=%.6g l=1.3e-07 ng=8" % rows.drawn(w["f_up"], "n"), self.net)
+        self.assertAlmostEqual(rows.drawn(2.0 * w["f_up"], "p"), 2.0 * w["f_up"], delta=3e-8)
 
     def test_a_corner_moves_the_supply_and_the_resistor_but_not_the_swing(self):
         net = drv_sg13g2.netlist("x", DRV_SIZE, 0.4, dialect="ngspice", vdd=1.08, r_scale=1.1)
@@ -1486,9 +1492,10 @@ class TestDrvTwinNetlist(unittest.TestCase):
         self.assertEqual(len(mos), len(re.findall(r"(?m)^x\w+ .* sg13_lv_[np]mos ", self.net)))
         self.assertEqual(len(mos), 16)
         res, = [d for d in devs if d["kind"] == "resistors"]
-        # 20 ohm as ten pieces of 200 side by side
+        # 20 ohm as ten pieces of 200 side by side, each as long as the 5 nm grid lets it be
         self.assertEqual((res["cell"], res["count"]), ("rppd", 10))
-        self.assertAlmostEqual(res["params"]["R"], 200.0)
+        self.assertAlmostEqual(res["params"]["R"], 200.0, delta=0.7)
+        self.assertIn("rs x pad %.6g" % (res["params"]["R"] / 10.0), self.net)
 
     def test_the_bench_s_line_is_the_ip_s_channel(self):
         d = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9))

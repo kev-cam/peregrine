@@ -26,7 +26,8 @@ def available():
 
 
 def compile_models(cache_dir, pdk_root=None):
-    """The PDK's PSP 103 models compiled for ngspice; returns the .osdi paths.
+    """The PDK's PSP 103 models, and its resistors' (r3_cmc), compiled for
+    ngspice; returns the .osdi paths.
 
     They are compiled into `cache_dir`, not into the PDK.
     """
@@ -36,10 +37,13 @@ def compile_models(cache_dir, pdk_root=None):
     cache_dir = os.path.abspath(cache_dir)
     os.makedirs(cache_dir, exist_ok=True)
     out = []
-    for stem in ("psp103", "psp103_nqs"):
+    for stem, where in (("psp103", src), ("psp103_nqs", src),
+                        ("r3_cmc", os.path.join(os.path.dirname(src), "r3_cmc"))):
         osdi = os.path.join(cache_dir, stem + ".osdi")
         if not os.path.isfile(osdi):
-            run = subprocess.run(["openvaf-r", "-D__NGSPICE__", "-o", osdi, os.path.join(src, stem + ".va")],
+            if stem == "r3_cmc" and not os.path.isfile(os.path.join(where, stem + ".va")):
+                continue                # a PDK without it: only a layout's resistors ask for it
+            run = subprocess.run(["openvaf-r", "-D__NGSPICE__", "-o", osdi, os.path.join(where, stem + ".va")],
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
             if run.returncode != 0 or not os.path.isfile(osdi):
                 raise ValueError("openvaf-r could not compile %s.va:\n%s" % (stem, run.stdout[-800:]))

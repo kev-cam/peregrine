@@ -364,11 +364,13 @@ def main(argv=None):
                         "sends through (--pattern, --ser tree)")
     p.add_argument("--pdk-root", help="where the PDK is (default: $PDK_ROOT)")
     p.add_argument("--layout", action="store_true",
-                   help="for tree, dtree and pat: place and route it (OpenROAD), extract the circuit from the layout "
-                        "(layopt: set PGRIN_LAYOPT to the directory that holds the package) and run that "
-                        "as well; KLayout, if it is there, writes the GDS and runs the PDK's design rules")
+                   help="lay it out, extract the circuit from the layout (layopt: set PGRIN_LAYOPT to the "
+                        "directory that holds the package) and run that as well; KLayout, if it is there, writes "
+                        "the GDS and runs the PDK's design rules.  tree, dtree and pat are placed and routed by "
+                        "OpenROAD; drv and cmp are drawn as cells of their own in the standard cells' rows, "
+                        "placed by pgrin and wired by OpenROAD, and drv is sized again on its layout")
     p.add_argument("--no-run", action="store_true",
-                   help="for tree, dtree and pat: write the twin, and its layout with --layout, and run "
+                   help="for tree, dtree, pat and cmp: write the twin, and its layout with --layout, and run "
                         "nothing; `pgrin twin DIR BLOCK` then makes the runs, here or where the directory is "
                         "copied to ($PGRIN_JOBS of them at once)")
     p.set_defaults(func=cmd_twin)

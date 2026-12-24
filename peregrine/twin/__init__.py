@@ -28,6 +28,9 @@ def _registry():
 IN_THE_LINK = ("dint", "drv")
 # The twins that are standard cells: they can be laid out, and written without being run.
 STANDARD_CELLS = ("tree", "dtree", "pat")
+# The twins that can be laid out: the standard cells by a placer, the line
+# driver and the comparators as cells of their own in the same rows.
+LAID_OUT = STANDARD_CELLS + ("drv", "cmp")
 # The twins that are run on a bench of their own and not in the link: the
 # standard cells, and the comparators, which are clocked where the block is not.
 ON_A_BENCH = STANDARD_CELLS + ("cmp",)
@@ -47,9 +50,9 @@ def twin_paths(ip_dir, name, block, process):
 def build(ip_dir, block, pdk_root=None, log=print, layout=False, run=True):
     """Size, write and characterize the twin of one block of an IP.
 
-    layout: for a twin of standard cells, also place and route it and
+    layout: for a twin that can be laid out (LAID_OUT), also lay it out and
     extract the circuit from the layout.  run: False writes such a twin
-    without running it.
+    without running it (not the line driver, which is sized by running it).
 
     Returns the twin's record (also written beside it as JSON).
     """
@@ -64,7 +67,7 @@ def build(ip_dir, block, pdk_root=None, log=print, layout=False, run=True):
     if process not in reg[block]:
         raise ValueError("no %s twin on process %r" % (block, process))
     if layout or not run:
-        if block not in STANDARD_CELLS:
-            raise ValueError("--layout and --no-run are for the twins of standard cells: %s" % ", ".join(STANDARD_CELLS))
+        if block not in LAID_OUT:
+            raise ValueError("--layout and --no-run are for the twins that have a layout: %s" % ", ".join(LAID_OUT))
         return reg[block][process].build(ip_dir, name, design, pdk_root=pdk_root, log=log, layout=layout, run=run)
     return reg[block][process].build(ip_dir, name, design, pdk_root=pdk_root, log=log)
