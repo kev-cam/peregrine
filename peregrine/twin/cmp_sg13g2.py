@@ -34,6 +34,19 @@ by the other set's bit, and a flip-flop takes the result as the set's next
 decision begins.  The bits come out as two streams at half the rate, even
 symbols and odd, each two symbols after its symbol's strobe; so do the tags.
 The multiplexers, flip-flops and clock buffers are the PDK's standard cells.
+
+Layout (build(layout=True); rows.py and row_layout.py).  A comparator is one
+cell of transistor strips in a standard cells' row, its two halves mirror
+images about its input pair, the two transistors of a pair sharing the column
+that brings them the tail's current.  The comparators on one pair of
+integrators stand over one another, their inputs in a column, with the
+standard cells at the rows' ends; one comparator of each kind is also laid
+out alone.  The same measurements are made on the circuits extracted from
+the layouts as on the twin.  As it stands the decision circuit's layout does
+not give right bits: the wires between a comparator's pins are a router's,
+which does not wire two halves alike, and each comparator has an offset of
+its own from them; and a set's bit, with the layout's wires on it, reaches
+the other set's selection too late.  The README says what was measured.
 """
 
 import json

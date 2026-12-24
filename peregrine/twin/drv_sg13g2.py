@@ -21,6 +21,18 @@ Pre-driver.  One inverter takes the data; then the phase of the upper
 switch goes through three inverters and the phase of the lower one through
 a transmission gate and two, so that both have the same number of stages.
 The transistors are the PDK's low-voltage ones at their shortest gate.
+
+Layout (build(layout=True); rows.py and row_layout.py).  The pre-driver is
+one cell of transistor strips in a standard cells' row; the output stage is
+another beside it, drawn here: the two switches as one comb of fingers, the
+line's current in bars of Metal2 to Metal5 across them, and the resistor as
+pieces of the PDK's polysilicon resistor under two plates.  A layout's
+contacts, vias and bars add to both switches' resistance, so the twin is
+sized again on its layout (size_on_layout): the layout is made, its
+extracted circuit measured, the resistor and the fingers redone, until the
+extracted circuit has the resistance wanted.  The twin's netlist then
+carries what the layout was found to have (a resistance beside each switch,
+each net's capacitance), so that the twin and the layout's circuit agree.
 """
 
 import json

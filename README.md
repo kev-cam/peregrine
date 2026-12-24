@@ -487,6 +487,24 @@ What a layout's circuit leaves out is the same too: capacitance between
 neighbouring wires (every wire's is to the substrate), and the resistance of
 the supply rails.
 
+What a twin and its layout leave in `DIR/twins/`, for a block `B` of the IP
+`name` (`S` is `name_B_sg13g2`):
+
+| path | contents |
+|---|---|
+| `S.sp` | the twin: a SPICE subckt with the block's ports |
+| `S.json` | its record: its sizes and everything measured on it and, with a layout, the layout's size, checks and wiring and everything measured on the circuit extracted from it |
+| `S_layout.sp` | the circuit extracted from the layout: the subckt `S_layout`, with the twin's ports, to simulate with the PDK's library |
+| `S_layout/S.def`, `S.gds`, `S.png` | the layout placed and wired, the same as one GDS with the cells in it, and a picture |
+| `S_layout/S_drc/` | the PDK's design-rule run on that GDS |
+| `S_layout/S_ref.cir` | the twin's transistors, which the extracted ones are compared with |
+| `S_layout/S_cells.gds`, `S_cells.lef`, `S_placed.def` | for the line driver and the comparators: the cells drawn for them, and where pgrin put them before the router wired them |
+| `S_layout/S_wire.tcl`, `S_wire.log` | what OpenROAD was given and what it said (`S_pnr.tcl`, `S_pnr.log` and `S.v` for a twin of standard cells, which it also places) |
+| `S_c_layout.sp`, `S_c_layout/`, `S_q_layout.sp`, `S_q_layout/` | for the comparators: one plain and one offset comparator each laid out alone |
+
+A layout made before is kept when the twin is built again without
+`--layout`, as long as it is still that twin's, and is measured again.
+
 Two things came out of making these, and both changed numbers that were
 here before:
 

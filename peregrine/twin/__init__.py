@@ -11,6 +11,12 @@ generator) is the process's standard cells, and is run on a bench of its own.
 So is the comparators': they are clocked, in two sets that take alternate
 symbols, and give a bit two symbols after it was decided, where the block
 compares all the time and is read at once.
+
+Five of the six can be laid out (LAID_OUT): the standard cells by a placer
+and a router (tree_layout.py), the line driver and the comparators as cells
+of their own in the standard cells' rows, placed here and wired by the
+router (rows.py, row_layout.py).  What is measured on a twin is measured
+again on the circuit extracted from its layout.
 """
 
 import os
