@@ -64,8 +64,9 @@ taken from the system clock generator.
                                   # laid out, sized again on its layout, and measured from the layout
 ./pgrin twin hobby dint
 ./pgrin check hobby --twin drv --twin dint   # the link with its line and its matching both in transistors
-./pgrin twin hobby cmp --layout   # the comparators and the selection after them, as transistors and laid out:
-                                  # a comparator on its own, then the lane's decisions from the line to the bits
+./pgrin twin hobby cmp --layout   # the comparators and the selection among them, as transistors and laid out:
+                                  # a comparator on its own, the selection with the comparators set against
+                                  # each other, then the lane's decisions from the line to the bits
 
 ./pgrin gen --name gyrt --rate 4G --process sg13g2 --word 8 --ser tree --des tree --pattern 7
                                   # trees for serializer and deserializer, and a test pattern generator
@@ -445,9 +446,9 @@ BLOCK` then runs the link with it.
 
 Six exist so far. Three are transistors: the difference integrator and
 the line driver, which the link check takes in their blocks' places, and the
-comparators with the selection after them, which are clocked where the
-blocks are not and run on a bench of their own, a lane's whole decision
-path. Three are the process's standard cells, each on a bench of its own:
+comparators with the selection among them, which are clocked where the
+blocks are not and run on benches of their own, one of them a lane's whole
+decision path. Three are the process's standard cells, each on a bench of its own:
 the serializer's multiplexer tree, the deserializer's tree and the pattern
 generator. Five of the six have a layout (`pgrin twin DIR BLOCK --layout`),
 all but the integrator, and what is said of them below is measured on the
@@ -469,13 +470,26 @@ implants, so that they abut the PDK's cells and each other.
   the twin's netlist gives it at the width its fingers come to. A column on
   a supply reaches its rail in first metal. Every other column and every
   gate has a pin: a strip of Metal2 over it, long enough to hold two of the
-  router's Metal3 tracks.
+  router's Metal3 tracks. Or the cell is wired by hand and has no such pins
+  (see Wiring).
 - **Placement** is the twin's own: it says which cell goes where in which
   row. The comparators on one pair of integrators stand over one another
   with their inputs in a column, because those wires are part of what an
   integrator integrates on.
 - **Wiring**: OpenROAD's router on Metal2 to Metal5, from pin to pin. The
   line driver's output stage is one cell, its current's path drawn in it.
+  A comparator's nets are all drawn in its cell, by hand (`rows.Hand`):
+  strips of Metal2 on the columns and gates, joined along the cell by
+  Metal3 on the router's own tracks, eight to a row. A strip reaches the
+  two tracks over its own part of the row, or more where nothing beside it
+  is in the way: a column and the gate next to it are 255 nm apart, nearer
+  than two strips may be, so a gate's strip sometimes stands over the
+  supplies' column beside its pad instead. What is drawn is checked before
+  it goes into the cell (no two nets too near, every via with its metal
+  round it, every net one piece), and then by the PDK's rules and against
+  the twin's netlist like any layout. The router is left what goes from
+  cell to cell: pieces of Metal3 to come down on, and Metal4 for the wires
+  two comparators share.
 - **Extraction, the circuit, stream out** as for the standard cells (see
   the serializer's tree below), with two things more. The contacts and vias
   have the process specification's typical resistances (17 ohm a contact, 9
@@ -505,9 +519,18 @@ What a twin and its layout leave in `DIR/twins/`, for a block `B` of the IP
 A layout made before is kept when the twin is built again without
 `--layout`, as long as it is still that twin's, and is measured again.
 
-Two things came out of making these, and both changed numbers that were
+Three things came out of making these, and each changed numbers that were
 here before:
 
+- **A router does not wire a pair alike.** The comparators were first laid
+  out with a pin on every column and gate and the router between them. A
+  comparator's first stage is a race between two nodes; what one has in
+  wiring that the other has not goes almost whole to its input, 15 mV for
+  0.2 fF. The router gave each comparator an offset of its own, 18 mV for
+  one of them. Drawn in the cell, by the same lines for both sides, the two
+  nodes extract alike to the attofarad: the plain comparator has no offset
+  of its own left, and the one with the second pair 1.25 mV (see the
+  comparators).
 - **Pins on first metal do not wire.** The first cells had their columns
   and gates as the pins. The router reaches a first-metal pin with a via of
   its own on every column, 0.51 um apart where its tracks are 0.48: twelve
@@ -743,8 +766,8 @@ supply rails without resistance.
 `pgrin twin DIR cmp` builds what stands between a lane's integrators and its
 bits: the comparators (`<name>_cmp`, `_cmpql`, `_cmpqh`) and the choice
 among their verdicts that `<name>_des` makes. It is one subckt,
-`<name>_cmp_sg13g2`, with a comparator and an offset comparator beside it in
-the same file.
+`<name>_cmp_sg13g2`, with a comparator, an offset comparator and a keeper
+beside it in the same file.
 
 **A comparator.** What it compares is two integrators' outputs, which sit
 within a tenth of a volt of ground and are held for a few ticks only: it is
@@ -752,181 +775,286 @@ clocked, and its inputs are PMOS. A first stage, a PMOS pair under a
 clocked tail, lets its two outputs rise from ground, each at the rate its
 input sets. A second, two cross-coupled inverters standing on two NMOS that
 those outputs turn on, starts at the supply; the side that rose first falls
-and the other is restored. Each side then goes through an inverter of its
-own to a latch that keeps the verdict until the next. The two comparators
-that tag a decision as not to be trusted have a second PMOS pair beside the
-first, on a reference voltage and ground, which moves their threshold from
-no difference to the block's `v_q` either way. 33 transistors, or 35 with
-the second pair.
+and the other is restored. Each side then goes through two inverters, and
+while the comparator has a verdict one side's two stand the other way. They
+switch the verdict onto two wires, a bit and its opposite, through one
+transistor above and one below that let it. The two comparators that tag a
+decision as not to be trusted have a second PMOS pair beside the first, on a
+reference voltage and ground, which moves their threshold from no difference
+to the block's `v_q` either way. 31 transistors, or 33 with the second pair.
 
 **Two sets.** There are twice the comparators the model has. One set
 decides the even symbols and one the odd, on the two phases of a clock at
 half the symbol rate, as the deserializer's tree has it.
 
-**Selection.** A set's verdicts stand for two symbols. A multiplexer picks,
-by the bit the other set gave before, the verdict of the comparators that
-belong to that bit, and a flip-flop takes it as the set's next decision
-begins. The bits leave as two streams at half the rate, even symbols and
-odd, each two symbols after it was decided, which is what the first stage
-of the deserializer's tree would have made of them; so do the tags. The
-multiplexers, flip-flops and clock buffers are the PDK's standard cells
-(4 multiplexers, 4 flip-flops, 4 gates that make a tag of two verdicts, 2
-clock buffers, and a cell that ties the flip-flops' resets).
+**Selection.** The bit is the verdict of the comparators that belong to the
+bit before. The two comparators of a set that differ in that earlier bit
+share their two wires, which two weak inverters keep between verdicts (the
+keeper), and one of the two is let onto them: the one the other set's bit
+selects. That bit is on the other set's two wires, and an inverter on each
+gives it, both ways, to the comparators. Nothing else is between one set's
+bit and the other set's choice. The comparators that tag are selected the
+same way, and a gate makes the tag of their two pairs of wires. A flip-flop
+takes each set's bit and its tag as the set's next decision begins: the
+bit's a buffer after that, and the tag's, which comes through the gate, two.
+The bits leave as two streams at half the rate, even symbols and odd, each
+a little more than two symbols after it was decided, which is what the
+first stage of the deserializer's tree would have made of them; so do the
+tags. The inverters, gates, flip-flops and buffers are the PDK's standard
+cells (4 flip-flops, 4 inverters that give a set's bit to the other set, 2
+gates that make a tag, 2 clock buffers, 4 buffers that make the flip-flops'
+clocks later, and a cell that ties the flip-flops' resets); the comparators
+and the six keepers are cells of their own.
 
 **Its layout** (`--layout`; see "Layouts of the transistor twins" above). A
-comparator is one cell of the standard cells' rows, 28 um long, or 30 um
-with the second pair. Its two halves are drawn as mirror images about the
-input pair, everything that hangs on one first-stage output to the left and
-its image to the right, and the two transistors of a pair share the column
-that brings them the tail's current. The six comparators on one pair of
-integrators stand over one another in six rows with their inputs in a
-column, which the integrators' two outputs come up from the lower edge: the
-even symbols' set is the lower three rows and the odd ones' the upper three.
-The supplies' straps come down after each column of comparators, and the
-standard cells are at the right ends of the rows. One plain and one offset
-comparator are also laid out each alone, for what a comparator on its own
-measures.
+comparator is one cell of the standard cells' rows, 27 um long, or 29 um
+with the second pair, and every net in it is drawn in the cell. From its
+left end: what brings one output of the second stage back to the supply;
+that side of the second stage; two fingers of the tail over the two
+transistors that empty a first-stage output, with a finger of the clock's
+inverter; the input pair, or the two pairs, each pair's two transistors
+sharing the column that brings them the tail's current; and all of that
+again the other way round. After it, at the right end, are the inverters
+and what puts the verdict on the two wires. The two sides are drawn by the
+same lines of the generator, each the image of the other about the pair. The
+two outputs of the second stage each cross to the other side's gates and go
+on to their inverters: on two tracks, the shorter drawn as long as the
+other. The router is left seven or eight pins: the two inputs, the clock,
+the two enables, the two wires, and the reference.
 
-![The comparators and the selection laid out on SG13G2: six rows, two columns of six comparators, the standard cells at the right](docs/cmp_layout_sg13g2.png)
+The six comparators on one pair of integrators stand over one another in
+six rows with their inputs in a column, which the integrators' two outputs
+come up from the lower edge. The second column is drawn the other way
+round, so that the two comparators of a row, which share their wires, have
+their outputs facing each other; between them stand that row's keeper and
+the standard cells, under the supplies' straps. The even symbols' set is the
+lower three rows and the odd ones' the upper three, with the two rows whose
+bits select each other's comparators next to each other in the middle. One
+plain and one offset comparator are also laid out each alone, for what a
+comparator on its own measures.
 
-![One offset comparator alone: its two halves mirror images about the two input pairs in the middle, the latch's keepers and the clock's inverter at the right](docs/cmp_one_layout_sg13g2.png)
+![The comparators and the selection laid out on SG13G2: six rows, two columns of six comparators facing each other, the keepers and the standard cells between them](docs/cmp_layout_sg13g2.png)
+
+![One offset comparator alone, wired by hand: its two sides images of each other about the two input pairs in the middle, the inverters and the output at the right](docs/cmp_one_layout_sg13g2.png)
 
 It is not run in the link: the block compares all the time and is read at
-once, and this is clocked and two symbols late. It has two benches of its
-own on ngspice, with the PDK's library. On the first a comparator stands
-alone. On the second is the decision path of a lane: the line from the
-driver's twin, the four integrators' twins with their expected waveforms
-from ideal sources, and the twelve comparators with the selection, on the
-timing the design has where its loops lock, with the comparators' strobe
-at sixteen positions a tick apart. Both are run on the twin and on the
-circuits extracted from the layouts. For a 4 Gb/s link (2 mm interposer,
-0.4 V swing) generated with a hold of four ticks (`--hold-ticks 4`), at the
-typical corner unless a row says otherwise:
+once, and this is clocked and more than two symbols late. It has three
+benches of its own on ngspice, with the PDK's library. On the first a
+comparator stands alone. On the second the decision circuit is given
+differences by ideal sources, so that the comparators for the two earlier
+bits are set against each other: at 28 of the 52 symbols counted they give
+opposite verdicts, at 28 opposite tags, and 20 of the decisions are of 12 mV
+(to be tagged; the bit's comparator and the tag's are then as far from
+their thresholds as each other), the rest of 61 mV. A selection by the
+wrong bit, or by a bit that came too late, gives a wrong answer there. On
+the third is the decision path of a lane: the line from the driver's twin,
+the four integrators' twins with their expected waveforms from ideal
+sources, and the twelve comparators with the selection, on the timing the
+design has where its loops lock, with the comparators' strobe at sixteen
+positions a tick apart. All three are run on the twin and on the circuits
+extracted from the layouts. For a 4 Gb/s link (2 mm interposer, 0.4 V swing)
+generated with a hold of four ticks (`--hold-ticks 4`), at the typical
+corner unless a row says otherwise:
 
 | measured | the twin | from the layout |
 |---|---|---|
-| what it is | 12 comparators of 33 or 35 transistors and 15 standard cells; alone, their devices cover 1028 um2 (the comparators' transistors 687, the standard cells 341) | 84.0 x 22.7 um of cells (1905 um2): six rows; 624 transistors of 806 fingers, 3.7 mm of wire; a comparator is 27.8 x 3.8 um, or 29.8 with the second pair |
-| checks | | wired with no violations; clean on the PDK's KLayout design rules (density left out); the transistors extracted are the twin's, net for net |
-| a comparator alone: least difference decided right after either verdict | 2.5 mV, the least tried, within its 250 ps | 10 mV |
-| its verdict for 100 mV | out 201 ps after its clock; the first stage hands over after 33 ps, with a gain of 1.7 | 277 ps; 43 ps, gain 1.7 |
-| slow corner (0.9 of the supply, 125 C) | 15 mV and more; 315 ps for 100 mV | 440 ps for 100 mV, which is more than its 250 ps; at 3 Gb/s, 25 mV and more |
-| fast corner | 2.5 mV and more; 133 ps for 100 mV | 10 mV and more; 183 ps |
-| a comparator's own offset, its transistors without error | under 1 mV | -2.3 mV, from its two halves' wiring; the offset comparator 18 mV |
-| threshold of an offset comparator | 25.2 mV for a reference of 24.6 mV (the block: 24.6 mV); 23.5 mV and 25.6 mV with the inputs 30 mV lower and higher; 44.4 mV slow, 23.5 mV fast | 27.5 mV for a reference of 9.0 mV: 18 mV of it is the comparator's own |
-| an input, while the comparator waits | 1.0 fF on an integrator's output: 5.9 fF for the six on each | 11.5 fF on each output for the six and the 5 fF of wire to them, where an integrator's own capacitor is 11.5 fF |
-| offset, 48 comparators drawn from the PDK's mismatch models | 22 mV rms, the largest 46 mV | 18 mV rms about a mean of -5 mV, the largest 59 mV |
-| its own noise at its input | about 1.4 mV, worked out from the first stage's gain and its 6.7 fF outputs: not simulated | about 1.3 mV; the outputs are 8.7 fF |
-| the clock at the comparators | 94 ps after the strobe, through one buffer for each set; its edges take 64 and 95 ps | 107 ps after; its edges take 82 and 112 ps |
-| in the lane: bits and tags, 60 symbols a run | all right with the clock at the comparators anywhere from 109 ps before the integrators stop to 17 ps after; the bits alone to 48 ps after | **no position at which the bits are right: 24 to 31 of the 60 wrong at every one** |
-| the same with the reference at twice the difference | 60 of 60 decisions tagged, as they should be, and no bit wrong | |
-| difference at the comparators between a template that fits and one that does not | 58 mV at the least, 63 mV the median | 56 mV and 63 mV |
-| a set's bit, from its flip-flop's clock | out after 216 to 227 ps of the 250 ps it has to reach the other set's multiplexer and flip-flop | 260 to 320 ps |
-| power at 4 Gb/s | 2.65 mW: the twelve comparators, the selection and the two clock buffers | 3.59 mW |
+| what it is | 12 comparators of 31 or 33 transistors, 6 keepers and 17 standard cells; alone, their devices cover 1108 um2 (the transistors 782, the standard cells 327) | 76.8 x 22.7 um of cells (1742 um2): six rows; 588 transistors of 884 fingers; 1.1 mm of wire from the router, the rest drawn in the cells; a comparator is 27.4 x 3.8 um, or 28.8 with the second pair |
+| checks |  | wired with no violations; clean on the PDK's KLayout design rules (density left out); the transistors extracted are the twin's, net for net |
+| wiring on a comparator's nodes, one side and the other | none | a first-stage output 1.659 fF and 1.659 fF, the node above it 1.109 fF and 1.109 fF, the second stage's output 3.815 fF and 3.815 fF; with the second pair 1.968 fF and 1.968 fF on the first stage's |
+| a comparator alone: least difference decided right after either verdict | 2.5 mV | 5 mV |
+| its verdict for 100 mV | on its wires 194 ps after its clock; the first stage hands over after 32 ps, with a gain of 1.6 | 241 ps; 42 ps, gain 1.6 |
+| slow corner (0.9 of the supply, 125 C) | 25 mV and more; 302 ps for 100 mV | 50 mV and more; 379 ps for 100 mV; at 3 Gb/s, 10 mV and more |
+| fast corner | 2.5 mV and more; 129 ps for 100 mV | 2.5 mV and more; 162 ps for 100 mV |
+| a comparator's own offset, its transistors without error | none; none with the second pair | none; 1.25 mV with the second pair |
+| what a verdict leaves behind: a difference under this does not change it | 0.25 mV; 0.75 mV with the second pair | 2.75 mV; 5 mV with the second pair |
+| threshold of an offset comparator: the middle of where it is with the difference going up and coming down | 24.0 mV (25.2 mV going up, 22.7 mV coming down) for a reference of 24.6 mV (the block: 24.6 mV); with the inputs 30 mV lower 22.5 mV (the two 2.1 mV apart), and higher 24.6 mV (the two 2.1 mV apart); at the slow corner 23.5 mV (the two 45.8 mV apart), at the fast one 23.5 mV (the two less than 2.1 mV apart) | 25.2 mV (30.1 mV going up, 20.3 mV coming down) for a reference of 24.6 mV (the block: 24.6 mV); with the inputs 30 mV lower 24.6 mV (the two 10.4 mV apart), and higher 26.7 mV (the two 10.4 mV apart); at the slow corner 23.5 mV (the two 91.7 mV apart), at the fast one 25.6 mV (the two less than 2.1 mV apart) |
+| an input, while the comparator waits | 1.0 fF on an integrator's output: 5.9 fF for the six on each | 12.2 fF on each output for the six and the wires to them: more than the 11.5 fF an integrator is to integrate on, so the bench leaves it its least capacitor, 2 fF |
+| offset, 48 comparators drawn from the PDK's mismatch models | 22 mV rms about a mean of 1 mV, the largest 49 mV | 18 mV rms about a mean of 4 mV, the largest 49 mV |
+| its own noise at its input | about 1.4 mV, worked out from the first stage's gain and its 6.5 fF outputs: not simulated | about 1.2 mV, worked out from the first stage's gain and its 8.6 fF outputs: not simulated |
+| the clock at the comparators | 80 ps after the strobe, through one buffer for each set | 93 ps after |
+| the selection: differences given, opposite verdicts from the two earlier bits' comparators at 28 of 52 symbols, 20 of the decisions of 12 mV | every bit and tag right | every bit and tag right |
+| a set's bit, from its comparators' clock | on its wires after 275 ps at the latest, with the other set's comparators after 333 ps, 120 ps before those can have a verdict of their own | 362 ps and 445 ps; 74 ps before |
+| the same at the other corners, and slower where it is not right | fast corner: every bit and tag right; slow corner: 11 bits and 19 tags wrong of 52, 7 of them of the large difference; slow corner at 3.5 Gb/s: 9 bits and 7 tags wrong of 52, 3 of them of the large difference; slow corner at 3 Gb/s: every bit and tag right | fast corner: every bit and tag right; slow corner: 28 bits and 31 tags wrong of 52, 14 of them of the large difference; slow corner at 3.5 Gb/s: 25 bits and 22 tags wrong of 52, 14 of them of the large difference; slow corner at 3 Gb/s: 8 bits and 15 tags wrong of 52, 3 of them of the large difference; slow corner at 2 Gb/s: every bit and tag right |
+| in the lane: bits and tags, 60 symbols a run | all right with the clock at the comparators anywhere from 107 ps before the integrators stop to 33 ps after (10 of the 16 positions); the bits alone to 49 ps after | all right with the clock at the comparators anywhere from 95 ps before the integrators stop to 15 ps after (8 of the 16 positions); the bits alone to 30 ps after |
+| difference at the comparators between a template that fits and one that does not | 59 mV at the least, 63 mV the median | 55 mV and 60 mV |
+| the same with the reference at twice the difference | 60 of 60 decisions tagged, 0 bits wrong | 60 of 60 decisions tagged, 0 bits wrong |
+| power at 4 Gb/s, in the lane | 3.17 mW: the twelve comparators, the keepers and the standard cells | 4.10 mW |
 
-**From its layout the decision circuit does not work yet.** It is laid out,
-it keeps the design rules and its transistors are the twin's, and what it
-covers and what it draws are known from it. Its bits are not right. Two
-things are wrong with it, and both are the layout's:
+**From its layout it decides right at the typical corner and at the fast
+one, with little to spare; at the slow corner it does not keep the rate.**
+In the lane every bit and tag is right over 109 ps of strobe positions; the
+layout that was here before had 24 to 31 of the 60 bits wrong at every
+position. On the selection's bench, which is the harder of the two, every
+bit and tag is right at both corners. How little there is to spare is in
+the times: a set's bit is with the other set's comparators 445 ps after its
+clock, 74 ps before the earliest verdict those could put on their wires,
+where the twin has 333 ps and 120 ps.
 
-- **The bit that selects comes too late.** A set's bit goes from its
-  flip-flop to the other set's multiplexer, which picks a verdict by it, and
-  on to that set's flip-flop: a loop with one symbol to get round, 250 ps.
-  In the twin the flip-flop has its bit out after 216 to 227 ps, and it
-  works with what is left. With the layout's wires on the flip-flop, the
-  multiplexers and the clock it is 260 to 320 ps: the other set's flip-flop
-  has taken the wrong comparator's verdict by then. The comparators' own
-  verdicts are late too, 400 ps and more after the strobe where the twin
-  has them after 300, but they are right when they come.
-- **A router's wiring gives every comparator an offset of its own.** The
-  first stage is a race between two nodes, and its gain is 1.7: whatever
-  one side has that the other has not goes almost whole to the input. In
-  the circuit extracted from a comparator, making one first-stage output's
-  wiring 0.2 fF heavier than the other's (2% of what is on that node) moves
-  the threshold by 15 mV, and the second stage's outputs move it half as
-  far for the same. The cell is drawn with its two halves as mirror images,
-  but the wires between its pins are the router's, and it does not wire two
-  halves alike: the plain comparator laid out alone is 2 mV off and the
-  offset comparator 18 mV, with the wiring of each of its pairs of nets
-  within 4% of its partner's. An earlier cell, not mirrored, was 7 mV off.
-  One with the second pair's two transistors each on a tail column of its
-  own was 39 mV off, which is why a pair now shares one. And in a trial
-  with the rows in another order and larger clock buffers, one of the
-  twelve gave 0 for a difference of +64 mV. These offsets are fixed for a layout,
-  and a trim would take them out with the random ones; but they are as
-  large as the random ones, and they need not be there.
+The tags were the last thing wrong, and that was the reference and not the
+selection. An offset comparator's threshold is not the same with the
+difference going up and coming down, and from the layout the two are 10 mV
+apart. With the reference set so that the one going up was the block's
+25 mV, the one coming down was 10 mV under that, and the small differences
+of the selection's bench are 12 mV: every bit was right there and 2 of the
+52 tags were wrong, each of a small difference at a comparator whose
+verdict before had been of a large one of the same sign. The reference is
+now set for the middle of the two (30 mV going up, 20 mV coming down) and
+those tags are right. It costs a strobe position at the early end of the
+lane's bench, where the readings are still growing: 110 ps before the
+integrators stop, 3 of the 60 decisions are tagged that were not before,
+and everything is right at 8 of the 16 positions where it was at 9.
 
-What it needs is known and is not done: the comparator's own nodes (the
-first stage's two outputs, the second stage's, the tail) wired inside the
-cell, by hand and each side the image of the other, with only its inputs,
-its clock and its verdict left to the router; the flip-flops that give the
-bits and the multiplexers they select put next to each other and their
-outputs buffered before they leave; and a larger buffer for each clock (the
-library's largest gave edges of 31 ps in a trial). The power from the
-layout, 3.59 mW, is that of a circuit that switches as it should and decides
-wrongly; it is given as the best figure there is for what a layout of this
-circuit takes.
+At the slow corner (0.9 of the supply, 125 C) a comparator alone takes
+379 ps from its clock to a verdict for 100 mV, a symbol and a half, and no
+selection is in time after that: the bench is wrong at 4, 3.5 and 3 Gb/s and
+right at 2 Gb/s (nothing between was tried). The twin is wrong there at 4
+and 3.5 Gb/s and right at 3. It also takes more than what was here: 4.10 mW
+from the layout where the layout that did not work took 3.59, and 3.17 mW
+as a twin where that was 2.65.
 
-What it showed as a twin still holds:
+Three things were wrong with the circuit that was here before, and the
+first hid the second:
 
-- **A comparator is slower than a symbol.** From its clock to a verdict is
-  201 ps for a large difference and longer for a small one, and it then
-  has to be emptied again: more than the 250 ps of a symbol, in this
-  process and with inputs at ground. A first version with one set, clocked
-  every symbol, kept some of each verdict into the next. Hence the two
-  sets: a comparator has 250 ps to decide and 250 ps to be emptied, and
-  its verdict is not taken for two symbols. At the slow corner it still
-  decides 15 mV and more at this rate. From the layout it takes 277 ps,
-  and at the slow corner it does not finish.
+- **A lane's run does not put the selection to the test.** On this line
+  the comparators for the other earlier bit nearly always give the same
+  verdict as those for the right one: in the lane's runs kept from before,
+  the two never differed at any of the flip-flops' clocks. Whatever selects
+  among them is then right. The second bench is there for that. The twin
+  that was here, which had every bit of the lane right over 126 ps of strobe
+  positions, has 10 of the 52 bits and 13 of the tags wrong on it at the
+  typical corner, and 10 and 9 at the fast one.
+- **The selection went through a multiplexer and a flip-flop, and they take
+  longer than a symbol.** A set's bit came from its flip-flop to the other
+  set's multiplexer and on to that set's flip-flop, with one symbol, 250 ps,
+  to get round. This library's flip-flop alone has its output 216 ps after
+  its clock, before the multiplexer and the next flip-flop's setup. Now a
+  set's bit is on two wires that the selected comparator drives itself, and
+  an inverter on each takes it to the other set's comparators: from a
+  comparator's verdict to the other set's choice is what its output
+  transistors and one inverter take.
+- **A router's wiring gave every comparator an offset of its own.** The
+  first stage is a race between two nodes, and its gain is 1.6: whatever one
+  side has that the other has not goes almost whole to the input, 15 mV for
+  0.2 fF on a first-stage output. Wired by a router between pins on every
+  column and gate, the plain comparator laid out alone was 2 mV off and the
+  offset comparator 18 mV, and of twelve in a trial one gave 0 for +64 mV.
+  With every net drawn in the cell, the two sides by the same lines, the
+  extractor finds the same on both sides of each pair of nodes to the
+  attofarad. The plain comparator, with no error in its transistors, then
+  has its threshold where the twin has it, and the one with the second pair
+  is 1.25 mV off.
+
+What it took, and what did not work:
+
+- **Each comparator lets itself onto the wires.** Two transistors in each
+  comparator, one above its output transistors and one below, are on while
+  the other set's bit is the one the comparator belongs to. That puts no
+  stage of logic between the verdict and the wires. The price is that the
+  two comparators of a pair must not both be on for long with opposite
+  verdicts, and that a set's wires must stand still while the other set's
+  comparators have a verdict to put out: the other set's bit has to be
+  there before.
+- **The flip-flops are clocked later.** They take a set's wires as its next
+  decision begins: the bit's a buffer after that, the tag's, which comes
+  through a gate, two. Clocked on the edge itself, a layout of this circuit
+  had 6 bits and 11 tags of the 52 wrong.
+- **Three things tried on the way did not help** and are not in it. Letting
+  a set onto its wires only in a half of the clock, made from the clock by
+  gates, was right as a twin and had 19 of 52 bits wrong from its layout,
+  where the scheme above had 6 at the time. Enables that need both of the
+  other set's wires to agree were worse too. Output transistors twice as
+  wide gained nothing: they load what drives them by as much as they give.
+- **The layout's wiring was put into the twin to try these.** A run of the
+  bench on the circuit extracted from the block takes 25 minutes, on the
+  twin four. With a capacitor on each net of the twin for what the
+  extraction found on it, the twin did much as the layouts tried had done,
+  and each idea was tried there first. With the capacitors as extracted it
+  has every bit and tag right, as the layout has; with them 15% larger it
+  has 5 bits wrong, which says how near the layout is to that.
+
+What it showed as a twin still holds, with the layout's numbers beside the
+twin's where they differ:
+
+- **A comparator is slower than a symbol.** From its clock to its verdict
+  on the wires is 194 ps for a large difference (241 ps from the layout)
+  and longer for a small one, 275 ps (362 ps) at the longest on the
+  selection's bench; and it then has to be emptied again. That is more than
+  the 250 ps of a symbol, in this process and with inputs at ground. A
+  first version with one set, clocked every symbol, kept some of each
+  verdict into the next. Hence the two sets: a comparator has 250 ps to
+  look and decide and 250 ps to be emptied, and its verdict is not taken
+  for two symbols. At the slow corner the twin's comparator still decides
+  25 mV and more at this rate, the layout's 50 mV and more, and 10 mV at
+  3 Gb/s.
+- **A verdict leaves something behind.** A set's wires keep the last
+  verdict until the next changes them, and a difference too small to be
+  decided in time leaves them as they are. So a comparator's threshold is
+  not the same going up and coming down: the two are 0.5 mV apart as a twin
+  and 5.5 mV from the layout, and 1.5 mV and 10 mV with the second pair.
+  The reference of the offset comparators is set for the middle of the two
+  (above).
 - **The integrators must not be emptied while the first stage looks.** A
-  comparator's first stage hands over 33 ps after its clock, and the two
-  comparators that tag need the difference to stay as it is until then and
-  a little longer, since their reference does. With the four ticks of hold
-  this link was generated with (62 ps), every bit and tag is right with the
-  clock at the comparators anywhere over 126 ps, from before the
-  integrators stop to after: they can look at finished readings. With the
-  two ticks the process profile gives (31 ps) they were right over 110 ps,
-  but only up to 13 ps before the integrators stop: the comparators then
-  decide on readings that are still growing. Later than that every decision
-  is tagged, because the difference is gone before the first stage has
-  finished and the reference is not, though the bits stay right for another
-  two ticks. Much earlier, the readings are not yet far enough apart, and
-  decisions are tagged for that. Four ticks of hold leave ten of
+  comparator's first stage hands over 32 ps after its clock (42 ps from
+  the layout), and the two comparators that tag need the difference to stay
+  as it is until then and a little longer, since their reference does. With
+  the four ticks of hold this link was generated with (62 ps), every bit
+  and tag is right with the clock at the comparators anywhere over 141 ps
+  (109 ps from the layout), from before the integrators stop to after: they
+  can look at finished readings. With the two ticks the process profile
+  gives (31 ps), the twin that was here before was right over 110 ps, but
+  only up to 13 ps before the integrators stop: the comparators then decide
+  on readings that are still growing. Later than that every decision is
+  tagged, because the difference is gone before the first stage has
+  finished and the reference is not, though the bits stay right for
+  another tick. Much earlier, the readings are not yet far enough apart,
+  and decisions are tagged for that. Four ticks of hold leave ten of
   integration where there were twelve; the engine has the worst margin at
   40.6 sigma where it had 41.9.
-- **The bit comes two symbols after its strobe, and the model has it at
-  once.** For the bits that is latency and no more. It is more for the
-  alignment: the model's decision block tells the alignment loops to keep
-  the winning matcher's reading while the integrators still hold it, and
-  here they have been emptied twice by the time the winner is known. A
+- **The bit comes more than two symbols after its strobe, and the model has
+  it at once.** For the bits that is latency and no more. It is more for
+  the alignment: the model's decision block tells the alignment loops to
+  keep the winning matcher's reading while the integrators still hold it,
+  and here they have been emptied twice by the time the winner is known. A
   circuit has to keep each reading until then, or use a timing detector
   that does not ask which symbol it was (the trim's, `--track`). Neither is
   built, and the model does not have the delay.
 - **The clock has to be sent early.** The buffer that drives a set's six
-  comparators takes 94 ps, more than a third of a symbol and more than the
-  hold. The strobe has to be given that much ahead; what gives it (the
-  timing generator) is not built.
+  comparators takes 80 ps (93 ps from the layout), a third of a symbol and
+  more than the hold. The strobe has to be given that much ahead; what
+  gives it (the timing generator) is not built.
 - **The offsets are too large as they are.** 22 mV rms over 48 draws of the
-  transistors' errors, against the 63 mV between a right template and a
-  wrong one: one comparator in seven is off by more than half of that. On
-  an earlier version of the twin the input pair's errors alone gave 14 mV
-  of it and the second stage's two pairs of NMOS 8 and 6 mV. Wider inputs
-  load the integrators; the usual answer is a trim on each comparator, for
-  which the second pair is the place. It is not done, and until it is this
-  circuit works at the typical corner and not for every die.
-- **The tags' threshold moves with the corner.** 25 mV as set, it is 44 mV
-  at the slow corner: the second pair and the first do not slow down
-  alike. Nothing uses the tags yet.
+  transistors' errors (18 mV for the layout's circuit), against the 63 mV
+  between a right template and a wrong one: one comparator in seven is off
+  by more than half of that. On an earlier version of the twin the input
+  pair's errors alone gave 14 mV of it and the second stage's two pairs of
+  NMOS 8 and 6 mV. Wider inputs load the integrators; the usual answer is a
+  trim on each comparator, for which the second pair is the place. It is
+  not done, and until it is this circuit works at the typical corner and
+  not for every die.
+- **At the slow corner the tags say little.** The middle of the two
+  thresholds stays where it is set, 24 mV, but the two are 46 mV apart
+  there as a twin (46 mV going up, 1 mV coming down) and 92 mV from the
+  layout (69 mV and -22 mV): a comparator that is too slow for the rate
+  keeps the verdict it had. At the fast corner the two are in the same
+  step of 2.1 mV. What was written here before, that the threshold moves
+  to 46 mV at the slow corner because the two pairs do not slow down alike,
+  took the one going up for the threshold. Nothing uses the tags yet.
 - **Its noise is more than was assumed.** The model takes 0.5 mV rms for a
-  comparator (`--cmp-noise`); the first stage's gain of 1.7 and its small
-  outputs make it about 1.4 mV. With that in its place the engine's worst
-  margin is 36.0 sigma where it was 40.6.
+  comparator (`--cmp-noise`); the first stage's gain of 1.6 and its small
+  outputs make it about 1.4 mV (1.2 mV from the layout, where those outputs
+  are heavier). With 1.4 mV in its place the engine's worst margin is 36.0
+  sigma where it was 40.6.
 - **The comparators and the wires to them are an integrator's capacitor.**
   As a twin their six inputs are 5.9 fF of the 11.5 fF an integrator
-  integrates on, and the bench takes that off its capacitor (5.6 fF left). In the
-  layout the six inputs with the wires that bring an integrator's output to
-  them are 11.5 fF: all of it. The comparators' inputs stand over one
-  another for that reason, and the 5 fF of wire is what a column of six
-  rows costs. An integrator's layout will have to count them in.
+  integrates on, and the bench takes that off its capacitor (5.6 fF left).
+  In the layout the six inputs with the wires that bring an integrator's
+  output to them are 12.2 fF: more than all of it. The bench leaves the
+  integrator the least capacitor it may have, 2 fF, and what it integrates
+  comes out smaller for it: 55 mV at the least between a right template and
+  a wrong one, where the twin has 59. The comparators' inputs stand over
+  one another for that reason. An integrator's layout will have to count
+  them in, and either the comparators' inputs or the integrator's current
+  has to change for the two to fit.
 
 Not circuits yet: the reference of the offset comparators is an ideal
 source, the two clock phases come from outside, and nothing trims an
@@ -935,11 +1063,11 @@ offset.
 What exists of a lane in transistors takes, at 4 Gb/s and from layouts
 where there is one: the serializer's tree 1.49 mW, the line driver 0.50 mW,
 the four integrators 1.95 mW (no layout), the comparators and the selection
-3.59 mW (a layout that does not decide rightly yet; 2.65 mW as a twin) and
-the deserializer's tree 1.31 mW. That is 8.8 mW, 2.2 pJ for a bit. Not in
-that sum, because not built: the generators of the expected waveforms, the
-timing generator, the delay and the alignment loops, a second deserializer
-for the tags, the clocks' distribution, the references and the supplies.
+4.10 mW (3.17 mW as a twin) and the deserializer's tree 1.31 mW. That is
+9.4 mW, 2.3 pJ for a bit. Not in that sum, because not built: the
+generators of the expected waveforms, the timing generator, the delay and
+the alignment loops, a second deserializer for the tags, the clocks'
+distribution, the references and the supplies.
 
 ### The serializer's tree as SG13G2 standard cells, and its layout
 
@@ -1184,7 +1312,10 @@ the decision path of a lane, from the driver's transistors through the line
 and the four integrators to the bits: 60 symbols at each of 16 positions of
 their strobe. That run has no alignment loops, no generators of the
 expected waveforms and no timing generator; what those would give is given
-as the design has it where its loops lock.
+as the design has it where its loops lock. A lane hardly ever asks the
+selection anything, since the comparators for either earlier bit mostly
+agree, so the two also run on a bench that does: differences from ideal
+sources, with opposite verdicts from the two at more than half the symbols.
 
 Five of the six twins are laid out. Each layout is wired with no
 violations, passes the PDK's KLayout design rules with the density rules
@@ -1193,8 +1324,11 @@ net for net; the comparison does not look at names, so it would not tell a
 circuit from its mirror image. The circuit extracted from each layout is
 run on the bench its twin is run on. Four do what their twins do: the two
 trees, the pattern generator and the line driver. The fifth, the
-comparators and the selection, does not: from its layout the lane's bits
-are wrong at every strobe position (see its section).
+comparators and the selection, does at the typical corner and the fast one,
+with less to spare than its twin: every bit and tag of the lane is right
+over 109 ps of strobe positions, and every bit and tag of the selection's
+bench. At the slow corner it does not keep 4 Gb/s, and neither does its
+twin (see its section).
 
 The BER estimate has been compared with a Monte Carlo of the decision rule at
 noise levels where errors can be counted; they agree to a few percent.
@@ -1663,7 +1797,8 @@ Not in this:
   to stay put at such a swing.
 - **Power and area** of the receiver in a process UCIe is built in are not
   known. Its blocks that exist as transistors are in 130 nm: the integrator
-  with no layout, the comparators with a layout that does not work yet.
+  with no layout, the comparators with a layout that keeps 4 Gb/s at the
+  typical corner and not at the slow one.
 
 ## Design notes
 
@@ -1737,11 +1872,11 @@ which `pgrin twin` puts in the `twins` directory).
   for the integrator's, supply pins on the blocks, and a layout of the
   integrator: it has PMOS in a well of their own, resistors and capacitors,
   none of which the cells drawn here have yet.
-- A layout of the comparators that works. The one there is does not give
-  right bits: the comparator's own nodes have to be wired by hand inside
-  its cell, each half the image of the other, and the loop that takes a
-  set's bit to the other set's selection has to be made short enough for a
-  symbol. Both are described with the comparators.
+- The comparators and the selection at the slow corner, and with more to
+  spare at the typical one. From its layout the circuit decides right at
+  4 Gb/s at the typical and the fast corner. At 0.9 of the supply and 125 C
+  it is right at 2 Gb/s: a comparator alone takes a symbol and a half to
+  its verdict there. Described with the comparators.
 - The driver and the comparators beyond that. The driver has nothing
   that holds its output resistance over the corners, no regulator for its
   supply at the swing, and no pad or protection on it. The comparators have no

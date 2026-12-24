@@ -8,7 +8,9 @@ extracted from it.
                row (a matched pair is not left to a placer), with the PDK's
                standard cells beside them where the twin has some.
   wiring       OpenROAD's router, on Metal2 to Metal5, from pin to pin: every
-               source, drain and gate that is not on a supply.  The rows'
+               source, drain and gate that is not on a supply, or of a
+               cell wired by hand (rows.Hand) the few pins it leaves, the
+               nets inside it being metal the router keeps off.  The rows'
                rails are first metal, joined by straps on Metal4 where the
                twin asks for them.
   extraction   layopt, as for the standard-cell twins (tree_layout.py): the

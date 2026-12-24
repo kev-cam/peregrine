@@ -15,8 +15,9 @@ compares all the time and is read at once.
 Five of the six can be laid out (LAID_OUT): the standard cells by a placer
 and a router (tree_layout.py), the line driver and the comparators as cells
 of their own in the standard cells' rows, placed here and wired by the
-router (rows.py, row_layout.py).  What is measured on a twin is measured
-again on the circuit extracted from its layout.
+router (rows.py, row_layout.py); what is inside a comparator's cell is drawn
+with it, by hand, so that its two sides are alike.  What is measured on a
+twin is measured again on the circuit extracted from its layout.
 """
 
 import os

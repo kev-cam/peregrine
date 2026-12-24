@@ -50,6 +50,14 @@ class TestFingers(unittest.TestCase):
                 self.assertLessEqual(each, rows.W_P_MAX if kind == "p" else rows.W_N_MAX)
                 self.assertLess(abs(rows.drawn(w, kind) - w), n * 2.6e-9)
 
+    def test_more_fingers_than_the_fewest_can_be_asked_for(self):
+        self.assertEqual(rows.fingers(3e-6, "p"), (3, 1000))
+        self.assertEqual(rows.fingers(3e-6, "p", 4), (4, 750))
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            rows.fingers(3e-6, "p", 2)
+        with self.assertRaisesRegex(ValueError, "narrower"):
+            rows.fingers(1e-6, "n", 4)
+
     def test_a_finger_narrower_than_a_contact_is_refused(self):
         with self.assertRaises(ValueError):
             rows.fingers(0.15e-6, "n")
@@ -328,41 +336,225 @@ class TestDriverCells(unittest.TestCase):
                 self.assertLessEqual(each, rows.W_P_MAX if m.group(2) == "p" else rows.W_N_MAX)
 
 
+def inverter_cell(name="i"):
+    """An inverter, and beside it three PMOS with the supply all round them, for room:
+    what Hand's tests wire."""
+    return rows.strip(name, [dict(rows.group(p=[(1, "vdd", "y", "a")], n=[(1, "vss", "y", "a")], wp=600, wn=300),
+                                  name="inv"),
+                             dict(rows.group(p=[(3, "vdd", "vdd", "vss")], wp=600), name="room")], pins=False)
+
+
+class TestHand(unittest.TestCase):
+    """Wires drawn inside a cell by hand, and the checks on them."""
+
+    def wired(self, cell=None):
+        cell = cell or inverter_cell()
+        h = rows.Hand(cell)
+        y = h.column("y", h.cols("y")[0], tracks=(2, 7))
+        a = h.gate("a", h.pads("a")[0], at=h.rails("inv")[0])
+        return cell, h, y, a
+
+    def test_a_cell_left_unpinned_lists_its_columns_and_pads(self):
+        c = inverter_cell()
+        self.assertEqual(c.pins, {})
+        self.assertEqual(boxes(c, "Metal2") + boxes(c, "Via1"), [])
+        self.assertEqual(sorted((k["net"], k["side"], k["rail"]) for k in c.cols if k["group"] == "inv"),
+                         [("vdd", "p", True), ("vss", "n", True), ("y", "n", False), ("y", "p", False)])
+        self.assertEqual([(k["net"], k["group"], len(k["at"])) for k in c.pads], [("a", "inv", 1)])
+        # as drawn with pins, but for them
+        pinned = rows.strip("i", [rows.group(p=[(1, "vdd", "y", "a")], n=[(1, "vss", "y", "a")], wp=600, wn=300),
+                                  rows.group(p=[(3, "vdd", "vdd", "vss")], wp=600)])
+        self.assertEqual(sorted(boxes(c, "Activ") + boxes(c, "GatPoly")), sorted(boxes(pinned, "Activ") + boxes(pinned, "GatPoly")))
+
+    def test_one_strip_joins_a_net_s_column_above_and_below(self):
+        cell, h, y, a = self.wired()
+        strip = [w for w in h.wires if w[5] == "y"][0]
+        self.assertEqual((strip[3] - strip[1], strip[0]), (200, 2))
+        # from the track of the NMOS column's via to that of the PMOS column's, with room for a via on each
+        self.assertEqual((strip[2], strip[4]), (2 * rows.TRACK - rows.REACH, 7 * rows.TRACK + rows.REACH))
+        self.assertEqual(sorted(v[2] for v in h.vias if v[3] == "y"), [rows.VIA_N, rows.VIA_P])
+
+    def test_a_gate_s_strip_can_stand_over_the_column_beside_its_pad(self):
+        cell, h, y, a = self.wired()
+        self.assertEqual(a, h.rails("inv")[0])
+        self.assertGreaterEqual(abs(a - y) - 200, rows.SPACE)           # far enough from the output's strip
+        pad = h.pads("a")[0]
+        self.assertTrue(pad["x0"] <= a - rows.REACH and a + rows.REACH <= pad["x1"])
+        # where it stood over its own gate, the two strips would be 55 nm apart
+        h2 = rows.Hand(inverter_cell())
+        h2.column("y", h2.cols("y")[0], tracks=(2, 7))
+        h2.gate("a", h2.pads("a")[0])
+        self.assertTrue(any("a and y 55 nm apart on Metal2" in f or "y and a 55 nm apart on Metal2" in f for f in h2.faults()),
+                        h2.faults())
+
+    def test_a_finished_drawing_goes_into_the_cell(self):
+        cell, h, y, a = self.wired()
+        h.pad("y", 5, y, pin="y")
+        h.pad("a", 4, a, pin="a")
+        self.assertEqual(h.faults(), [])
+        h.done()
+        self.assertEqual(sorted(cell.pins), ["a", "y"])
+        self.assertEqual({r[0] for rs in cell.pins.values() for r in rs}, {"Metal3"})
+        self.assertEqual(len(boxes(cell, "Via1")), 3)
+        self.assertEqual(len(boxes(cell, "Via2")), 2)
+        self.assertEqual(sorted(set(o[0] for o in cell.obs)), ["Metal2"])
+        self.assertEqual(set(cell.marks), {"a", "y"})
+        self.assertEqual(sorted(set(w[5] for w in cell.wires)), ["a", "y"])
+        # a pad holds one of the router's Metal4 tracks with room for its via
+        for rs in cell.pins.values():
+            x0, x1 = rs[0][1], rs[0][3]
+            self.assertGreaterEqual(x1 - x0, rows.LEAST)
+            self.assertTrue(any(x0 + rows.REACH <= g <= x1 - rows.REACH for g in range(0, cell.width, rows.ACROSS)))
+
+    def test_a_net_in_two_pieces_is_found(self):
+        cell, h, y, a = self.wired()
+        # the gate has its strip and the output its own, but a second piece of the output hangs alone
+        h.trunk("y", 5, [], to=[y - 400, y + 400])
+        self.assertTrue(any("y is in 2 pieces" in f for f in h.faults()), h.faults())
+        with self.assertRaisesRegex(ValueError, "y is in 2 pieces"):
+            h.done()
+
+    def test_a_column_left_out_is_found(self):
+        cell = inverter_cell()
+        h = rows.Hand(cell)
+        h.column("y", h.cols("y")[0], side="n")
+        h.gate("a", h.pads("a")[0], at=h.rails("inv")[0])
+        self.assertTrue(any("y is in 2 pieces" in f for f in h.faults()), h.faults())
+
+    def test_a_via_needs_its_metal_around_it(self):
+        cell, h, y, a = self.wired()
+        h.trunk("y", 4, [y])                    # the output's strip is there on track 4
+        self.assertEqual(h.faults(), [])
+        h.trunk("a", 7, [a])                    # the gate's strip does not reach track 7
+        self.assertTrue(any("a via of a" in f and "no Metal2 around it" in f for f in h.faults()), h.faults())
+
+    def test_two_nets_too_near_on_a_track_are_found(self):
+        cell, h, y, a = self.wired()
+        h.trunk("y", 4, [y], grow=-1)
+        h.trunk("a", 4, [a])
+        self.assertTrue(any("on Metal3" in f for f in h.faults()), h.faults())
+
+    def test_a_wire_keeps_half_the_rule_from_the_cells_edge(self):
+        cell, h, y, a = self.wired()
+        h.trunk("y", 4, [y], to=[cell.width - 50])
+        self.assertTrue(any("too near the cell's edge" in f for f in h.faults()), h.faults())
+
+    def test_metal4_joins_two_tracks_and_metal5_goes_over(self):
+        cell, h, y, a = self.wired()
+        x = h.on_grid(y + 600)
+        far = x + 2 * rows.ACROSS
+        self.assertEqual(x % rows.ACROSS, 0)
+        h.trunk("y", 2, [y], to=[x])
+        h.trunk("y", 7, [y], to=[x])
+        h.link("y", x, (2, 7), pin="y")
+        # a second piece of the net further along, joined to the first over everything between
+        h.trunk("y", 4, [], to=[far - 200, far + 200])
+        h.link("y", far, (4,), to=(2, 7))
+        self.assertTrue(any("y is in 2 pieces" in f for f in h.faults()), h.faults())
+        h.over("y", 5, [x, far])
+        self.assertEqual(h.faults(), [])
+        h.done()
+        self.assertEqual([r[0] for r in cell.pins["y"]], ["Metal4"])
+        self.assertEqual(len(boxes(cell, "Via3")), 3)
+        self.assertEqual(len(boxes(cell, "Via4")), 2)
+        self.assertEqual(len(boxes(cell, "Metal5")), 1)
+
+    def test_a_cell_is_drawn_the_other_way_round(self):
+        cell, h, y, a = self.wired()
+        h.pad("y", 5, y, pin="y")
+        h.done()
+        m = rows.mirror_x(cell, "im")
+        self.assertEqual((m.name, m.width), ("im", cell.width))
+        self.assertEqual(sorted((s[0], cell.width - s[3], s[2], cell.width - s[1], s[4]) for s in cell.shapes), sorted(m.shapes))
+        self.assertEqual(m.pins["y"][0][1], cell.width - cell.pins["y"][0][3])
+        self.assertEqual(rows.mirror_x(m, cell.name).shapes, cell.shapes)
+        self.assertEqual(m.marks["y"][1], cell.width - cell.marks["y"][1])
+
+
 class TestComparatorCells(unittest.TestCase):
-    def test_a_comparator_has_a_pin_on_every_net_of_it(self):
-        c = cmp.layout_cell("c")
-        self.assertEqual(set(c.nets()), {"p", "n", "ckb", "q", "ck", "tl", "da", "db", "xa", "xb", "oa", "ob",
-                                         "sa", "na", "sb", "nb", "qb"})
+    """A comparator's cell, wired by hand."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plain = cmp.layout_cell("c")
+        cls.low = cmp.layout_cell("l", None, ("rq", "vss"))
+        cls.high = cmp.layout_cell("h", None, ("vss", "rq"))
+
+    def metal(self, cell, net):
+        """How much metal a net has on each layer: {layer: nm2}."""
+        out = {}
+        for layer, x0, y0, x1, y1, n in cell.wires:
+            if n == net:
+                out[layer] = out.get(layer, 0) + (x1 - x0) * (y1 - y0)
+        return out
+
+    def test_the_router_is_left_the_inputs_the_clock_the_enables_and_the_two_wires(self):
+        self.assertEqual(sorted(self.plain.pins), ["ckb", "en", "enb", "n", "p", "q", "qn"])
+        self.assertEqual(sorted(self.low.pins), ["ckb", "en", "enb", "n", "p", "q", "qn", "rq"])
+        for c in (self.plain, self.low):
+            self.assertEqual({p: c.pins[p][0][0] for p in ("q", "qn")}, {"q": "Metal4", "qn": "Metal4"})
+            self.assertEqual({c.pins[p][0][0] for p in c.pins if p not in ("q", "qn")}, {"Metal3"})
+            # the two wires' pins stand on the router's tracks
+            self.assertEqual([(c.pins[p][0][1] + 100) % rows.ACROSS for p in ("q", "qn")], [0, 0])
+
+    def test_every_other_net_is_drawn_in_the_cell(self):
+        inside = set(w[5] for w in self.plain.wires)
+        self.assertEqual(inside, {"p", "n", "ckb", "en", "enb", "q", "qn", "ck", "tl", "da", "db", "xa", "xb", "oa", "ob",
+                                  "sa", "na", "sb", "nb", "vp", "vn"})
+        self.assertEqual(rows.Hand(self.plain).cols("vss"), [])
 
     def test_each_pair_has_one_column_for_the_tails_current(self):
-        for cell, pairs in ((cmp.layout_cell("c"), 1), (cmp.layout_cell("l", None, ("rq", "vss")), 2)):
-            at = lambda net: sorted((s[0][1] + s[0][3]) // 2 for p, s in cell.pins.items() if cell.net[p] == net
-                                    and s[0][2] == rows.PIN_P[0])
+        for cell, pairs in ((self.plain, 1), (self.low, 2)):
+            at = lambda net: sorted(c["x"] for c in cell.cols if c["net"] == net and c["group"] == "pair")
             # a pair is three columns of the PMOS strip, a contact pitch apart: da, tl, db
-            shared = [x for x in at("tl") if x - 510 in at("da") and x + 510 in at("db")]
-            self.assertEqual(len(shared), pairs)
-            self.assertEqual(len([x for x in at("da") if x + 510 in at("tl")]), pairs)
+            self.assertEqual(len([x for x in at("tl") if x - 510 in at("da") and x + 510 in at("db")]), pairs)
+            self.assertEqual((len(at("da")), len(at("tl")), len(at("db"))), (pairs,) * 3)
 
     def test_an_offset_comparators_reference_is_one_gate_the_other_on_the_rail(self):
-        low, high = cmp.layout_cell("l", None, ("rq", "vss")), cmp.layout_cell("h", None, ("vss", "rq"))
-        for c in (low, high):
-            self.assertEqual(len(c.pins_of("rq")), 1)
-            self.assertNotIn("vss", c.nets())
-        self.assertNotEqual(low.pins[low.pins_of("rq")[0]], high.pins[high.pins_of("rq")[0]])
-        self.assertEqual(low.width, high.width)
-        self.assertGreater(low.width, cmp.layout_cell("c").width)
+        for c in (self.low, self.high):
+            self.assertEqual(len(c.pins["rq"]), 1)
+        self.assertNotEqual(self.low.pins["rq"], self.high.pins["rq"])
+        self.assertEqual(self.low.width, self.high.width)
+        self.assertGreater(self.low.width, self.plain.width)
 
-    def test_its_two_halves_are_mirror_images(self):
-        # what a wire adds to one side's node it adds to the other's: a difference between them is an offset
-        for c in (cmp.layout_cell("c"), cmp.layout_cell("l", None, ("rq", "vss"))):
-            at = lambda net: sorted((s[0][1] + s[0][3]) // 2 for p, s in c.pins.items() if c.net[p] == net)
-            axis = (sum(at("oa")) + sum(at("ob"))) / float(len(at("oa")) + len(at("ob")))
-            for a, b in (("oa", "ob"), ("xa", "xb"), ("sa", "sb"), ("na", "nb")):
-                self.assertEqual(len(at(a)), len(at(b)))
-                self.assertEqual([axis - x for x in at(a)], [x - axis for x in reversed(at(b))], (a, b))
-            # the inputs and what they drive are between the halves
-            self.assertLess(max(at("oa")[0], at("xa")[0]), at("p")[0])
-            self.assertLess(at("n")[0], min(at("ob")[-1], at("xb")[-1]))
+    def test_what_hangs_on_one_side_hangs_on_the_other(self):
+        # a first-stage output, the node above it, the second stage's output and the two inverters
+        # after it have as much metal on each layer on one side as on the other
+        for cell in (self.plain, self.low, self.high):
+            for a, b in (("da", "db"), ("xa", "xb"), ("oa", "ob")):
+                self.assertEqual(self.metal(cell, a), self.metal(cell, b), (cell.name, a, b))
+                self.assertGreater(sum(self.metal(cell, a).values()), 0)
+
+    def test_the_two_sides_columns_are_images_about_the_pair(self):
+        for cell in (self.plain, self.low):
+            core = lambda net: sorted(c["x"] for c in cell.cols if c["net"] == net and c["group"][:-1] in ("pre", "cc", "tail", "pai"))
+            axis = (min(core("oa")) + max(core("ob"))) / 2.0
+            for a, b in (("oa", "ob"), ("xa", "xb"), ("da", "db")):
+                self.assertEqual([axis - x for x in core(a)], [x - axis for x in reversed(core(b))], (cell.name, a))
+
+    def test_no_wire_goes_over_the_cell_above_metal4(self):
+        self.assertEqual({w[0] for w in self.plain.wires}, {"Metal2", "Metal3", "Metal4"})
+        self.assertEqual(sorted(w[5] for w in self.plain.wires if w[0] == "Metal4"), ["q", "qn"])
+
+    def test_the_cells_gates_are_the_twins_fingers(self):
+        for cell, text in ((self.plain, cmp.comparator("c")), (self.low, cmp.comparator("q", True))):
+            gates = len([p for p in boxes(cell, "GatPoly") if p[1] != rows.PAD_Y[0] or p[3] != rows.PAD_Y[1]])
+            self.assertEqual(gates, sum(int(m.group(1)) for m in re.finditer(r" ng=(\d+) ", text)))
+
+    def test_a_size_the_cell_is_not_drawn_for_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "drawn for w_on in 3 fingers"):
+            cmp.layout_cell("x", dict(w_on=1e-6))
+        with self.assertRaisesRegex(ValueError, "as wide as each other"):
+            cmp.layout_cell("x", dict(w_mid=0.5e-6))
+
+    def test_the_keeper_is_a_cell_of_its_own_with_the_two_wires_as_pins(self):
+        k = cmp.layout_keeper("k")
+        self.assertEqual(sorted(k.pins), ["q", "qn"])
+        self.assertEqual(k.width % rows.SITE, 0)
+        self.assertLess(k.width, 3000)
+        # its gates are long: weak inverters
+        long_ = [p for p in boxes(k, "GatPoly") if p[2] - p[0] in (260, 520)]
+        self.assertEqual(len(long_), 4)
 
     def test_a_group_is_mirrored_by_turning_its_lists_round(self):
         g = rows.group(p=[(1, "vdd", "y", "a")], n=[(2, "vss", "y", "a")], wp=600, wn=300, lp=[130, 260], ln=130)
@@ -373,17 +565,10 @@ class TestComparatorCells(unittest.TestCase):
         self.assertEqual(m["lp"], [260, 130])
         self.assertEqual(rows.mirror(m), g)
 
-    def test_the_cells_gates_are_the_twins_fingers(self):
-        c = cmp.layout_cell("c")
-        gates = len([p for p in boxes(c, "GatPoly") if p[1] != rows.PAD_Y[0] or p[3] != rows.PAD_Y[1]])
-        fingers = sum(int(m.group(1)) for m in re.finditer(r" ng=(\d+) ", cmp.comparator("c")))
-        # a gate over both strips is two fingers and two rectangles of polysilicon
-        self.assertEqual(gates, fingers)
-
     def test_the_narrowest_transistor_is_as_wide_as_a_contact_needs(self):
-        widths = [float(w) for w in re.findall(r" w=(\S+) ", cmp.comparator("c"))]
+        widths = [float(w) for w in re.findall(r" w=(\S+) ", cmp.comparator("c") + cmp.keeper("k"))]
         self.assertGreaterEqual(min(widths), 0.3e-6 - 1e-12)
-        self.assertIn("l=5.2e-07", cmp.comparator("c"))
+        self.assertIn("l=5.2e-07", cmp.keeper("k"))
 
 
 @unittest.skipUnless(HAVE_LAYOUT, "needs PDK_ROOT, openroad and layopt (PGRIN_LAYOPT)")
@@ -467,28 +652,59 @@ class TestComparatorLayout(unittest.TestCase):
         self.assertEqual(d["violations"], 0)
         self.assertTrue(d["extracted"]["matches"])
         self.assertEqual(d["extracted"]["transistors"], d["extracted"]["reference"])
+        self.assertEqual(d["extracted"]["transistors"], 4 * 31 + 8 * 33 + 6 * 4 + 176)
         self.assertAlmostEqual(d["core"][1], 6 * 3.78e-6, places=9)
+        # the router has the wires between the cells only
+        self.assertLess(d["wire_length"], 2e-3)
+
+    def test_the_second_column_is_drawn_the_other_way_round(self):
+        with open(os.path.join(self.tmp, self.record["decision"]["dir"], "c_placed.def")) as f:
+            placed = f.read()
+        at = {m.group(1): (m.group(2), int(m.group(3))) for m in re.finditer(r"- (\S+) (\S+) \+ FIXED \( (\d+) \d+ \)", placed)}
+        for kind, cell in (("k", "c_cc"), ("l", "c_cl"), ("h", "c_ch")):
+            for par in "eo":
+                left, right = at["%s%s0" % (kind, par)], at["%s%s1" % (kind, par)]
+                self.assertEqual((left[0], right[0]), (cell, cell + "m"))
+                self.assertLess(left[1], right[1])
+        # a row's keeper and its standard cells stand between its two comparators
+        self.assertTrue(at["ke0"][1] < at["cke"][1] < at["se"][1] < at["ke1"][1])
+        self.assertTrue(at["he0"][1] < at["te"][1] < at["he1"][1])
 
     def test_it_has_its_ports_and_the_reference_as_a_source(self):
         with open(os.path.join(self.tmp, self.record["decision"]["file"])) as f:
             deck = f.read()
         self.assertIn(".subckt c_layout d00 d01 d10 d11 hck hckb be bo ue uo vdd vss", deck)
         self.assertIn("vq rq vss 0.0246", deck)
-        self.assertIn("rn_cb cb ", deck)
+        for net in ("cb", "ce", "cen", "se", "sen", "ka1"):
+            self.assertIn("rn_%s %s " % (net, net), deck)
 
-    def test_the_wires_to_the_comparators_inputs_are_short(self):
+    def test_the_wires_between_the_cells_are_short(self):
         c = self.record["decision"]["extracted"]["wiring_of"]
         for net in ("d00", "d01", "d10", "d11"):
             self.assertLess(c[net], 9e-15, net)
+        # a set's two wires, and its bit on the way to the other set's comparators
+        for net in ("ce", "cen", "co", "con", "le", "he"):
+            self.assertLess(c[net], 10e-15, net)
+        for net in ("se", "sen", "so", "son"):
+            self.assertLess(c[net], 15e-15, net)
 
     def test_one_comparator_of_each_kind_is_laid_out_alone(self):
-        for key, count in (("c", 33), ("q", 35)):
+        for key, count in (("c", 31), ("q", 33)):
             r = self.record[key]
             self.assertTrue(r["extracted"]["matches"], key)
             self.assertEqual(r["extracted"]["transistors"], count)
             self.assertEqual(r["violations"], 0)
         with open(os.path.join(self.tmp, self.record["q"]["file"])) as f:
-            self.assertIn(".subckt c_q_layout p n ckb q rp rn vdd vss", f.read())
+            self.assertIn(".subckt c_q_layout p n ckb en enb q qn rp rn vdd vss", f.read())
+
+    def test_a_comparators_two_sides_have_the_same_wiring(self):
+        # what an extractor finds on a first-stage output, on the node above it and on the second
+        # stage's output is the same on both sides, to the attofarad
+        for key in ("c", "q"):
+            c = self.record[key]["extracted"]["wiring_of"]
+            for a, b in (("da", "db"), ("xa", "xb"), ("oa", "ob")):
+                self.assertAlmostEqual(c[a], c[b], delta=1e-18, msg="%s %s %s" % (key, a, b))
+                self.assertGreater(c[a], 0.5e-15)
 
     @unittest.skipUnless(shutil.which("klayout"), "klayout not on PATH")
     def test_the_design_rules_are_kept(self):
@@ -503,21 +719,45 @@ class TestComparatorLayout(unittest.TestCase):
                 decks[offset] = f.read()
         got = cmp.simulate_one(self.design, self.tmp, [0.05, -0.05, 0.05, -0.05], layout=decks)
         self.assertEqual(got["q"], [1, 0, 1, 0])
-        # an offset comparator's threshold is its reference, give or take what its wiring's two
-        # sides differ by: some 20 mV in a layout wired by a router
         got = cmp.simulate_one(self.design, self.tmp, [0.12, -0.05, 0.12, 0.0], offset=True, vref=0.04, layout=decks)
         self.assertEqual(got["q"], [1, 0, 1, 0])
 
     @unittest.skipUnless(ngspice.available(), "ngspice or openvaf-r not found")
-    def test_a_pairs_two_transistors_share_their_tail_column(self):
-        # with a column each, the wires to them moved the laid-out threshold by 39 mV
-        with open(os.path.join(self.tmp, self.record["q"]["file"])) as f:
-            deck = {True: f.read()}
-        zero = cmp.threshold(self.design, self.tmp, 0.0, span=0.1, steps=41, layout=deck)
-        some = cmp.threshold(self.design, self.tmp, 0.03, span=0.14, steps=57, layout=deck)
-        self.assertIsNotNone(zero)
-        self.assertLess(abs(zero), 0.03)
+    def test_a_laid_out_comparator_has_its_threshold_where_the_twin_has(self):
+        # a router's wiring had the offset comparator 18 mV off; wired by hand it is within what its
+        # last verdict leaves behind
+        decks = {}
+        for key, offset in (("c", False), ("q", True)):
+            with open(os.path.join(self.tmp, self.record[key]["file"])) as f:
+                decks[offset] = f.read()
+        plain = cmp.threshold(self.design, self.tmp, 0.0, offset=False, span=0.04, steps=41, layout=decks)
+        self.assertLess(abs(plain), 0.006)
+        zero = cmp.threshold(self.design, self.tmp, 0.0, span=0.04, steps=41, layout=decks)
+        some = cmp.threshold(self.design, self.tmp, 0.03, span=0.14, steps=57, layout=decks)
+        self.assertLess(abs(zero), 0.01)
         self.assertAlmostEqual(some - zero, 0.03, delta=0.008)
+
+
+@unittest.skipUnless(HAVE_LAYOUT, "needs PDK_ROOT, openroad and layopt (PGRIN_LAYOPT)")
+class TestComparatorLayoutWithoutHistory(unittest.TestCase):
+    """A lane whose templates have no earlier symbol: one column of comparators, nothing to select."""
+
+    def test_it_is_one_column_with_the_enables_tied(self):
+        from peregrine.twin import stdcell_sg13g2 as sc
+        tmp = tempfile.mkdtemp(prefix="pgrin-cmplay-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        design = engine.design_link(LinkSpec(name="saker", process="sg13g2", rate=4e9, history=0, hold_ticks=4))
+        d = cmp.layout_(tmp, "c", design, sc.cell_pins(None), 0.0246, log=lambda *a: None)["decision"]
+        self.assertEqual(d["violations"], 0)
+        self.assertTrue(d["extracted"]["matches"])
+        self.assertEqual(d["extracted"]["transistors"], 2 * 31 + 4 * 33 + 6 * 4 + 172)
+        self.assertLess(d["core"][0], 50e-6)
+        with open(os.path.join(tmp, d["dir"], "c_placed.def")) as f:
+            placed = f.read()
+        # no comparator drawn the other way round, and each one's enables on the two cells that tie them
+        self.assertNotIn("c_ccm", placed)
+        self.assertRegex(placed, r"- hi (\( \S+ \S+ \) )+")
+        self.assertEqual(len(re.findall(r"\( \w+ enb \)", re.search(r"(?m)^  - lo .*$", placed).group(0))), 6)
 
 
 if __name__ == "__main__":

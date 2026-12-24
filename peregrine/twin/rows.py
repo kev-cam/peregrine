@@ -16,6 +16,13 @@ same wells and implants, so that they abut the PDK's cells and each other.
             their rail in first metal; every other column and every gate
             has a pin on Metal2 over it, and the router joins the pins
             above.
+  Hand      wires drawn inside such a cell by hand, where a router is not
+            to choose them: strips of Metal2 on the columns and gates,
+            Metal3 along the cell on the router's own tracks, Metal4 and
+            Metal5 where one has to get past another.  It checks what it
+            draws: that no two nets come too near, and that each net is one
+            piece.  A matched pair is wired alike on both sides because the
+            same lines of a recipe draw both.
   Cell      rectangles on the PDK's layers, pins, and the metal that is not
             a pin; written as GDS and as LEF.
 
@@ -75,15 +82,19 @@ VIA = 95                    # half of a via (V1.a); the metals go 50 past it alo
 EDGE = 270                  # the first column's centre from the cell's edge
 
 
-def fingers(w, kind):
+def fingers(w, kind, count=None):
     """A device `w` wide (m) as fingers that fit its strip: (how many, each
-    one's width in nm).  The width drawn is the product, on the grid."""
+    one's width in nm).  The width drawn is the product, on the grid.
+    count: that many fingers, where a layout wants more than the fewest (an
+    even number each side of a pair, say)."""
     most = W_P_MAX if kind == "p" else W_N_MAX
     nm = w * 1e9
-    n = max(1, int(-(-nm // most)))
+    n = max(1, int(-(-nm // most))) if count is None else count
     each = int(round(nm / n / GRID)) * GRID
     if each < W_MIN:
         raise ValueError("a finger %g nm wide is narrower than the %d nm drawn here" % (each, W_MIN))
+    if each > most:
+        raise ValueError("a finger %g nm wide does not fit its strip (%d nm)" % (each, most))
     return n, each
 
 
@@ -98,6 +109,9 @@ class Cell:
         self.obs = []               # metal that is neither a pin nor a rail
         self.texts = []             # (x, y, string) on the first metal's text layer
         self.marks = {}             # name -> (layer, x, y): where a net that has no pin may be found
+        self.cols = []              # strip(pins=False): the columns, dict(net, side, x, y0, y1, group, rail)
+        self.pads = []              # and the gates' pads, dict(net, x0, x1, at: [each gate's x], group)
+        self.wires = []             # Hand: the wires drawn in it, (layer, x0, y0, x1, y1, net)
 
     def box(self, layer, x0, y0, x1, y1):
         if x1 <= x0 or y1 <= y0:
@@ -152,7 +166,7 @@ def _contacts(lo, hi):
     return [first + k * (CONT + CONT_SPACE) for k in range(n)]
 
 
-def strip(name, groups):
+def strip(name, groups, pins=True):
     """A cell of transistors in the row's two strips.
 
     groups: [dict], left to right, each a run of gates with the columns
@@ -168,6 +182,10 @@ def strip(name, groups):
     or an "n" gate on "vdd" is joined to that rail too, in the half its
     strip leaves free.  The other columns and gates have pins, named by
     their net with a number: Cell.net tells which net each pin is on.
+
+    pins=False draws no pins: the cell is wired by hand (Hand).  Its columns
+    and its gates' pads are then listed in Cell.cols and Cell.pads, each
+    with the group it is of (a group's "name", or its place in the list).
     """
     x = EDGE
     plan = []
@@ -194,8 +212,9 @@ def strip(name, groups):
         count[net] = count.get(net, 0) + 1
         cell.pin("%s_%d" % (net, count[net]), net, layer, x0, y0, x1, y1)
 
-    for g in plan:
+    for index, g in enumerate(plan):
         cols, n = g["cols"], len(g["gates"])
+        tag = g.get("name", index)
         for side, top in (("n", False), ("p", True)):
             w = g["w" + side]
             if not any(side in k for k in g["kinds"]):
@@ -233,14 +252,17 @@ def strip(name, groups):
                         cell.box("Metal1", cols[k] - COL, y0, cols[k] + COL, H - RAIL)
                     else:
                         cell.box("Metal1", cols[k] - COL, RAIL, cols[k] + COL, y1)
+                    cell.cols.append(dict(net=net, side=side, x=cols[k], y0=y0, y1=y1, group=tag, rail=True))
                     continue
                 if net in ("vdd", "vss"):
                     raise ValueError("%s: a column of the %s strip on %s" % (name, side, net))
                 via, strip_ = (VIA_P, PIN_P) if top else (VIA_N, PIN_N)
-                cell.box("Metal1", cols[k] - COL, min(y0, via - VIA - M1_END), cols[k] + COL,
-                         max(y1, via + VIA + M1_END))
-                cell.box("Via1", cols[k] - VIA, via - VIA, cols[k] + VIA, via + VIA)
-                pin(net, "Metal2", cols[k] - PIN, strip_[0], cols[k] + PIN, strip_[1])
+                y0, y1 = min(y0, via - VIA - M1_END), max(y1, via + VIA + M1_END)
+                cell.box("Metal1", cols[k] - COL, y0, cols[k] + COL, y1)
+                cell.cols.append(dict(net=net, side=side, x=cols[k], y0=y0, y1=y1, group=tag, rail=False))
+                if pins:
+                    cell.box("Via1", cols[k] - VIA, via - VIA, cols[k] + VIA, via + VIA)
+                    pin(net, "Metal2", cols[k] - PIN, strip_[0], cols[k] + PIN, strip_[1])
         # The gates, and their pads between the strips.
         pads = []
         for i in range(n):
@@ -277,9 +299,11 @@ def strip(name, groups):
         for net, x0, x1, _, at in pads:
             # gates side by side on one net share their first metal, and one pin: over the middle one
             cell.box("Metal1", x0, PAD_Y[0], x1, PAD_Y[1])
-            xg = at[len(at) // 2]
-            cell.box("Via1", xg - VIA, VIA_G - VIA, xg + VIA, VIA_G + VIA)
-            pin(net, "Metal2", xg - PIN, PIN_G[0], xg + PIN, PIN_G[1])
+            cell.pads.append(dict(net=net, x0=x0, x1=x1, at=list(at), group=tag))
+            if pins:
+                xg = at[len(at) // 2]
+                cell.box("Via1", xg - VIA, VIA_G - VIA, xg + VIA, VIA_G + VIA)
+                pin(net, "Metal2", xg - PIN, PIN_G[0], xg + PIN, PIN_G[1])
     return cell
 
 
@@ -349,6 +373,292 @@ def inverter(a, y, wp, wn, lp=L_MIN, ln=L_MIN):
         return [(rail if i % 2 == 0 else y) if i <= k else None for i in range(n + 1)]
 
     return dict(gates=[a] * n, kinds=kinds, p=columns(np_, "vdd"), n=columns(nn, "vss"), wp=ep, wn=en, lp=lp, ln=ln)
+
+
+TRACK = 420                 # the router's tracks along a row on Metal3 and Metal5, from the row's edge
+ACROSS = 480                # and across it on Metal2 and Metal4, from the cell's
+WIRE = 100                  # half of a wire drawn by hand, Metal2 to Metal5 (Mn.a 200)
+REACH = VIA + 50            # a via's centre to the end of the metal on it (Vn.c1)
+SPACE = 210                 # Mn.b
+LEAST = 720                 # the shortest piece of such a wire that has the least area (Mn.d 0.144 um2)
+VIA_SPACE = 220             # Vn.b
+BAND = {"n": (1, 2), "p": (7, 8)}       # the tracks a column's strip reaches as it comes; a gate's, 4 and 5
+
+
+class Hand:
+    """The wires of a cell of strip(pins=False), drawn by hand.
+
+    A net is strips of Metal2 over its columns and gates (column(), gate()),
+    joined along the cell by Metal3 on one of the row's tracks, numbered 1 to
+    8 from the lower rail (trunk()); where a net has to change tracks and no
+    strip of its own reaches both, Metal4 across them (link()), and Metal5
+    over everything for a wire that goes the cell's length (over()).  A
+    strip reaches the two tracks of its band (the NMOS columns' 1 and 2, the
+    gates' 4 and 5, the PMOS columns' 7 and 8) or as many as it is told to,
+    where nothing beside it is in the way: a column and the gate next to it
+    are 255 nm apart, nearer than two strips may be, so one of them has to
+    stay out of the other's band.  A gate's strip may stand over a column
+    beside its pad instead (`at`), the pad's first metal drawn out to it.
+
+    done() checks the drawing and puts it into the cell: wires named as a
+    pin are the router's to reach, the rest it is told to keep off.
+    """
+
+    LAYER = {2: "Metal2", 3: "Metal3", 4: "Metal4", 5: "Metal5"}
+
+    def __init__(self, cell):
+        self.cell = cell
+        self.wires = []             # [level, x0, y0, x1, y1, net, pin]
+        self.vias = []              # (level below, x, y, net)
+        self.first = []             # first metal added to a pad: (x0, y0, x1, y1, net)
+
+    # ---- what there is to wire
+
+    def cols(self, net, side=None, group=None):
+        """Where the columns of a net are, left to right: [x]."""
+        return sorted(set(c["x"] for c in self.cell.cols if c["net"] == net and not c["rail"]
+                          and side in (None, c["side"]) and group in (None, c["group"])))
+
+    def rails(self, group, side=None):
+        """Where a group's columns on a supply are: [x]."""
+        return sorted(set(c["x"] for c in self.cell.cols if c["rail"] and c["group"] == group
+                          and side in (None, c["side"])))
+
+    def pads(self, net, group=None):
+        """The pads of a net's gates, left to right: [dict(x0, x1, at)]."""
+        return sorted((p for p in self.cell.pads if p["net"] == net and group in (None, p["group"])),
+                      key=lambda p: p["x0"])
+
+    # ---- drawing
+
+    def _wire(self, level, x0, y0, x1, y1, net, pin=None):
+        for v in (x0, y0, x1, y1):
+            if v % GRID:
+                raise ValueError("%s: a wire of %s at %d, off the grid" % (self.cell.name, net, v))
+        self.wires.append([level, x0, y0, x1, y1, net, pin])
+
+    def _span(self, ys, least=LEAST):
+        lo, hi = min(ys) - REACH, max(ys) + REACH
+        if hi - lo < least:
+            hi = lo + least
+        return lo, hi
+
+    def column(self, net, x, tracks=None, side=None):
+        """A strip on the column of `net` at x (on both, where the net has a
+        column in each strip there and `side` does not say which), with a
+        via down to it.  tracks: those it is to reach."""
+        here = [c for c in self.cell.cols if c["net"] == net and c["x"] == x and not c["rail"]
+                and side in (None, c["side"])]
+        if not here:
+            raise ValueError("%s: no column of %s at %d" % (self.cell.name, net, x))
+        sides = sorted(set(c["side"] for c in here))
+        if tracks is None:
+            tracks = BAND[sides[0]] if len(sides) == 1 else (2, 7)
+        down = [VIA_N if sd == "n" else VIA_P for sd in sides]
+        lo, hi = self._span([t * TRACK for t in tracks] + down)
+        self._wire(2, x - WIRE, lo, x + WIRE, hi, net)
+        for y in down:
+            self.vias.append((1, x, y, net))
+        return x
+
+    def gate(self, net, pad, tracks=(4, 5), at=None):
+        """A strip on a gate's pad (pads()), reaching `tracks`.  at: where,
+        if not over the middle gate: the pad's first metal is drawn out to
+        it."""
+        x = pad["at"][len(pad["at"]) // 2] if at is None else at
+        if x - REACH < pad["x0"] or x + REACH > pad["x1"]:
+            x0, x1 = min(pad["x0"], x - PAD_M1), max(pad["x1"], x + PAD_M1)
+            self.first.append((x0, PAD_Y[0], x1, PAD_Y[1], net))
+            pad["x0"], pad["x1"] = x0, x1
+        lo, hi = self._span([t * TRACK for t in tracks] + [VIA_G])
+        self._wire(2, x - WIRE, lo, x + WIRE, hi, net)
+        self.vias.append((1, x, VIA_G, net))
+        return x
+
+    def trunk(self, net, track, taps, to=(), pin=None, grow=1):
+        """Metal3 on a track from the leftmost to the rightmost of `taps`
+        (each the x of a strip of the net, joined to it by a via) and of
+        `to` (places it only has to reach).  grow: which way a piece that
+        would be too short is made longer."""
+        xs = list(taps) + list(to)
+        x0, x1 = min(xs) - REACH, max(xs) + REACH
+        if x1 - x0 < LEAST:
+            x0, x1 = (x0, x0 + LEAST) if grow > 0 else (x1 - LEAST, x1)
+        y = track * TRACK
+        self._wire(3, x0, y - WIRE, x1, y + WIRE, net, pin)
+        for x in taps:
+            self.vias.append((2, x, y, net))
+
+    def pad(self, net, track, x, pin, grow=1):
+        """A piece of Metal3 on the strip of `net` at x, for the router to
+        come down on: long enough to hold a via on one of its Metal4 tracks."""
+        x0, x1 = (x - REACH, x - REACH + LEAST) if grow > 0 else (x + REACH - LEAST, x + REACH)
+        if not any(x0 + REACH <= g <= x1 - REACH for g in range(-(-x0 // ACROSS) * ACROSS, x1 + 1, ACROSS)):
+            x0, x1 = (x0, x1 + 50) if grow > 0 else (x0 - 50, x1)
+        y = track * TRACK
+        self._wire(3, x0, y - WIRE, x1, y + WIRE, net, pin)
+        self.vias.append((2, x, y, net))
+
+    def link(self, net, x, tracks, to=(), pin=None):
+        """Metal4 across the tracks at x, joined to the net's Metal3 on each
+        of them; it goes as far as the tracks of `to` as well."""
+        lo, hi = self._span([t * TRACK for t in list(tracks) + list(to)])
+        self._wire(4, x - WIRE, lo, x + WIRE, hi, net, pin)
+        for t in tracks:
+            self.vias.append((3, x, t * TRACK, net))
+
+    def over(self, net, track, xs):
+        """Metal5 along a track between the net's Metal4 at each of xs."""
+        y = track * TRACK
+        self._wire(5, min(xs) - REACH, y - WIRE, max(xs) + REACH, y + WIRE, net)
+        for x in xs:
+            self.vias.append((4, x, y, net))
+
+    def on_grid(self, x):
+        """The place across the cell nearest x at which the router has a
+        track on Metal4: a pin drawn there is one it reaches without a jog."""
+        return int(round(x / float(ACROSS))) * ACROSS
+
+    # ---- checking
+
+    @staticmethod
+    def _gap(a, b):
+        dx = max(a[0] - b[2], b[0] - a[2], 0)
+        dy = max(a[1] - b[3], b[1] - a[3], 0)
+        return (dx * dx + dy * dy) ** 0.5
+
+    def faults(self):
+        """What is wrong with the drawing: [words].  Two wires of a layer
+        nearer than the rule (or two pieces of one net that neither touch
+        nor keep it); a via without its metal around it; two vias too near;
+        a net in more than one piece; a column or a gate not wired."""
+        out, name = [], self.cell.name
+        for w in self.wires:
+            # half the rule from the cell's edges: the cell beside it, or over it, keeps the other half
+            if min(w[1], w[2]) < SPACE // 2 or w[3] > self.cell.width - SPACE // 2 or w[4] > self.cell.height - SPACE // 2:
+                out.append("a wire of %s on %s too near the cell's edge at %d,%d" % (w[5], self.LAYER[w[0]], w[1], w[2]))
+        for i, a in enumerate(self.wires):
+            for b in self.wires[i + 1:]:
+                if a[0] != b[0]:
+                    continue
+                gap = self._gap(a[1:5], b[1:5])
+                if a[5] != b[5] and gap < SPACE:
+                    out.append("%s and %s %d nm apart on %s near %d,%d" % (a[5], b[5], gap, self.LAYER[a[0]], b[1], b[2]))
+                elif a[5] == b[5] and 0 < gap < SPACE:
+                    out.append("two pieces of %s %d nm apart on %s near %d,%d" % (a[5], gap, self.LAYER[a[0]], b[1], b[2]))
+        pad_metal = [(p["x0"], PAD_Y[0], p["x1"], PAD_Y[1], p["net"]) for p in self.cell.pads]
+        for i, a in enumerate(pad_metal):
+            for b in pad_metal[i + 1:]:
+                if self._gap(a, b) < 180:
+                    out.append("the pads of %s and %s too near on Metal1 near %d" % (a[4], b[4], b[0]))
+
+        def around(level, x, y, net):
+            """A piece of the net's metal on `level` that holds a via at x, y with its surround."""
+            for k, w in enumerate(self.wires):
+                if w[0] != level or w[5] != net:
+                    continue
+                for ex, ey in ((REACH, VIA + 5), (VIA + 5, REACH)):
+                    if w[1] <= x - ex and w[3] >= x + ex and w[2] <= y - ey and w[4] >= y + ey:
+                        return k
+            return None
+
+        # what is joined to what: the wires, and the columns and pads under them
+        parent = list(range(len(self.wires) + len(self.cell.cols) + len(self.cell.pads)))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        n_w, n_c = len(self.wires), len(self.cell.cols)
+        for i, a in enumerate(self.wires):
+            for j in range(i + 1, n_w):
+                b = self.wires[j]
+                if a[0] == b[0] and a[5] == b[5] and self._gap(a[1:5], b[1:5]) == 0:
+                    parent[find(i)] = find(j)
+        for k, (level, x, y, net) in enumerate(self.vias):
+            for other in self.vias[k + 1:]:
+                if other[0] == level and (other[1], other[2]) != (x, y) and self._gap(
+                        (x - VIA, y - VIA, x + VIA, y + VIA),
+                        (other[1] - VIA, other[2] - VIA, other[1] + VIA, other[2] + VIA)) < VIA_SPACE:
+                    out.append("two vias of %s and %s too near above Metal%d near %d,%d" % (net, other[3], level, x, y))
+            above = around(level + 1, x, y, net)
+            if above is None:
+                out.append("a via of %s at %d,%d has no Metal%d around it" % (net, x, y, level + 1))
+                continue
+            if level > 1:
+                below = around(level, x, y, net)
+                if below is None:
+                    out.append("a via of %s at %d,%d has no Metal%d around it" % (net, x, y, level))
+                    continue
+                parent[find(above)] = find(below)
+                continue
+            # a via down to first metal: on a column, or on a gate's pad
+            hit = None
+            for i, c in enumerate(self.cell.cols):
+                if c["net"] == net and c["x"] == x and c["y0"] <= y - REACH and c["y1"] >= y + REACH:
+                    hit = n_w + i
+            for i, pd in enumerate(self.cell.pads):
+                if pd["net"] == net and y == VIA_G and pd["x0"] <= x - REACH and pd["x1"] >= x + REACH:
+                    hit = n_w + n_c + i
+            if hit is None:
+                out.append("a via of %s at %d,%d has no first metal of it under it" % (net, x, y))
+                continue
+            parent[find(above)] = find(hit)
+        # every net one piece, and nothing left out
+        pieces = {}
+        for i, w in enumerate(self.wires):
+            pieces.setdefault(w[5], set()).add(find(i))
+        for i, c in enumerate(self.cell.cols):
+            if not c["rail"]:
+                pieces.setdefault(c["net"], set()).add(find(n_w + i))
+        for i, pd in enumerate(self.cell.pads):
+            pieces.setdefault(pd["net"], set()).add(find(n_w + n_c + i))
+        for net in sorted(pieces):
+            if len(pieces[net]) > 1:
+                out.append("%s is in %d pieces" % (net, len(pieces[net])))
+        return ["%s: %s" % (name, x) for x in out]
+
+    def done(self):
+        """Check the drawing and put it into the cell.  Each net is marked
+        (Cell.marks) where an extractor can find it by name."""
+        wrong = self.faults()
+        if wrong:
+            raise ValueError("\n".join(wrong[:12]))
+        cell = self.cell
+        cell.wires = [(self.LAYER[w[0]],) + tuple(w[1:6]) for w in self.wires]
+        for x0, y0, x1, y1, _ in self.first:
+            cell.box("Metal1", x0, y0, x1, y1)
+        for level, x, y, _ in sorted(set(self.vias)):
+            cell.box(VIAS[level - 1], x - VIA, y - VIA, x + VIA, y + VIA)
+        for level, x0, y0, x1, y1, net, pin in self.wires:
+            if pin:
+                cell.pin(pin, net, self.LAYER[level], x0, y0, x1, y1)
+            else:
+                cell.metal(self.LAYER[level], x0, y0, x1, y1)
+        for level in (3, 2, 4, 5):
+            for w in self.wires:
+                if w[0] == level:
+                    cell.marks.setdefault(w[5], (self.LAYER[level], (w[1] + w[3]) // 2, (w[2] + w[4]) // 2))
+        return cell
+
+
+def mirror_x(cell, name):
+    """The cell drawn the other way round, left for right, under another name."""
+    w = cell.width
+    out = Cell(name, w, cell.height)
+    flip = lambda r: (r[0], w - r[3], r[2], w - r[1], r[4])
+    out.shapes = [flip(r) for r in cell.shapes]
+    out.pins = {p: [flip(r) for r in rs] for p, rs in cell.pins.items()}
+    out.net = dict(cell.net)
+    out.obs = [flip(r) for r in cell.obs]
+    out.texts = [(w - x, y, t) for x, y, t in cell.texts]
+    out.marks = {k: (layer, w - x, y) for k, (layer, x, y) in cell.marks.items()}
+    out.wires = [(r[0], w - r[3], r[2], w - r[1], r[4], r[5]) for r in cell.wires]
+    out.cols = [dict(c, x=w - c["x"]) for c in cell.cols]
+    out.pads = [dict(p, x0=w - p["x1"], x1=w - p["x0"], at=sorted(w - x for x in p["at"])) for p in cell.pads]
+    return out
 
 
 def stack(cell, x0, y0, x1, y1, lo="Metal1", hi="Metal5", metal=True, most=None):

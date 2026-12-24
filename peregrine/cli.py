@@ -358,7 +358,7 @@ def main(argv=None):
     p.add_argument("dir", help="directory written by `pgrin gen --process ...`")
     p.add_argument("block", choices=["dint", "drv", "cmp", "tree", "dtree", "pat"],
                    help="the block: dint = difference integrator, drv = line driver, cmp = the comparators of a "
-                        "lane and the selection after them; and, as the process's standard cells: "
+                        "lane and the selection among them; and, as the process's standard cells: "
                         "tree = the serializer's multiplexer tree (--ser tree), dtree = the deserializer's "
                         "tree (--des tree), pat = the pattern generator with the serializer's tree it "
                         "sends through (--pattern, --ser tree)")
