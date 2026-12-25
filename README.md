@@ -1421,6 +1421,65 @@ known. The receiver has a second tree for the "dubious" tags, which doubles
 the first's figures. The pattern generator has no checker at the other end:
 the testbench checks what is received.
 
+## A link as a hard macro
+
+`pgrin macro DIR` writes one end of a generated link as a hard macro, in the
+six views a chip's flow takes: the abstract (LEF), Liberty, a Verilog black
+box, a model, a layout (GDS) and a netlist (CDL), into `DIR/macro`.
+
+```sh
+./pgrin gen --name d2d --rate 200M --process sg13g2 --word 8 --ser tree --des tree
+./pgrin macro d2d --bidir --inductor 180     # both directions on one pair; a coil of 180 um in it
+```
+
+**What they are today is the macro's outside.** The circuits of a whole
+transceiver do not exist: of a lane pgrin has the serializer, the driver, the
+integrators, the comparators and the deserializer as layouts, and nothing of
+its clocks, its timing or its expected waveforms. So the macro's size is an
+allowance (300 x 200 um for the circuits unless told otherwise, and each
+inductor as given), the Liberty timing is assumed and not characterised
+(1 ns of set-up and 0.5 ns of hold for the data sent, 2 ns from the recovered
+clock to the data received), the layout is a frame with no circuit and no
+coil in it, and the netlist has pins and no devices. Each file says so in its
+head, and `NAME.json` lists what is not built. They are enough to floorplan a
+chip round the macro and to simulate what stands round it.
+
+The pins are those of a link with a parallel side and a training handshake:
+the word clock `ref_clk` (the bit rate divided by the word: 25 MHz for 200
+Mb/s in words of eight), `rst_n`, `tx_data` on that clock, `rx_data` on the
+recovered clock `rx_clk`, `lock`, `train_req` and `train_busy`, the pair
+(`pad_p` and `pad_n` with `--bidir`, or a pair each way), and the supplies.
+The words received begin at any bit of the other end's word: whoever uses
+the macro finds the boundary.
+
+**Inductors** (`--inductor UM`, once for each, and `--keepout UM`, 40 by
+default) are what the views take most care of. Round each coil, with the
+margin, the abstract closes every layer up to TopMetal2, and the layout has
+a no-fill shape on each of the nine layers the PDK's fill script fills. The
+rest of the macro is closed on Metal1 to TopMetal1; TopMetal2 is left open
+over the circuits, so that the chip's power straps can cross them and come
+down onto the macro's supply pins. No pin is over an inductor.
+
+This has been tried with the tools: OpenSTA reads the Liberty file and times
+a register into `tx_data` against `ref_clk` and `rx_data` into a register on
+`rx_clk` (declared as a clock at the macro's pin); and OpenROAD takes the
+abstract into a floorplan with power straps on both top metals at 60 um and
+the macro's 21 signal pins routed, without a violation. Read back from that
+run, nothing of the chip's is over the inductor or its margin on any layer;
+over the rest of the macro are the 21 wires that end at its pins and the
+straps on TopMetal2 that come down onto its supplies. The fill script itself
+has not been run on it: it takes its no-fill regions from the layers the
+frame uses (datatype 23), by reading.
+
+The model has the pins' behaviour and not the circuit's: both directions on
+the pair as a line of three states, a recovered clock that follows the other
+end's, lock after 2000 bits of training pattern and gone when the line stops
+changing. It says nothing of margins, of noise or of the echo of the macro's
+own transmitter. The engine and the Verilog-AMS model are of one direction
+on a pair: both directions at once, and what that costs (half the swing at
+the receiver, and whatever of the macro's own drive is not subtracted), are
+not in them yet.
+
 ## How it has been checked
 
 `pgrin check` runs the PRBS7 testbench on vamos (nvc for the digital blocks,
@@ -2028,6 +2087,11 @@ which `pgrin twin` puts in the `twins` directory).
   noise that is no longer small.
 - The model has been simulated on vamos only, not on a commercial Verilog-AMS
   simulator.
+- A transceiver macro's inside. `pgrin macro` writes the six views of one,
+  and they are its outside: an allowance for a size, assumed timing, a frame
+  for a layout, a netlist with no devices. Both directions on one pair are
+  in the macro's pins and its model, and not in the engine or the
+  Verilog-AMS model.
 - Twins of the other blocks (the generators of the expected waveforms, the
   timing generator, the delay, the alignment loops), corners and mismatch
   for the integrator's, and supply pins on the blocks. The integrator's

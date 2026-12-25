@@ -305,6 +305,16 @@ def cmd_twin(args):
     return 0
 
 
+def cmd_macro(args):
+    from . import macro
+    record = macro.write(args.dir, name=args.name, bidir=args.bidir, inductors=args.inductor or (),
+                         keepout=args.keepout, core=(args.core_width, args.core_height))
+    print(macro.summary(record))
+    for f in record["files"]:
+        print("  wrote %s" % os.path.join(args.dir, "macro", f))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="pgrin", description="Peregrine: Smart SERDES IP generator")
@@ -376,6 +386,22 @@ def main(argv=None):
                         "nothing; `pgrin twin DIR BLOCK` then makes the runs, here or where the directory is "
                         "copied to ($PGRIN_JOBS of them at once)")
     p.set_defaults(func=cmd_twin)
+
+    p = sub.add_parser("macro", help="write a generated IP's link as a hard macro: LEF, Liberty, black box, "
+                                     "model, GDS and CDL of one end of it")
+    p.add_argument("dir", help="directory written by `pgrin gen`")
+    p.add_argument("--name", help="the macro's name (default: the IP's name with _serdes)")
+    p.add_argument("--bidir", action="store_true",
+                   help="both directions on one pair (pad_p, pad_n); without it a pair each way")
+    p.add_argument("--inductor", action="append", type=float, metavar="UM",
+                   help="an inductor in the macro, by the side of its coil in um; once for each.  Round each, "
+                        "with the margin of --keepout, the abstract closes every routing layer and the layout "
+                        "forbids fill")
+    p.add_argument("--keepout", type=float, default=40.0, help="the margin round an inductor, um (default 40)")
+    p.add_argument("--core-width", type=float, default=300.0,
+                   help="width allowed for the macro's circuits, um (default 300)")
+    p.add_argument("--core-height", type=float, default=200.0, help="and their height, um (default 200)")
+    p.set_defaults(func=cmd_macro)
 
     args = parser.parse_args(argv)
     if not args.command:
