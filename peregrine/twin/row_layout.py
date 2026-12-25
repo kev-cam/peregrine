@@ -16,7 +16,10 @@ extracted from it.
   extraction   layopt, as for the standard-cell twins (tree_layout.py): the
                transistors recognized from the geometry and compared with
                the twin's netlist, every net's wiring as resistors and as
-               capacitors to the substrate.
+               capacitors to the substrate.  A twin's polysilicon resistors
+               and its capacitors between Metal5 and TopMetal1 are put in
+               as the PDK's devices where the twin says they are; what nets
+               they are found on is in the record, for the twin to check.
   stream out   KLayout: one GDS, a picture, the PDK's design-rule check.
 
 What it leaves out is what tree_layout.py leaves out: capacitance between
@@ -249,7 +252,8 @@ def reference(text, pdk_root=None, ground="0"):
 
 
 def build(twins_dir, sub, own, plan, nets, ports, text, pdk_root=None, log=print, title="", straps=None,
-          labels=None, resistors=(), head=(), circuit_ports=None, ground="0", picture=(1500, 1500)):
+          labels=None, resistors=(), head=(), circuit_ports=None, ground="0", picture=(1500, 1500), capacitors=(),
+          supplies=None):
     """Lay a twin out in twins_dir/<sub>_layout/ and write the circuit
     extracted from it as twins_dir/<sub>_layout.sp.
 
@@ -257,7 +261,9 @@ def build(twins_dir, sub, own, plan, nets, ports, text, pdk_root=None, log=print
     ports: as placed_def() takes them; text: the twin's netlist, which the
     extracted transistors are compared with.  labels, resistors, head: as
     tree_layout.circuit() takes them, with places in nm from the die's
-    corner.  Returns the layout's record.
+    corner; capacitors and supplies: the same, as tree_layout.circuit()
+    takes them.
+    Returns the layout's record.
     """
     work = os.path.abspath(os.path.join(twins_dir, sub + "_layout"))
     os.makedirs(work, exist_ok=True)
@@ -273,7 +279,10 @@ def build(twins_dir, sub, own, plan, nets, ports, text, pdk_root=None, log=print
         work, sub, reference(text, pdk_root, ground), circuit_ports or sorted(ports), pdk_root, title,
         labels={k: um(v) for k, v in (labels or {}).items()},
         resistors=[dict(a=(r["a"][0] / 1000.0, r["a"][1] / 1000.0), b=(r["b"][0] / 1000.0, r["b"][1] / 1000.0),
-                        w=r["w"], l=r["l"]) for r in resistors], head=head, cuts=CUTS, **extra)
+                        w=r["w"], l=r["l"]) for r in resistors], head=head, cuts=CUTS,
+        capacitors=[dict(top=(c["top"][0] / 1000.0, c["top"][1] / 1000.0),
+                         bottom=(c["bottom"][0] / 1000.0, c["bottom"][1] / 1000.0), w=c["w"], l=c["l"])
+                    for c in capacitors], supplies=supplies, **extra)
     log("  extracted: %d transistors, %s the twin's netlist; %.0f fF of wiring" % (
         found["transistors"], "the same as" if found["matches"] else "NOT the same as", 1e15 * found["wiring"]))
     with open(os.path.join(twins_dir, sub + "_layout.sp"), "w") as f:

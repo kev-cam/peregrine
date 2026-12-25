@@ -209,7 +209,7 @@ def extract(work, sub, text, pdk_root=None, title="The serializer's multiplexer 
 
 
 def circuit(work, sub, reference, ports, pdk_root=None, title="", lefs=(), libs=(), labels=None,
-            resistors=(), head=(), cuts=None):
+            resistors=(), head=(), cuts=None, capacitors=(), supplies=None):
     """Extract <sub>.def of `work` with layopt and compare its transistors
     with `reference` (SPICE M lines, a device's fingers together).  Returns
     (the circuit as the subckt <sub>_layout with `ports`, dict of what was
@@ -223,6 +223,13 @@ def circuit(work, sub, reference, ports, pdk_root=None, title="", lefs=(), libs=
                  (the PDK's rppd) between first metal at a and b, um; the
                  polysilicon under the PDK's resistor layer is the device
                  and is cut out of the wiring
+    capacitors   [dict(top=(x, y), bottom=(x, y), w=, l=)]: capacitors
+                 between Metal5 and TopMetal1 (the PDK's cmim): a place on
+                 the TopMetal1 of its upper plate and one on the Metal5 of
+                 its lower plate, um, and its insulator's sizes
+    supplies     {net: "vdd" or "vss"}: nets of the DEF that the cells' own
+                 metal joins to a supply's rail (the rail then has that
+                 net's name, and is the supply all the same)
     head         lines that go first in the subckt: its sources
     cuts         {layopt's cut layer: ohm}: a contact's or a via's
                  resistance, where layopt's own (the technology LEF's, the
@@ -237,6 +244,14 @@ def circuit(work, sub, reference, ports, pdk_root=None, title="", lefs=(), libs=
     if resistors:
         t.layers.setdefault("polyres", (128, 0))
         t.res_markers.setdefault("poly", "polyres")
+    if capacitors:
+        # the insulator's layer is the upper plate: what stands on it does not reach the Metal5 under it
+        t.layers.setdefault("mim", (36, 0))
+        t.layers.setdefault("vmim", (129, 0))
+        if ("mim", "vmim", "topmet1") not in t.mim:
+            t.mim.append(("mim", "vmim", "topmet1"))
+        if ("met5", "vmim", "topmet1") not in t.vias:
+            t.vias.append(("met5", "vmim", "topmet1"))
     lib = os.path.dirname(os.path.dirname(cells.library_files(pdk_root)[0]))
     path = os.path.join(work, sub + ".def")
     fl = lefdef.def2flat(path, [lib + "/lef/sg13g2_tech.lef", lib + "/lef/sg13g2_stdcell.lef"] + list(lefs), "", t,
@@ -245,13 +260,14 @@ def circuit(work, sub, reference, ports, pdk_root=None, title="", lefs=(), libs=
     kept = dict(t.rvia)
     t.rvia.update(cuts or {})
     try:
-        return _deck(ex, t, lefdef.read_def(path), work, sub, reference, ports, title, labels, resistors, head)
+        return _deck(ex, t, lefdef.read_def(path), work, sub, reference, ports, title, labels, resistors, head,
+                     capacitors, dict(SUPPLY, **(supplies or {})))
     finally:
         t.rvia.clear()
         t.rvia.update(kept)
 
 
-def _deck(ex, t, d, work, sub, reference, ports, title, labels, resistors, head):
+def _deck(ex, t, d, work, sub, reference, ports, title, labels, resistors, head, capacitors=(), supply=SUPPLY):
     """The extraction `ex` compared with the reference and written as a circuit."""
     from layopt import compare, geom, rc
     ref = os.path.join(work, sub + "_ref.cir")
@@ -268,7 +284,7 @@ def _deck(ex, t, d, work, sub, reference, ports, title, labels, resistors, head)
     def node(sid):
         n = ex.net_of_shape[sid]
         # A name no net of the twin has.
-        return SUPPLY.get(ex.nets[n].name) or "z%d_%d" % (n, sid)
+        return supply.get(ex.nets[n].name) or "z%d_%d" % (n, sid)
 
     lines, fingers, n_r, n_c, c_all, by_net = [], 0, 0, 0, 0.0, {}
     sd = geom.BinIndex()
@@ -302,12 +318,18 @@ def _deck(ex, t, d, work, sub, reference, ports, title, labels, resistors, head)
     pins = {p.net or p.name: p for p in d.pins}
     scale = 1000.0 / d.dbu_per_um
     idle = 0
+    # the nets a resistor's end or a capacitor's plate is on: a net between two pieces of resistor
+    # has no transistor on it
+    ends = [rc.shape_at(ex, "met1", *r[e]) for r in resistors for e in ("a", "b")]
+    ends += [rc.shape_at(ex, layer, *c[k]) for c in capacitors for layer, k in (("topmet1", "top"), ("met5", "bottom"))]
+    passive = set(ex.net_of_shape[sid] for sid in ends if sid is not None)
     for n in sorted(ex.nets):
         net = ex.nets[n]
-        if net.name in SUPPLY or not net.shapes:
+        if net.name in supply or not net.shapes:
             continue
-        if not net.devices and net.name not in ports:
-            # Metal and polysilicon that no transistor and no port touches: the filler cells' own.
+        if not net.devices and net.name not in ports and n not in passive:
+            # Metal and polysilicon that no transistor, no port and no resistor or capacitor
+            # touches: the filler cells' own.
             idle += 1
             continue
         total = rc.net_rc(ex, n, with_segments=False).c_fF
@@ -355,10 +377,22 @@ def _deck(ex, t, d, work, sub, reference, ports, title, labels, resistors, head)
         if None in ends or ex.net_of_shape[ends[0]] == ex.net_of_shape[ends[1]]:
             raise ValueError("a resistor of the layout has no two ends")
         lines.append("xr%d %s %s vss rppd w=%gu l=%gu" % (k + 1, node(ends[0]), node(ends[1]), r["w"], r["l"]))
+    name_of = lambda sid: supply.get(ex.nets[ex.net_of_shape[sid]].name) or ex.nets[ex.net_of_shape[sid]].name
+    plates = []
+    for k, c in enumerate(capacitors):
+        top, bottom = rc.shape_at(ex, "topmet1", *c["top"]), rc.shape_at(ex, "met5", *c["bottom"])
+        if top is None or bottom is None or ex.net_of_shape[top] == ex.net_of_shape[bottom]:
+            raise ValueError("a capacitor of the layout has no two plates")
+        lines.append("xc%d %s %s cap_cmim w=%gu l=%gu" % (k + 1, node(top), node(bottom), c["w"], c["l"]))
+        plates.append([name_of(top), name_of(bottom)])
     found.update(fingers=fingers, resistors=n_r, capacitors=n_c, wiring=1e-15 * c_all, idle_pieces=idle,
                  wiring_of=by_net)
     if resistors:
         found["poly_resistors"] = len(resistors)
+        # the nets each one's ends are on: a net with no name of its own has the extractor's number
+        found["poly_resistors_on"] = [[name_of(rc.shape_at(ex, "met1", *r[e])) for e in ("a", "b")] for r in resistors]
+    if capacitors:
+        found["plate_capacitors_on"] = plates
     deck = ("* %s as extracted from its layout (IHP SG13G2), written by pgrin.\n"
             "* %d transistors of %d fingers; %d resistors and %d capacitors of the wiring, %.1f fF in all.\n"
             "* Simulate it with the PDK's models.\n.subckt %s %s\n%s\n.ends\n"

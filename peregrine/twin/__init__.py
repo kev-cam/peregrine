@@ -12,12 +12,14 @@ So is the comparators': they are clocked, in two sets that take alternate
 symbols, and give a bit two symbols after it was decided, where the block
 compares all the time and is read at once.
 
-Five of the six can be laid out (LAID_OUT): the standard cells by a placer
-and a router (tree_layout.py), the line driver and the comparators as cells
-of their own in the standard cells' rows, placed here and wired by the
-router (rows.py, row_layout.py); what is inside a comparator's cell is drawn
-with it, by hand, so that its two sides are alike.  What is measured on a
-twin is measured again on the circuit extracted from its layout.
+All six can be laid out (LAID_OUT): the standard cells by a placer and a
+router (tree_layout.py), the line driver, the comparators and the difference
+integrator as cells of their own in the standard cells' rows, placed here and
+wired by the router (rows.py, row_layout.py); what is inside a comparator's
+cell is drawn with it, by hand, so that its two sides are alike, and the
+integrator's resistors and capacitors are drawn as the PDK's generators draw
+them.  What is measured on a twin is measured again on the circuit extracted
+from its layout.
 """
 
 import os
@@ -35,9 +37,9 @@ def _registry():
 IN_THE_LINK = ("dint", "drv")
 # The twins that are standard cells: they can be laid out, and written without being run.
 STANDARD_CELLS = ("tree", "dtree", "pat")
-# The twins that can be laid out: the standard cells by a placer, the line
-# driver and the comparators as cells of their own in the same rows.
-LAID_OUT = STANDARD_CELLS + ("drv", "cmp")
+# The twins that can be laid out: the standard cells by a placer; the line
+# driver, the comparators and the integrator as cells of their own in the same rows.
+LAID_OUT = STANDARD_CELLS + ("drv", "cmp", "dint")
 # The twins that are run on a bench of their own and not in the link: the
 # standard cells, and the comparators, which are clocked where the block is not.
 ON_A_BENCH = STANDARD_CELLS + ("cmp",)
@@ -59,7 +61,8 @@ def build(ip_dir, block, pdk_root=None, log=print, layout=False, run=True):
 
     layout: for a twin that can be laid out (LAID_OUT), also lay it out and
     extract the circuit from the layout.  run: False writes such a twin
-    without running it (not the line driver, which is sized by running it).
+    without running it (not the line driver or the integrator, which are
+    sized by running them).
 
     Returns the twin's record (also written beside it as JSON).
     """

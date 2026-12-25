@@ -45,22 +45,54 @@ symbols and odd, each a little more than two symbols after its symbol's
 strobe.  The inverters, gates, flip-flops and buffers are the PDK's standard
 cells; a comparator and a keeper are cells of their own.
 
+Trim.  A comparator's transistors are small, and what they differ by is an
+offset of tens of millivolts.  Each comparator has four NMOS that are
+capacitors on the two nodes under its second stage's outputs while a bit is
+low and next to none while it is high, two on each side, their effects as
+4 and 2 on one and 5 and 1 on the other: thirteen thresholds a step apart,
+six either way from the code that has every bit high.  At that code nothing
+is switched in and a comparator without error has no offset, whatever its
+memory cells are: a comparator that needs no trim carries none.  The
+bits are kept beside the comparator, in a cell of six transistors each, as a
+static memory keeps one, and are written from four data lines by a line of
+the comparator's own.  A capacitor's other plate is on the supply only
+through its bit's cell, and does less than one tied there would (a tenth
+less, the longest): the benches of a comparator alone hold its bits by
+cells too, as the block does.  What finds a comparator's code is not built:
+a calibration is given nothing between the inputs and tries the codes in
+the order of their thresholds until the verdict changes (calibrate()), and
+that is done here for comparators whose transistors' errors are drawn from
+the PDK's mismatch models.  The capacitors are a ratio of capacitances where
+the offset is a voltage, so what a code takes off changes with the supply
+and the temperature: drift() says by how much.  A comparator with the second
+pair has half the gain in its first stage, so the same capacitor moves its
+threshold more than twice as far: its trim's transistors are smaller, and
+its steps are still the larger.
+
 Three benches on ngspice with the PDK's library: a comparator alone; the
 decision path of a lane, from the line to the bits (Lane); and the decision
 circuit on differences given by sources so that the two earlier symbols'
 comparators give opposite verdicts (selection()).  In a lane they seldom
-do, and a lane's run does not put the selection to the test.
+do, and a lane's run does not put the selection to the test.  A comparator
+alone is run with tolerances a hundred times tighter than ngspice's own, and
+again with looser ones where ngspice gives up on those (TOLERANCES): the
+circuits from the layouts, their transistors' errors drawn, mostly need the
+second.  The other two benches are of thousands of nodes from a layout, and
+are solved with KLU where ngspice has it (ngspice.batch(large=True)).
 
 Layout (build(layout=True); rows.py and row_layout.py).  A comparator is one
 cell of transistor strips in a standard cells' row, and every net in it is
 drawn in the cell by hand: its two sides by the same lines, each the image
 of the other about the input pair, so that what an extractor finds on a
 first-stage output, on the node above it and on the second stage's output is
-the same on both sides.  A router is left the inputs, the clock, the
-enables, the two wires and the reference.  The comparators on one pair of
+the same on both sides (the trim's transistors, two at each end, differ in
+their gates' lengths and in nothing else that is drawn).  A router is left the
+inputs, the clock, the enables, the two wires, the reference and the trim's
+bits; the bits' cells it wires whole.  The comparators on one pair of
 integrators stand over one another, their inputs in a column; the two
 columns face each other, with the keepers and the standard cells between
-them; one comparator of each kind is also laid out alone.  The same
+them and each comparator's bits at its outer end; one comparator of each
+kind is also laid out alone.  The same
 measurements are made on the circuits extracted from the layouts as on the
 twin.  The README says what was measured.
 """
@@ -69,6 +101,7 @@ import json
 import math
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -105,6 +138,28 @@ FINGERS = dict(t=4)
 # What keeps a set's two wires between verdicts: two weak inverters, weak by their length (the
 # narrowest transistor drawn is 0.3 um).
 KEEP = dict(w_p=0.3e-6, w_n=0.3e-6, l_p=0.26e-6, l_n=0.52e-6)
+# The trim of a comparator's offset: NMOS that are capacitors on the two nodes under the second
+# stage's outputs (xa, xb) while their source and drain are low, and next to none while they are
+# high.  Four, each switched by a bit, two on each side.  What one does goes with its gate's
+# length, and the lengths are chosen for effects as 5 and 1 on one side and 4 and 2 on the other:
+# the sixteen codes then give thirteen thresholds a step apart, six either way from the code that
+# has every bit high.  That one, at which nothing is switched in, is where a comparator without
+# error has no offset, and it is there whatever the memory cells are: a comparator that needs no
+# trim carries none of its capacitance but what the transistors are when they are none.  (With one more on each side that was always a capacitor the codes could all be
+# used, sixteen thresholds: but then the code of no offset has capacitors on both sides, each
+# held by a memory cell, and where it is moves with the cell.)  Bit k high: no capacitor.
+TRIM_W = 0.3e-6
+TRIM = (("b", 0.86e-6), ("a", 0.68e-6), ("a", 0.36e-6), ("b", 0.21e-6))        # bit 3 ... bit 0: side, gate length
+# The comparator with the second pair has smaller ones: its first stage has half the gain, and what
+# is on its second stage counts nearly two and a half times.  Its offset is larger too, and so
+# are its trim's steps.
+TRIM_Q = (("b", 0.58e-6), ("a", 0.47e-6), ("a", 0.27e-6), ("b", 0.17e-6))
+TRIM_BITS = len(TRIM)
+TRIM_ZERO = (1 << TRIM_BITS) - 1      # the code at which the twin's comparator has no offset of its own: every bit high
+# A bit of that code is kept as a static memory keeps one: two inverters, each the other's input,
+# whose PMOS are weak by their length, and an NMOS from each side to a data line and its opposite.
+BIT = dict(w_n=0.3e-6, w_p=0.3e-6, l_p=0.26e-6)
+NOT = "sg13g2_inv_1"          # gives a data line's opposite to the bits
 NOR2B = "sg13g2_nor2b_1"
 SEL = "sg13g2_inv_2"          # gives a set's bit, each way, to the other set's comparators
 TIE_LOW = "sg13g2_tielo"
@@ -128,14 +183,16 @@ area_under = getattr(np, "trapezoid", None) or np.trapz
 def comparator(sub, offset=False, size=None):
     """One comparator as a subckt of the PDK's transistors.
 
-    Ports: p n ckb en enb q qn vdd vss, and rp rn before vdd with `offset`.
-    It decides while ckb is low, and has its verdict from then until it has
-    been emptied again.  While en is high and enb low the verdict goes onto
-    q and qn, which it otherwise leaves alone: q high and qn low when p is
-    above n (with `offset`: above n by more than V(rn) - V(rp)).  Nothing
-    in it keeps them: what does is outside (keeper())."""
+    Ports: p n ckb en enb q qn, the trim's bits t3 ... t0, vdd vss, and rp rn
+    before vdd with `offset`.  It decides while ckb is low, and has its
+    verdict from then until it has been emptied again.  While en is high and
+    enb low the verdict goes onto q and qn, which it otherwise leaves alone:
+    q high and qn low when p is above n (with `offset`: above n by more than
+    V(rn) - V(rp)).  Nothing in it keeps them: what does is outside
+    (keeper()).  The bits move its threshold (TRIM): they are static."""
     z = dict(SIZE, **(size or {}))
-    lines = [".subckt %s p n ckb en enb q qn %svdd vss" % (sub, "rp rn " if offset else "")]
+    bits = " ".join("t%d" % k for k in range(TRIM_BITS - 1, -1, -1))
+    lines = [".subckt %s p n ckb en enb q qn %s %svdd vss" % (sub, bits, "rp rn " if offset else "")]
 
     def mos(name, kind, d, g, s_, w, l=0.13e-6):
         # as wide as its fingers in the cells' rows are drawn
@@ -166,6 +223,9 @@ def comparator(sub, offset=False, size=None):
     mos("12", "p", "ob", "ck", "vdd", z["w_pre"])
     mos("13", "p", "xa", "ck", "vdd", z["w_mid"])
     mos("14", "p", "xb", "ck", "vdd", z["w_mid"])
+    lines.append("* the trim: each a capacitor on xa or xb while its bit is low")
+    for k, (side, l) in zip(range(TRIM_BITS - 1, -1, -1), TRIM_Q if offset else TRIM):
+        mos("v%d" % k, "n", "t%d" % k, "x" + side, "t%d" % k, TRIM_W, l)
     lines.append("* each fallen output as a rising signal, and that as a falling one again")
     for side in "ab":
         mos("b%sp" % side, "p", "s" + side, "o" + side, "vdd", z["w_buf_p"])
@@ -199,6 +259,22 @@ def keeper(sub):
     return "\n".join(lines)
 
 
+def bit_cell(sub):
+    """A bit of a comparator's trim.  Ports: d dn w q vdd vss.  While w is
+    high q takes d, which has to have its opposite on dn; it keeps it after.
+    q is the side a strong transistor holds low: what a comparator's nodes
+    put on it through the trim's capacitor is gone at once."""
+    b = BIT
+    lines = [".subckt %s d dn w q vdd vss" % sub]
+    for a, o in (("q", "qn"), ("qn", "q")):
+        lines.append("xb%sp %s %s vdd vdd sg13_lv_pmos w=%.6g l=%.6g ng=1 m=1" % (a, a, o, b["w_p"], b["l_p"]))
+        lines.append("xb%sn %s %s vss vss sg13_lv_nmos w=%.6g l=%.6g ng=1 m=1" % (a, a, o, b["w_n"], 0.13e-6))
+    lines.append("xbd d w q vss sg13_lv_nmos w=%.6g l=%.6g ng=1 m=1" % (b["w_n"], 0.13e-6))
+    lines.append("xbe dn w qn vss sg13_lv_nmos w=%.6g l=%.6g ng=1 m=1" % (b["w_n"], 0.13e-6))
+    lines.append(".ends")
+    return "\n".join(lines)
+
+
 def decision(sub, design, pins, vref):
     """(SPICE text of the lane's decision circuit, {standard cell: how many},
     how many comparators): two sets of comparators and the selection.
@@ -207,9 +283,21 @@ def decision(sub, design, pins, vref):
     hck hckb (the two phases of a clock at half the symbol rate: the even
     symbols' comparators decide from the rise of hck, the odd ones' from the
     rise of hckb), be bo (the even and the odd symbols' bits), ue uo (their
-    tags: not to be trusted), vdd vss."""
+    tags: not to be trusted), the trim (td3 ... td0: a code's bits, and for
+    each comparator a line, w and its name, that makes it take that code while
+    it is high), vdd vss."""
     ctx = design.contexts
     c = sc.Cells(pins)
+    words = []
+    for k in range(TRIM_BITS):
+        c.add("tn%d" % k, NOT, A="td%d" % k, Y="tn%d" % k)
+
+    def trimmed(inst):
+        """The bits of one comparator's trim: (its nets, in a comparator's order; the cells that keep them)."""
+        words.append("w" + inst)
+        nets = ["t%s_%d" % (inst, k) for k in range(TRIM_BITS - 1, -1, -1)]
+        return " ".join(nets), ["xm%s_%d td%d tn%d w%s t%s_%d vdd vss %s_m" % (inst, k, k, k, inst, inst, k, sub)
+                                for k in range(TRIM_BITS - 1, -1, -1)]
     body = ["* the reference of the comparators that tag a decision: not a circuit yet",
             "vq rq vss %.6g" % vref]
     c.add("bufa", CLOCK, A="hck", X="ca")
@@ -236,10 +324,12 @@ def decision(sub, design, pins, vref):
             else:
                 en, enb = "hi", "lo"                # without a history there is one, always let on
             head = "%s %s %s %s %s" % (p, n, ckb, en, enb)
-            body += ["xk%s%d %s c%s c%sn vdd vss %s_c" % (par, k, head, par, par, sub),
-                     # trusted unless the difference is between minus and plus the reference
-                     "xl%s%d %s l%s l%sn rq vss vdd vss %s_q" % (par, k, head, par, par, sub),
-                     "xh%s%d %s h%s h%sn vss rq vdd vss %s_q" % (par, k, head, par, par, sub)]
+            # trusted unless the difference is between minus and plus the reference
+            for kind, wires, rest in (("k", "c", "vdd vss %s_c" % sub), ("l", "l", "rq vss vdd vss %s_q" % sub),
+                                      ("h", "h", "vss rq vdd vss %s_q" % sub)):
+                inst = "%s%s%d" % (kind, par, k)
+                nets, cells_ = trimmed(inst)
+                body += ["x%s %s %s%s %s%sn %s %s" % (inst, head, wires, par, wires, par, nets, rest)] + cells_
             count += 3
         body += ["x%sk%s %s%s %s%sn vdd vss %s_k" % (kind, par, kind, par, kind, par, sub) for kind in "clh"]
         c.add("t" + par, NOR2B, A="h" + par, B_N="l" + par, Y="t" + par)
@@ -248,15 +338,16 @@ def decision(sub, design, pins, vref):
             c.add("d" + take[i], cell, A=ffck if i == 0 else take[i - 1], X=take[i])
         c.add("fb" + par, sc.FF, CLK=take[0] if take else ffck, D="c" + par, RESET_B="hi", Q="b" + par)
         c.add("fu" + par, sc.FF, CLK=take[-1] if take else ffck, D="t" + par, RESET_B="hi", Q="u" + par)
-    ports = ["d%d%d" % (k, a) for k in ctx for a in (0, 1)] + ["hck", "hckb", "be", "bo", "ue", "uo", "vdd", "vss"]
+    ports = (["d%d%d" % (k, a) for k in ctx for a in (0, 1)] + ["hck", "hckb", "be", "bo", "ue", "uo"]
+             + ["td%d" % k for k in range(TRIM_BITS - 1, -1, -1)] + words + ["vdd", "vss"])
     text = ".subckt %s %s\n%s\n%s\n.ends" % (sub, " ".join(ports), "\n".join(body), "\n".join(c.lines))
     return text, dict(c.count), count
 
 
 def netlist(sub, design, pins, vref, note="", size=None):
     """The twin as a SPICE file: a comparator (<sub>_c), an offset comparator
-    (<sub>_q), what keeps a set's wires (<sub>_k) and the lane's decision
-    circuit (<sub>)."""
+    (<sub>_q), what keeps a set's wires (<sub>_k), a bit of a comparator's
+    trim (<sub>_m) and the lane's decision circuit (<sub>)."""
     dec, count, comparators = decision(sub, design, pins, vref)
     head = [
         "* %s -- the comparators of a lane and the selection among them, IHP SG13G2" % sub,
@@ -267,10 +358,11 @@ def netlist(sub, design, pins, vref, note="", size=None):
         "* Transistors by the PDK's device wrappers, logic as %s cells: simulate it with" % sc.LIBRARY,
         "* the PDK's library and the cells' netlists (%s.spice of the PDK)." % sc.LIBRARY,
         "* Not yet circuits: the reference of the offset comparators is an ideal source,",
-        "* and the two clock phases come from outside.",
+        "* the two clock phases come from outside, and so does each comparator's trim:",
+        "* what finds a comparator's code and writes it is not built.",
     ]
     return "\n".join(head + [comparator(sub + "_c", False, size), comparator(sub + "_q", True, size),
-                             keeper(sub + "_k"), dec, ""]), count, comparators
+                             keeper(sub + "_k"), bit_cell(sub + "_m"), dec, ""]), count, comparators
 
 
 # ---- the layout ------------------------------------------------------------
@@ -292,6 +384,10 @@ def layout_cell(name, size=None, reference=None):
     and all of that again the other way round.  After it, at the right end:
     the two inverters after each output of the second stage, and what puts
     the verdict on the set's two wires.
+
+    Beyond all that, at each end of the comparator proper, the trim's
+    transistors of that side, two of them: their gates on the node under
+    the second stage's output, each one's bit a pin.
 
     Every net in it is drawn here: Metal2 on the columns and gates, Metal3
     along the cell.  What hangs on one side of the comparator is drawn by
@@ -352,7 +448,16 @@ def layout_cell(name, size=None, reference=None):
     pair = [(1, "da", "tl", "p"), (1, "tl", "db", "n")]
     if reference:
         pair += [(1, "da", "tl", reference[0]), (1, "tl", "db", reference[1])]
-    groups = side("a") + [dict(g(p=pair, wp=w["w_in"]), name="pair")] + [rows.mirror(x) for x in reversed(side("b"))] + [
+    nm = lambda v: int(round(v * 1e9 / rows.GRID)) * rows.GRID
+
+    def trim(s):
+        """The trim's transistors of one side, each a piece of diffusion of its own under one gate,
+        its bit on both columns."""
+        return [dict(g(n=[(1, "t%d" % k, "t%d" % k, "x" + s)], wn=nm(TRIM_W), ln=nm(l)), name="trim%d" % k)
+                for k, (sd, l) in zip(range(TRIM_BITS - 1, -1, -1), TRIM_Q if reference else TRIM) if sd == s]
+
+    groups = trim("a") + side("a") + [dict(g(p=pair, wp=w["w_in"]), name="pair")] + [
+        rows.mirror(x) for x in reversed(side("b"))] + trim("b") + [
         inverter("oa", "sa", "w_buf", "bufa"), inverter("sa", "na", "w_inv", "inva"),
         inverter("ob", "sb", "w_buf", "bufb"), inverter("sb", "nb", "w_inv", "invb"),
         dict(g(p=[(2, "vp", "qn", "na"), (2, "vp", "vdd", "enb"), (2, "vp", "q", "nb")], wp=w["w_set_p"]), name="outp"),
@@ -391,6 +496,10 @@ def layout_cell(name, size=None, reference=None):
         # the pair's columns of this side
         mine = [h.column(D, x, tracks=(6, 7) if reference else None) for x in h.cols(D, "p", "pair")]
         h.trunk(X, 1, [mid] + under)
+        # the trim's gates of this side, beyond what restores the second stage: on the node's strip
+        # there, by a track nothing else has on either side
+        tg = [h.gate(X, pd, tracks=(6,)) for pd in h.pads(X) if str(pd["group"]).startswith("trim")]
+        at["trim" + s] = (mid, tg)
         h.trunk(O, 2, [out] + low)
         h.trunk(O, 7, [pre, out])
         h.trunk(D, 2, [on, empty])
@@ -401,6 +510,15 @@ def layout_cell(name, size=None, reference=None):
         at["bg" + s] = h.gate(O, h.pads(O, "buf" + s)[0], at=h.rails("buf" + s)[0])
         at["n" + s] = h.column("n" + s, both("n" + s, "inv" + s)[0], tracks=(2, 7))
         at["ig" + s] = h.gate("s" + s, h.pads("s" + s, "inv" + s)[0], at=h.rails("inv" + s)[0])
+    # the trim: each side's gates to its node, the two as long as each other; each bit a pin over
+    # its transistor's two columns
+    reach = max(max(abs(x - mid) for x in tg) for mid, tg in (at["trima"], at["trimb"]))
+    for s_, sign in (("a", -1), ("b", 1)):
+        mid, tg = at["trim" + s_]
+        # the shorter one goes on the other way, toward the pair, by what it is short
+        h.trunk("x" + s_, 6, [mid] + tg, to=[mid - sign * (reach - max(abs(x - mid) for x in tg))])
+    for k in range(TRIM_BITS):
+        h.trunk("t%d" % k, 1, [h.column("t%d" % k, x) for x in h.cols("t%d" % k)], pin="t%d" % k)
     # each output of the second stage: across to the other side's gates and on to its own inverter's;
     # the two are drawn as long as each other, the shorter one going on past its first end
     ends = dict(a=[at["oa"], at["ga"], at["bga"]], b=[at["gb"], at["ob"], at["bgb"]])
@@ -456,27 +574,44 @@ def layout_keeper(name):
     return h.done()
 
 
+def layout_bit(name):
+    """A bit of a comparator's trim as a cell: the two inverters in the
+    middle, each the other's input, an NMOS to a data line at each end.  The
+    router wires it: its two inner nets have a pin on each column and gate."""
+    b = BIT
+    nm = lambda v: int(round(v * 1e9 / rows.GRID)) * rows.GRID
+    lp = nm(b["l_p"])
+    return rows.strip(name, [dict(gates=["w", "qn", "q", "w"], kinds=["n", "pn", "pn", "n"],
+                                  p=[None, "q", "vdd", "qn", None], n=["d", "q", "vss", "qn", "dn"],
+                                  wp=nm(b["w_p"]), wn=nm(b["w_n"]), lp=[rows.L_MIN, lp, lp, rows.L_MIN])])
+
+
 def _instances(sub, design, pins, vref, size=None):
     """The decision circuit's instances, from its own netlist: ([(instance,
     kind, {port: net})] of the comparators, kind "c", "l" (the reference on
     the first gate of the second pair) or "h"; [(instance, {port: net})] of
-    the keepers; [(instance, cell, {pin: net})] of the standard cells)."""
-    comps, keeps, cells_ = [], [], []
+    the keepers; [(instance, cell, {pin: net})] of the standard cells;
+    [(instance, {port: net})] of the trims' bits)."""
+    comps, keeps, cells_, bits = [], [], [], []
+    port = ("p", "n", "ckb", "en", "enb", "q", "qn") + tuple("t%d" % k for k in range(TRIM_BITS - 1, -1, -1))
     for line in decision(sub, design, pins, vref)[0].splitlines():
         t = line.split()
         if not t or not t[0].startswith("x"):
             continue
         inst, nodes, cell = t[0][1:], t[1:-1], t[-1]
         if cell == sub + "_c":
-            comps.append((inst, "c", dict(zip(("p", "n", "ckb", "en", "enb", "q", "qn"), nodes))))
+            comps.append((inst, "c", dict(zip(port, nodes))))
         elif cell == sub + "_q":
-            b = dict(zip(("p", "n", "ckb", "en", "enb", "q", "qn", "rp", "rn"), nodes))
+            b = dict(zip(port + ("rp", "rn"), nodes))
             comps.append((inst, "l" if b["rn"] == "vss" else "h", b))
         elif cell == sub + "_k":
             keeps.append((inst, dict(zip(("q", "qn"), nodes))))
+        elif cell == sub + "_m":
+            # its other side is a net of its own
+            bits.append((inst, dict(zip(("d", "dn", "w", "q"), nodes), qn="n" + inst)))
         else:
             cells_.append((inst, cell, {p: n for p, n in zip(pins[cell], nodes) if p not in ("VDD", "VSS")}))
-    return comps, keeps, cells_
+    return comps, keeps, cells_, bits
 
 
 LAYOPT_LAYER = {"Metal1": "met1", "Metal2": "met2", "Metal3": "met3", "Metal4": "met4", "Metal5": "met5"}
@@ -484,28 +619,33 @@ LAYOPT_LAYER = {"Metal1": "met1", "Metal2": "met2", "Metal3": "met3", "Metal4": 
 
 def layout_one(twins_dir, sub, offset=False, size=None, pdk_root=None):
     """Lay one comparator out alone as <sub>, with its inputs, its clock, its
-    enables, its two wires and (with `offset`, the kind whose second gate
-    has the reference) its reference as ports: the circuit extracted from it
-    has the ports of the twin's comparator, and its nets inside the twin's
-    names.  Returns the layout's record."""
+    enables, its two wires, its trim's bits and (with `offset`, the kind
+    whose second gate has the reference) its reference as ports: the circuit
+    extracted from it has the ports of the twin's comparator, and its nets
+    inside the twin's names.  Returns the layout's record."""
     one = layout_cell(sub + "1", size, ("vss", "rn") if offset else None)
     own = {}
     for pin, net in one.net.items():
         own.setdefault(net, []).append(("x", pin))
-    ports = "p n ckb en enb q qn %svdd vss" % ("rn " if offset else "")
-    wrap = comparator(sub, offset, size) + "\n.subckt top %s\nxq p n ckb en enb q qn %svdd vss %s\n.ends\n" % (
-        ports, "vss rn " if offset else "", sub)
+    bits = ["t%d" % k for k in range(TRIM_BITS - 1, -1, -1)]
+    ports = "p n ckb en enb q qn %s %svdd vss" % (" ".join(bits), "rn " if offset else "")
+    wrap = comparator(sub, offset, size) + "\n.subckt top %s\nxq p n ckb en enb q qn %s %svdd vss %s\n.ends\n" % (
+        ports, " ".join(bits), "vss rn " if offset else "", sub)
     edge = {"p": ("left", 1260), "n": ("left", 2100), "ckb": ("left", 2940), "en": ("right", 420),
             "enb": ("right", 1260), "q": ("right", 2100), "qn": ("right", 2940)}
     if offset:
         edge["rn"] = ("left", 420)
+    # the bits come in from below, each under its own pin
+    for b in bits:
+        x0, x1 = one.pins[b][0][1:4:2]
+        edge[b] = ("bottom", (x0 + x1) // 2)
     # the nets no port is on, where the cell has them
     at = (row_layout.MARGIN_X, row_layout.MARGIN_Y)
     labels = {net: (LAYOPT_LAYER[m[0]], at[0] + m[1], at[1] + m[2]) for net, m in one.marks.items() if net not in own}
     return row_layout.build(
         twins_dir, sub, [one], [[("x", one.name)]], own, edge, wrap, pdk_root, lambda *a: None,
         title="One %scomparator" % ("offset " if offset else ""), labels=labels,
-        circuit_ports=["p", "n", "ckb", "en", "enb", "q", "qn"] + (["rp", "rn"] if offset else []) + ["vdd", "vss"],
+        circuit_ports=["p", "n", "ckb", "en", "enb", "q", "qn"] + bits + (["rp", "rn"] if offset else []) + ["vdd", "vss"],
         picture=(2400, 600))
 
 
@@ -531,13 +671,15 @@ def layout_(twins_dir, sub, design, pins, vref, pdk_root=None, log=print, size=N
     cell = {k: layout_cell("%s_c%s" % (sub, k), size, r) for k, r in ref.items()}
     flip = {k: rows.mirror_x(c, c.name + "m") for k, c in cell.items()} if two else {}
     keep = layout_keeper(sub + "_ck")
-    comps, keeps, others = _instances(sub, design, pins, vref, size)
+    bit = layout_bit(sub + "_cm")
+    comps, keeps, others, bits = _instances(sub, design, pins, vref, size)
     widths = row_layout.standard_widths(pdk_root)
     nets = {}
     row_of = {"le": 0, "he": 1, "ke": 2, "ko": 3, "ho": 4, "lo": 5}
     wide = max(c.width for c in cell.values())
     # what stands between a row's comparators: the keeper of their wires, then the standard cells on them
     between = [[] for _ in range(6)]
+    ports = {}
     for inst, bind in keeps:                       # "cke": the bits' wires of the even set
         between[row_of[{"c": "k"}.get(inst[0], inst[0]) + inst[2]]].append((inst, keep.name))
         for pin, net in bind.items():
@@ -550,6 +692,8 @@ def layout_(twins_dir, sub, design, pins, vref, pdk_root=None, log=print, size=N
             return row_of["he" if inst[2] == "a" else "ho"]      # ca, later, clocks the even set's flip-flops
         if inst.startswith("tie"):
             return row_of["he" if inst == "tie" else "ho"]
+        if inst.startswith("tn"):
+            return row_of["le" if int(inst[2:]) < TRIM_BITS // 2 else "lo"]      # a data line's opposite, for the bits
         if inst[0] == "s":
             return row_of["k" + inst[1]]           # a set's bit for the other set: on the bits' wires
         par = inst[-1]
@@ -565,6 +709,13 @@ def layout_(twins_dir, sub, design, pins, vref, pdk_root=None, log=print, size=N
             nets.setdefault(net, []).append((inst, pin))
     gap = max(sum((keep.width if c == keep.name else widths[c]) for _, c in row) for row in between) // rows.SITE
     plan = [[] for _ in range(6)]
+    # a comparator's bits stand at its outer end, in a column of their own
+    mine = {}
+    for inst, bind in bits:
+        mine.setdefault(inst[1:].rsplit("_", 1)[0], []).append((inst, bit.name))
+        for pin, net in bit.net.items():
+            nets.setdefault(bind[net], []).append((inst, pin))
+    left = TRIM_BITS * bit.width
     for inst, kind, bind in comps:
         k, r = int(inst[2:]), row_of[inst[:2]]
         mirrored = two and k == ctx[-1]
@@ -572,31 +723,33 @@ def layout_(twins_dir, sub, design, pins, vref, pdk_root=None, log=print, size=N
         if not mirrored:
             # every row as wide as its widest comparator: the narrower one's room is at its outer end
             used = sum((keep.width if n == keep.name else widths[n]) for _, n in between[r]) // rows.SITE
-            plan[r] = [(wide - c.width) // rows.SITE, (inst, c.name)] + between[r] + [gap - used] + plan[r]
+            plan[r] = mine[inst] + [(wide - c.width) // rows.SITE, (inst, c.name)] + between[r] + [gap - used] + plan[r]
         else:
-            plan[r] = plan[r] + [(inst, c.name)]
+            plan[r] = plan[r] + [(inst, c.name), (wide - c.width) // rows.SITE] + mine[inst]
         b = dict(bind, rq="rq")
         for pin, net in c.net.items():
             nets.setdefault(b[net], []).append((inst, pin))
-    ports = {}
+        ports["w" + inst] = ("right" if mirrored else "left", r * rows.H + rows.H // 2)
     for i, k in enumerate(ctx):                    # an integrator's outputs come in under its column's inputs
         c = flip["l"] if (two and k == ctx[-1]) else cell["l"]
-        x_cell = (wide + gap * rows.SITE) if (two and k == ctx[-1]) else 0
+        x_cell = left + ((wide + gap * rows.SITE) if (two and k == ctx[-1]) else 0)
         for a, pin in ((0, "p"), (1, "n")):
             x0, x1 = c.pins[pin][0][1:4:2]
             ports["d%d%d" % (k, a)] = ("bottom", x_cell + (x0 + x1) // 2)
-    mid = wide + gap * rows.SITE // 2
+    mid = left + wide + gap * rows.SITE // 2
     for i, name in enumerate(("be", "hckb", "ue")):
         ports[name] = ("bottom", mid + (i - 1) * 4 * rows.ACROSS)
     for i, name in enumerate(("bo", "hck", "uo")):
         ports[name] = ("top", mid + (i - 1) * 4 * rows.ACROSS)
     ports["rq"] = ("left", 3 * rows.H)
+    for k in range(TRIM_BITS):                     # the trim's data lines, between the comparators' and the middle
+        ports["td%d" % k] = ("bottom" if k < TRIM_BITS // 2 else "top", mid - (6 + 4 * (k % 2)) * rows.ACROSS)
     text = netlist(sub, design, pins, vref, size=size)[0]
     out = dict(decision=row_layout.build(
-        twins_dir, sub, list(cell.values()) + list(flip.values()) + [keep], plan, nets, ports, text, pdk_root, log,
+        twins_dir, sub, list(cell.values()) + list(flip.values()) + [keep, bit], plan, nets, ports, text, pdk_root, log,
         title="The comparators of a lane and the selection among them",
         # the supplies' straps come down between the two columns, over the standard cells
-        straps=(2e-3 * (2 * wide + gap * rows.SITE), 1e-3 * (wide + gap * rows.SITE * 3 // 4)),
+        straps=(2e-3 * (2 * (left + wide) + gap * rows.SITE), 1e-3 * (left + wide + gap * rows.SITE * 3 // 4)),
         head=["vq rq vss %.6g" % vref],
         circuit_ports=re.search(r"^\.subckt %s (.*)$" % re.escape(sub), text, re.M).group(1).split(),
         picture=(2400, 1000)))
@@ -619,7 +772,8 @@ def devices(sub, comparators, size=None, contexts=2):
     line = re.compile(r"x(\w+) \S+ \S+ \S+ \S+ sg13_lv_([np])mos w=(\S+) l=(\S+) ng=(\d+) m=(\d+)$")
     for tag, text, many in (("c", comparator("x", False, size), comparators // 3),
                             ("q", comparator("x", True, size), comparators - comparators // 3),
-                            ("k", keeper("x"), comparators // max(1, contexts))):
+                            ("k", keeper("x"), comparators // max(1, contexts)),
+                            ("m", bit_cell("x"), comparators * TRIM_BITS)):
         for row in text.splitlines():
             m = line.match(row)
             if m:
@@ -641,6 +795,100 @@ def cover(sub, comparators, count, pdk_root=None, size=None, contexts=2):
 
 
 # ---------------------------------------------------------------- one comparator
+
+def _ports(sub, text):
+    """The ports of the subckt `sub` of `text`, in its order."""
+    m = re.search(r"^\.subckt %s (.*)$" % re.escape(sub), text, re.M)
+    if not m:
+        raise ValueError("no subckt %s in the circuit" % sub)
+    return m.group(1).split()
+
+
+TRIM_WRITE = 0.25e-9          # s: how long a run begins with the comparators taking their code
+
+
+def _bits(code, vdd, period=None, codes=None):
+    """What holds the trim's bits of a comparator that is run alone (_alone()
+    puts its bits on m3 ... m0): a memory cell for each, as in the block, its
+    data line a source at `code` and the opposite line another.  The cells' line is high as the run begins, so the bits are
+    there from its first instant, and low after TRIM_WRITE (or 0.4 of
+    `period`).  codes: codes[k] over cycle k of `period` instead; the data
+    lines move just after a cycle begins and the cells' line is high from
+    then to 0.4 of the cycle, while the comparator is being emptied.
+
+    A source in a cell's place would be a capacitor's other plate tied to the
+    supply, and the trim would do more than it does."""
+    lines = [bit_cell("trimbit")]
+
+    def line(node, source):
+        # through a little resistance, as the clock's source is: straight onto the cells' transistors a
+        # source has ngspice give up on the time step with a comparator extracted from its layout
+        return ["v%s %s_ 0 %s" % (node, node, source), "r%s %s_ %s %g" % (node, node, node, CTL_R)]
+
+    for k in range(TRIM_BITS):
+        # the data line and its opposite (in the block an inverter's): two sources
+        for name, high in (("t", vdd), ("tn", 0.0)):
+            if codes is None:
+                lines += line("%s%d" % (name, k), "%.6g" % (high if code >> k & 1 else vdd - high))
+            else:
+                lines += line("%s%d" % (name, k), _steps([high if c >> k & 1 else vdd - high for c in codes], period,
+                                                         0.02 * period, 0.02 * period))
+        lines.append("xm%d t%d tn%d tw m%d vdd 0 trimbit" % (k, k, k, k))
+    edge = 10e-12
+    if codes is None:
+        end = TRIM_WRITE if period is None else 0.4 * period
+        lines += line("tw", "pwl(0 %.6g %s %.6g %s 0)" % (vdd, ngspice.at(end), vdd, ngspice.at(end + edge)))
+    else:
+        pts = ["0 %.6g" % vdd]
+        for k in range(len(codes)):
+            if k:
+                pts.append("%s 0 %s %.6g" % (ngspice.at((k + 0.05) * period), ngspice.at((k + 0.05) * period + edge), vdd))
+            pts.append("%s %.6g %s 0" % (ngspice.at((k + 0.4) * period), vdd, ngspice.at((k + 0.4) * period + edge)))
+        lines += line("tw", "pwl(%s)" % " ".join(pts))
+    return lines
+
+
+def _alone(text, extra=""):
+    """The line that puts the comparator `cmp` of `text` into a deck as xc:
+    each port on the node of its name, but a bit of its trim on what its
+    memory cell keeps (m3 ... m0: _bits()); always let onto its two wires.
+    A circuit without the trim's bits has none to connect."""
+    nodes = {"en": "vdd", "enb": "0", "vss": "0"}
+    nodes.update(("t%d" % k, "m%d" % k) for k in range(TRIM_BITS))
+    return "xc %s cmp%s" % (" ".join(nodes.get(p, p) for p in _ports("cmp", text)), extra)
+
+
+def _decide(sub, text, vdd, code=None):
+    """The lines that put the decision circuit `sub` of `text` into a deck
+    as xdec, each port on the node of its name, and give its comparators
+    their trim as a run begins: the data lines at `code` (TRIM_ZERO if not
+    given) and every comparator's own line high for the first TRIM_WRITE; or
+    with a pair of codes, the first for the plain comparators and the second,
+    in a second TRIM_WRITE, for those with the second pair.  A circuit
+    without a trim has neither."""
+    code = TRIM_ZERO if code is None else code
+    first, second = code if isinstance(code, (tuple, list)) else (code, code)
+    t1, t2, edge = TRIM_WRITE, 2.0 * TRIM_WRITE, 20e-12
+    at = ngspice.at
+    nodes, lines, words = [], [], set()
+    for p in _ports(sub, text):
+        if re.match(r"td\d+$", p):
+            a, b = [vdd if c >> int(p[2:]) & 1 else 0.0 for c in (first, second)]
+            lines.append("v%s %s 0 %.6g" % (p, p, a) if a == b else
+                         "v%s %s 0 pwl(0 %.6g %s %.6g %s %.6g)" % (p, p, a, at(t1 - edge), a, at(t1), b))
+        elif re.match(r"w[a-z]+\d+$", p):
+            # a plain comparator's line is wk..., an offset comparator's wl... or wh...
+            p = "twk" if p[1] == "k" or first == second else "twq"
+            words.add(p)
+        nodes.append("0" if p == "vss" else p)
+    if "twk" in words:
+        end = t1 - 2.0 * edge if "twq" in words else t1
+        lines.append("vtwk twk 0 pwl(0 %.6g %s %.6g %s 0)" % (vdd, at(end), vdd, at(end + edge)))
+    if "twq" in words:
+        lines.append("vtwq twq 0 pwl(0 0 %s 0 %s %.6g %s %.6g %s 0)" % (at(t1 + edge), at(t1 + 2.0 * edge), vdd, at(t2), vdd,
+                                                                      at(t2 + edge)))
+    return lines + ["xdec %s %s" % (" ".join(nodes), sub)]
+
 
 def _one(offset, size=None, layout=None):
     """The subckt `cmp` a comparator is run alone as: the twin's, or with
@@ -665,8 +913,19 @@ def _steps(values, period, edge, at=0.0):
     return "pwl(" + " ".join(pts) + ")"
 
 
+# ngspice's tolerances for a comparator on its own, the ones tried first first: its own are reltol 1e-3,
+# abstol 1e-12, vntol 1e-6 and chgtol 1e-14.
+TOLERANCES = ("reltol=1e-5 abstol=1e-14 vntol=1e-8 chgtol=1e-17",
+              "reltol=1e-5 abstol=1e-13 vntol=1e-7 chgtol=1e-17",
+              "reltol=1e-4 abstol=1e-13 vntol=1e-7 chgtol=1e-16")
+# How many runs of a comparator on its own have been made, and how many of them not with the first of
+# those: alone() says of its own.
+_RUNS = dict(made=0, looser=0)
+_RUNS_LOCK = threading.Lock()
+
+
 def simulate_one(design, twins_dir, diffs, offset=False, vref=0.0, level=None, corner="typical", period=None,
-                 pdk_root=None, size=None, seed=None, extra_c=0.0, layout=None):
+                 pdk_root=None, size=None, seed=None, extra_c=0.0, layout=None, trim=None, codes=None):
     """One comparator on its own: its inputs held `diffs[k]` apart about
     `level` over cycle k, its clock falling in the middle of the cycle and
     low for half of it.  Returns dict(q: the verdict of each cycle, delay:
@@ -675,21 +934,30 @@ def simulate_one(design, twins_dir, diffs, offset=False, vref=0.0, level=None, c
 
     period: seconds of a cycle (default two symbols: a set's).  seed: draw
     the transistors' errors from the PDK's mismatch models.  extra_c: farads
-    added on each first-stage output.
+    added on each first-stage output.  trim: its code (TRIM_ZERO if not
+    given); codes: a code for each cycle instead.  The bits are held by
+    memory cells, as in the block (_bits()); a run whose cells do not have
+    the code when a decision begins is a ValueError.  corner: one of
+    CORNERS, or (the PDK's library section, the supply as a multiple of the
+    design's, the temperature in C).
 
     The simulator's tolerances are a hundred times tighter than its own:
     a difference of a millivolt is to be told, and with the looser ones
     ngspice now and then gives up on the time step where a comparator
-    begins to be emptied."""
+    begins to be emptied.  A run it gives up on with those is made again
+    with the next of TOLERANCES (a circuit from a layout, its transistors'
+    errors drawn and its bits in memory cells, stops in its first
+    picoseconds with the tightest); "tolerance" in the result is which was
+    used."""
     s = design.spec
-    lib, vf, temp = CORNERS[corner]
+    lib, vf, temp = CORNERS[corner] if isinstance(corner, str) else corner
     vdd = vf * s.vdd
     period = 2.0 * design.ui if period is None else period
     level = baseline(design) if level is None else level
     edge = design.tick
     n = len(diffs)
-    deck = [".options reltol=1e-5 abstol=1e-14 vntol=1e-8 chgtol=1e-17",
-            _one(offset, size, layout), keeper("keep"), "vdd vdd 0 %.6g" % vdd,
+    text = _one(offset, size, layout)
+    deck = [text, keeper("keep"), "vdd vdd 0 %.6g" % vdd,
             # the inputs move a tenth of a cycle in, while the comparator is being emptied
             "vp p 0 " + _steps([level + d / 2.0 for d in diffs], period, 0.04 * period, 0.1 * period),
             "vn n 0 " + _steps([level - d / 2.0 for d in diffs], period, 0.04 * period, 0.1 * period),
@@ -697,19 +965,38 @@ def simulate_one(design, twins_dir, diffs, offset=False, vref=0.0, level=None, c
                                   for t, v in (((k + 0.5) * period, 0.0), ((k + 1.0) * period, vdd))], vdd, edge),
             "rck c0 ckb %g" % CTL_R, "vrp rp 0 0", "vrn rn 0 %.6g" % vref,
             # alone it is always the one selected; its two wires have their keeper and a load each
-            "xc p n ckb vdd 0 q qn %svdd 0 cmp" % ("rp rn " if offset else ""), "xk q qn vdd 0 keep",
+            _alone(text), "xk q qn vdd 0 keep",
             "cq q 0 %.6g" % sc.OUT_LOAD, "cqn qn 0 %.6g" % sc.OUT_LOAD]
+    deck += _bits(TRIM_ZERO if trim is None else trim, vdd, period, codes)
     if extra_c:
         deck += ["cxa xc.da 0 %.6g" % extra_c, "cxb xc.db 0 %.6g" % extra_c]
-    sig = ["v(q)", "i(vdd)", "v(xc.da)", "v(xc.db)"]
-    got = ngspice.batch("\n".join(deck),
-                        "tran %.6g %.6g\nwrdata w.txt %s\n" % (period / 2000.0, (n + 0.5) * period, " ".join(sig)),
-                        os.path.join(twins_dir, "ngspice-osdi"), pdk_root,
-                        corner=lib + ("_mismatch" if seed is not None else ""), temp=temp, seed=seed, save=sig)["w"]
+    trimmed_ = "t0" in _ports("cmp", text)
+    sig = ["v(q)", "i(vdd)", "v(xc.da)", "v(xc.db)"] + (["v(m%d)" % k for k in range(TRIM_BITS)] if trimmed_ else [])
+    for used, tolerance in enumerate(TOLERANCES):
+        try:
+            got = ngspice.batch("\n".join([".options " + tolerance] + deck),
+                                "tran %.6g %.6g\nwrdata w.txt %s\n" % (period / 2000.0, (n + 0.5) * period, " ".join(sig)),
+                                os.path.join(twins_dir, "ngspice-osdi"), pdk_root,
+                                corner=lib + ("_mismatch" if seed is not None else ""), temp=temp, seed=seed,
+                                save=sig)["w"]
+            break
+        except ValueError as e:
+            if "Timestep too small" not in str(e) or used == len(TOLERANCES) - 1:
+                raise
+    with _RUNS_LOCK:
+        _RUNS["made"] += 1
+        _RUNS["looser"] += int(used > 0)
     t, q, ivdd, da, db = got[:, 0], got[:, 1], got[:, 3], got[:, 5], got[:, 7]
-    out = dict(q=[], delay=[], gain=[], t_first=[])
+    out = dict(q=[], delay=[], gain=[], t_first=[], tolerance=used)
     for k in range(n):
         t0 = k * period + period / 2.0 + edge / 2.0           # the clock is half way down
+        # the memory cells have the code as the decision begins
+        want = (TRIM_ZERO if trim is None else trim) if codes is None else codes[k]
+        for b in (range(TRIM_BITS) if trimmed_ else ()):
+            has = float(np.interp(t0 - 0.02 * period, t, got[:, 9 + 2 * b]))
+            if abs(has - (vdd if want >> b & 1 else 0.0)) > 0.25 * vdd:
+                raise ValueError("a bit of the trim was not written: bit %d at %.2f V for code %d in cycle %d"
+                                 % (b, has, want, k))
         # A verdict is read just before the next decision begins: the run
         # goes on that long after the last.
         t1 = (k + 1) * period + period / 2.0
@@ -740,7 +1027,7 @@ def baseline(design):
     return -0.01
 
 
-def resolution(design, twins_dir, corner="typical", period=None, pdk_root=None, size=None, layout=None):
+def resolution(design, twins_dir, corner="typical", period=None, pdk_root=None, size=None, layout=None, trim=None):
     """The least difference, of those tried, that the comparator decides
     right whichever verdict it gave before, with all larger ones: volts, or
     None if it decides none of them right.  Also its delay for the largest."""
@@ -749,7 +1036,8 @@ def resolution(design, twins_dir, corner="typical", period=None, pdk_root=None, 
     for d in tried:
         # either sign after either verdict
         seq += [d, -d, -d, d, d]
-    got = simulate_one(design, twins_dir, seq, corner=corner, period=period, pdk_root=pdk_root, size=size, layout=layout)
+    got = simulate_one(design, twins_dir, seq, corner=corner, period=period, pdk_root=pdk_root, size=size, layout=layout,
+                       trim=trim)
     least = None
     for i, d in enumerate(tried):
         part = range(5 * i + 1, 5 * i + 5)                 # the first of a level follows another level
@@ -763,7 +1051,7 @@ def resolution(design, twins_dir, corner="typical", period=None, pdk_root=None, 
 
 
 def threshold(design, twins_dir, vref, level=None, corner="typical", pdk_root=None, size=None, seed=None,
-              offset=True, span=None, steps=33, layout=None, fall=False):
+              offset=True, span=None, steps=33, layout=None, fall=False, trim=None):
     """The difference at which a comparator's verdict changes, found by
     stepping the difference up over the cycles of one run (down, with
     `fall`): volts (the middle of the step it changed in), or None if it did
@@ -774,7 +1062,7 @@ def threshold(design, twins_dir, vref, level=None, corner="typical", pdk_root=No
     if fall:
         diffs.reverse()
     got = simulate_one(design, twins_dir, diffs, offset=offset, vref=vref, level=level, corner=corner,
-                       pdk_root=pdk_root, size=size, layout=layout, seed=seed)
+                       pdk_root=pdk_root, size=size, layout=layout, seed=seed, trim=trim)
     # The last difference it called as it called the first ones: the first cycle's verdict is of
     # wires that had not been written yet, and is left out.
     same = [k for k in range(1, steps) if got["q"][k] == int(fall)]
@@ -783,7 +1071,8 @@ def threshold(design, twins_dir, vref, level=None, corner="typical", pdk_root=No
     return 0.5 * (diffs[same[-1]] + diffs[same[-1] + 1])
 
 
-def memory(design, twins_dir, offset=False, pdk_root=None, size=None, layout=None, span=0.03, steps=61):
+def memory(design, twins_dir, offset=False, pdk_root=None, size=None, layout=None, span=0.03, steps=61, trim=None,
+           seed=None, corner="typical"):
     """What a comparator with no error in its transistors does about no
     difference (an offset comparator: with its reference at none): (where
     its threshold is, in the middle between the one found going up and the
@@ -792,8 +1081,10 @@ def memory(design, twins_dir, offset=False, pdk_root=None, size=None, layout=Non
     verdict before leaves behind: a difference smaller than that is decided
     too late to change the set's wires, and they keep what they had.
     (None, None) if a threshold was not found in the span."""
-    up, down = [threshold(design, twins_dir, 0.0, pdk_root=pdk_root, size=size, offset=offset, span=span, steps=steps,
-                          layout=layout, fall=f) for f in (False, True)]
+    with ThreadPoolExecutor(2) as pool:
+        up, down = pool.map(lambda f: threshold(design, twins_dir, 0.0, pdk_root=pdk_root, size=size, offset=offset,
+                                                span=span, steps=steps, layout=layout, fall=f, trim=trim, seed=seed,
+                                                corner=corner), (False, True))
     if up is None or down is None:
         return None, None
     # to a tenth of the step the two were found to
@@ -805,13 +1096,14 @@ def middle(design, twins_dir, vref, **kw):
     `vref`: (the middle between the one found with the difference going up
     and the one found with it coming down, half of what the two are apart);
     (None, None) if either was not found.  kw: as threshold() takes."""
-    up, down = [threshold(design, twins_dir, vref, fall=f, **kw) for f in (False, True)]
+    with ThreadPoolExecutor(2) as pool:
+        up, down = pool.map(lambda f: threshold(design, twins_dir, vref, fall=f, **kw), (False, True))
     if up is None or down is None:
         return None, None
     return 0.5 * (up + down), 0.5 * (up - down)
 
 
-def reference(design, twins_dir, pdk_root=None, size=None, log=print, layout=None):
+def reference(design, twins_dir, pdk_root=None, size=None, log=print, layout=None, trim=None):
     """The reference voltage that puts the offset comparators' threshold at
     the block's (v_q): found by simulation, as the two pairs of a comparator
     do not weigh a millivolt alike once they are a few tens apart.
@@ -824,7 +1116,7 @@ def reference(design, twins_dir, pdk_root=None, size=None, log=print, layout=Non
     the two are apart); the last two None if a threshold was not found."""
     want = design.blocks["qor"]["v_q"]
     vref = want
-    kw = dict(pdk_root=pdk_root, size=size, layout=layout, steps=41)
+    kw = dict(pdk_root=pdk_root, size=size, layout=layout, steps=41, trim=trim)
     for _ in range(3):
         got, half = middle(design, twins_dir, vref, **kw)
         if got is None or got <= 0:
@@ -841,15 +1133,16 @@ def input_capacitance(design, twins_dir, pdk_root=None, size=None, layout=None):
     integrator's output."""
     s = design.spec
     f = 1e9
-    deck = [_one(False, size, layout), "vdd vdd 0 %.6g" % s.vdd, "vck ckb 0 %.6g" % s.vdd,
+    text = _one(False, size, layout)
+    deck = [text, "vdd vdd 0 %.6g" % s.vdd, "vck ckb 0 %.6g" % s.vdd,
             "vp p 0 dc %.6g ac 1" % baseline(design), "vn n 0 %.6g" % baseline(design),
-            "xc p n ckb vdd 0 q qn vdd 0 cmp"]
+            _alone(text)] + _bits(TRIM_ZERO, s.vdd)
     got = ngspice.batch("\n".join(deck), "ac lin 1 %g %g\nwrdata ac.txt i(vp)\n" % (f, f),
                         os.path.join(twins_dir, "ngspice-osdi"), pdk_root)["ac"]
     return float(abs(got[0, 2]) / (2.0 * math.pi * f))
 
 
-def noise_estimate(design, twins_dir, pdk_root=None, size=None, layout=None):
+def noise_estimate(design, twins_dir, pdk_root=None, size=None, layout=None, trim=None):
     """What a comparator's own noise is at its input, worked out from its
     first stage; not a noise simulation (ngspice has none for a circuit that
     never rests).
@@ -863,8 +1156,8 @@ def noise_estimate(design, twins_dir, pdk_root=None, size=None, layout=None):
     outputs rise with a known capacitance added."""
     diffs = [0.02, -0.02, 0.02, -0.02]
     add = 2e-15
-    a = simulate_one(design, twins_dir, diffs, pdk_root=pdk_root, size=size, layout=layout)
-    b = simulate_one(design, twins_dir, diffs, pdk_root=pdk_root, size=size, layout=layout, extra_c=add)
+    a = simulate_one(design, twins_dir, diffs, pdk_root=pdk_root, size=size, layout=layout, trim=trim)
+    b = simulate_one(design, twins_dir, diffs, pdk_root=pdk_root, size=size, layout=layout, extra_c=add, trim=trim)
     t1, t2 = float(np.nanmean(a["t_first"][1:])), float(np.nanmean(b["t_first"][1:]))
     gain = float(np.nanmean(a["gain"][1:]))
     if not (t2 > t1 > 0 and gain > 0):
@@ -878,15 +1171,18 @@ def noise_estimate(design, twins_dir, pdk_root=None, size=None, layout=None):
                 total=math.sqrt(gather + empty), model=design.spec.cmp_noise)
 
 
-def offsets(design, twins_dir, draws=DRAWS, pdk_root=None, size=None, layout=None):
+def offsets(design, twins_dir, draws=DRAWS, pdk_root=None, size=None, layout=None, trim=None, offset=False):
     """The spread of the comparator's offset over `draws` comparators whose
     transistors each have an error from the PDK's mismatch models: dict(mean,
     sigma, worst, draws, lost: draws whose threshold was not within half of
-    OFFSET_SPAN of nothing)."""
+    the span of nothing).  offset: of the comparator with the second pair,
+    its reference at none; it is looked for half as far again."""
+    span = OFFSET_SPAN * (1.5 if offset else 1.0)
+
     def one(seed):
         try:
-            return threshold(design, twins_dir, 0.0, pdk_root=pdk_root, size=size, layout=layout, seed=seed, offset=False,
-                             span=OFFSET_SPAN, steps=int(round(OFFSET_SPAN / 2.5e-3)) + 1)
+            return threshold(design, twins_dir, 0.0, pdk_root=pdk_root, size=size, layout=layout, seed=seed, offset=offset,
+                             span=span, steps=int(round(span / 2.5e-3)) + 1, trim=trim)
         except ValueError:
             return None
 
@@ -896,7 +1192,171 @@ def offsets(design, twins_dir, draws=DRAWS, pdk_root=None, size=None, layout=Non
     if len(v) < 8:
         raise ValueError("the offsets were not found (%d of %d draws gave one)" % (len(v), draws))
     return dict(mean=float(v.mean()), sigma=float(v.std(ddof=1)), worst=float(np.max(np.abs(v))),
-                draws=int(len(v)), lost=int(draws - len(v)))
+                draws=int(len(v)), lost=int(draws - len(v)), each=[None if x is None else float(x) for x in got])
+
+
+# ---------------------------------------------------------------- the trim
+
+def trim_table(design, twins_dir, offset=False, pdk_root=None, size=None, layout=None, corner="typical"):
+    """A comparator's threshold at each code of its trim, its transistors
+    without error: [volts, or None where it was not found], each the middle
+    of the thresholds going up and coming down."""
+    def one(code):
+        try:
+            return memory(design, twins_dir, offset, pdk_root, size, layout, span=0.2, steps=161, trim=code,
+                          corner=corner)[0]
+        except ValueError:
+            return None
+
+    with ThreadPoolExecutor(max(1, sc.jobs())) as pool:
+        return list(pool.map(one, range(1 << TRIM_BITS)))
+
+
+# About what one of the trim's transistors moves the threshold by while it is a capacitor, its bit
+# held by a memory cell: volts, by its gate's length (m).  Fitted to the twin's tables; the last
+# factor is what the cell's resistance takes off, more of a longer one.
+TRIM_ON = lambda l: (0.01125 + 73.9e3 * (l - 0.22e-6)) * (1.0 - 0.155e6 * (l - 0.2e-6))
+TRIM_ON_Q = lambda l: (0.0181 + 174.8e3 * (l - 0.18e-6)) * (1.0 - 0.17e6 * (l - 0.12e-6))
+TRIM_SAME = 0.3               # codes whose thresholds are nearer than this much of the trim's step are one step
+
+
+def trim_nominal(offset=False):
+    """About the threshold each code gives, from its transistors' gate
+    lengths: [volts].  For the order to try the codes in where no table has
+    been measured (trim_order() takes it as it takes a table).  offset: of
+    the comparator with the second pair."""
+    trim, on = (TRIM_Q, TRIM_ON_Q) if offset else (TRIM, TRIM_ON)
+    sign = lambda side: 1.0 if side == "b" else -1.0        # a capacitor on xb raises the threshold
+    # a transistor is a capacitor while its bit is low
+    return [sum(sign(side) * on(l) for k, (side, l) in zip(range(TRIM_BITS - 1, -1, -1), trim) if not code >> k & 1)
+            for code in range(1 << TRIM_BITS)]
+
+
+def trim_load(code, offset=False):
+    """Metres of gate that are capacitors at a code: what it costs."""
+    return sum(l for k, (_, l) in zip(range(TRIM_BITS - 1, -1, -1), TRIM_Q if offset else TRIM) if not code >> k & 1)
+
+
+def trim_order(table, offset=False):
+    """The codes to try, in the order of the thresholds they give, lowest
+    first.  Sixteen codes give thirteen steps: of codes whose thresholds are
+    within TRIM_SAME of a step of each other, the one with least switched in
+    is kept."""
+    found = sorted((v, k) for k, v in enumerate(table) if v is not None)
+    if len(found) < 2:
+        return [k for _, k in found]
+    same = TRIM_SAME * (found[-1][0] - found[0][0]) / 12.0
+    out = []
+    for v, k in found:
+        if out and v - out[-1][0] < same:
+            if trim_load(k, offset) < trim_load(out[-1][1], offset):
+                out[-1] = (out[-1][0], k)
+        else:
+            out.append((v, k))
+    return [k for _, k in out]
+
+
+def trim_zero(table, offset=False):
+    """The code, of those to try, whose threshold is nearest none."""
+    order = trim_order(table, offset)
+    if not order:
+        raise ValueError("no code of the trim gave a threshold")
+    return min(order, key=lambda k: abs(table[k]))
+
+
+def calibrate(design, twins_dir, order, offset=False, seed=None, pdk_root=None, size=None, layout=None,
+              corner="typical"):
+    """What a calibration does: with nothing between a comparator's inputs
+    (and an offset comparator's reference at none) the codes are tried in the
+    order of the thresholds they give, each for two decisions, up and then
+    down again.  On the way up the verdict changes at the first code whose
+    threshold is past what the comparator has of its own by more than what a
+    verdict leaves behind; on the way down it changes back at the first one
+    as far under it.  A code between those two is within that of the
+    comparator's offset, and is the one returned; where there is none, the
+    code at which the verdict changed on the way up.  None if it never
+    changes: the offset is beyond the trim's range."""
+    up = [c for c in order for _ in range(2)]
+    codes = up + up[::-1]
+    got = simulate_one(design, twins_dir, [0.0] * len(codes), offset=offset, vref=0.0, corner=corner, pdk_root=pdk_root,
+                       size=size, seed=seed, layout=layout, codes=codes)
+    n = len(order)
+    rising = got["q"][1:2 * n:2]            # the second decision at each code, on the way up
+    falling = got["q"][2 * n + 1::2][::-1]  # and on the way down, in the order of the codes
+    changed = [k for k in range(1, n) if rising[k] != rising[0]]
+    if not changed:
+        return None
+    first = changed[0]
+    back = [k for k in range(first) if falling[k] == rising[0]]
+    last = back[-1] if back else first - 1
+    return order[(first + last + 1) // 2] if first - last >= 2 else order[first]
+
+
+TRIM_SPAN = 0.06              # V: the differences a calibrated comparator's offset is looked for over, about none
+# The conditions a calibration made at the typical ones is tried at afterwards: (the PDK's library
+# section, the supply as a multiple, C).  The first two are the same transistors hotter and on less.
+AFTER = {"hot": ("mos_tt", 1.0, 125.0), "low": ("mos_tt", 0.9, 27.0), "slow": CORNERS["slow"], "fast": CORNERS["fast"]}
+DRIFT_DRAWS = 8               # the comparators, of those drawn, that are tried there: the ones with most to trim
+
+
+def trimmed(design, twins_dir, table, draws=DRAWS, pdk_root=None, size=None, layout=None, offset=False):
+    """The offsets of `draws` comparators, their transistors' errors drawn as
+    for offsets(), after each has been calibrated: dict(mean, sigma, worst,
+    draws: those calibrated, lost: those whose offset was beyond the trim's
+    range or was not found afterwards, each, codes).  table: the trim's, of
+    that kind of comparator (offset: the one with the second pair)."""
+    order = trim_order(table, offset)
+    span = TRIM_SPAN * (1.5 if offset else 1.0)
+
+    def one(seed):
+        try:
+            code = calibrate(design, twins_dir, order, offset=offset, seed=seed, pdk_root=pdk_root, size=size,
+                             layout=layout)
+            if code is None:
+                return None, None
+            return code, threshold(design, twins_dir, 0.0, pdk_root=pdk_root, size=size, layout=layout, seed=seed,
+                                   offset=offset, span=span, steps=int(round(span / 1.25e-3)) + 1, trim=code)
+        except ValueError:
+            return None, None
+
+    with ThreadPoolExecutor(max(1, sc.jobs())) as pool:
+        got = list(pool.map(one, range(1001, 1001 + draws)))
+    v = np.array([x for _, x in got if x is not None])
+    if len(v) < 8:
+        raise ValueError("the calibrated offsets were not found (%d of %d draws gave one)" % (len(v), draws))
+    return dict(mean=float(v.mean()), sigma=float(v.std(ddof=1)), worst=float(np.max(np.abs(v))), draws=int(len(v)),
+                lost=int(draws - len(v)), each=[None if x is None else float(x) for _, x in got],
+                codes=[c for c, _ in got])
+
+
+def drift(design, twins_dir, raw, after, pdk_root=None, size=None, layout=None):
+    """What a calibration made at the typical conditions leaves when the
+    conditions change (AFTER): for the DRIFT_DRAWS comparators with the
+    largest offsets before it (`raw`: offsets()'s result, `after`:
+    trimmed()'s), each one's threshold with the code it was given, the middle
+    of going up and coming down: {condition: dict(sigma: rms about none,
+    worst, each)}, and "trimmed_by": the offsets those comparators had."""
+    both = [(abs(r), k) for k, (r, a) in enumerate(zip(raw["each"], after["each"])) if r is not None and a is not None]
+    chosen_ = [k for _, k in sorted(both, reverse=True)[:DRIFT_DRAWS]]
+    jobs = [(k, name) for k in chosen_ for name in AFTER]
+
+    def one(job):
+        k, name = job
+        try:
+            return memory(design, twins_dir, False, pdk_root, size, layout, span=0.16, steps=65, trim=after["codes"][k],
+                          seed=1001 + k, corner=AFTER[name])[0]
+        except ValueError:
+            return None
+
+    with ThreadPoolExecutor(max(1, sc.jobs())) as pool:
+        got = dict(zip(jobs, pool.map(one, jobs)))
+    out = dict(trimmed_by=[float(raw["each"][k]) for k in chosen_])
+    for name in AFTER:
+        each = [got[(k, name)] for k in chosen_]
+        v = np.array([x for x in each if x is not None])
+        out[name] = dict(each=each, sigma=float(np.sqrt(np.mean(v ** 2))) if len(v) else None,
+                         worst=float(np.max(np.abs(v))) if len(v) else None)
+    return out
 
 
 # ---------------------------------------------------------------- the lane
@@ -916,7 +1376,7 @@ class Lane:
     lock.  The alignment loops, the generators of the expected waveforms and
     the timing generator are not in it: what they would give is given."""
 
-    def __init__(self, design, ip_dir, name, bits=BITS, driver=None, c_load=0.0, pdk_root=None):
+    def __init__(self, design, ip_dir, name, bits=BITS, driver=None, c_load=0.0, pdk_root=None, integrators="twin"):
         self.design, self.s = design, design.spec
         self.ip_dir, self.name, self.pdk_root = ip_dir, name, pdk_root
         s, d = self.s, design
@@ -936,9 +1396,21 @@ class Lane:
                              % ip_dir)
         with open(rec) as f:
             self.dint = json.load(f)
-        # The comparators' inputs are part of what an integrator integrates on.
-        self.c_int = max(dint_sg13g2.C_MIN, self.dint["size"]["c_int"] - c_load)
+        # The comparators' inputs are part of what an integrator integrates on: its capacitor is
+        # the smaller by them.  A twin sized on its layout was drawn for some already.
+        size = self.dint["size"]
+        total = dint_sg13g2.passives(size)["cint"][2] + (size.get("load") or 0.0)
+        self.c_int = max(dint_sg13g2.C_MIN, total - c_load)
         self.c_load = c_load
+        # The integrators as extracted from their layout: that has the capacitor it was drawn with.
+        self.integrators, self.dint_deck = "twin", None
+        if integrators == "layout":
+            lay = self.dint.get("layout")
+            if not lay:
+                raise ValueError("the integrator's twin has no layout (pgrin twin %s dint --layout)" % ip_dir)
+            with open(os.path.join(ip_dir, "twins", lay["file"])) as f:
+                self.dint_deck = f.read()
+            self.integrators, self.c_int = "layout", dint_sg13g2.passives(size)["cint"][2]
 
     def window(self, n):
         return self.t0 + n * self.design.ui + self.lock + self.late
@@ -976,8 +1448,9 @@ class Lane:
         events = [(f * 1e-15, value(f * 1e-15 + 1e-15)) for f in sorted(fs) if f > 0]
         return _ramps(events, value(1e-15), d.t_ctl)
 
-    def deck(self, sub, twin_text, at, vdd=None):
-        """The deck's lines.  `at`: the strobe, seconds after the integrators stop."""
+    def deck(self, sub, twin_text, at, vdd=None, trim=None):
+        """The deck's lines.  `at`: the strobe, seconds after the integrators
+        stop.  trim: the code every comparator takes."""
         s, d = self.s, self.design
         vdd = s.vdd if vdd is None else vdd
         bits, n_sym = self.bits, len(self.bits)
@@ -1001,8 +1474,11 @@ class Lane:
             en += [(w0 + s.reset_ticks * d.tick, s.vdd), (w0 + (s.ticks - s.hold_ticks) * d.tick, 0.0)]
         out += ["vrst rst0 0 " + _ramps(rst, 0.0, d.t_ctl), "rrst rst0 rst %g" % CTL_R,
                 "ven en0 0 " + _ramps(en, 0.0, d.t_ctl), "ren en0 en %g" % CTL_R]
-        size = dict(self.dint["size"], c_int=self.c_int)
-        out.append(dint_sg13g2.netlist("dint", size, dialect="ngspice"))
+        if self.dint_deck:
+            out.append(dint_sg13g2.circuit("dint", self.dint["size"], self.dint_deck))
+        else:
+            out.append(dint_sg13g2.netlist("dint", dict(self.dint["size"], c_int=self.c_int, load=None),
+                                           dialect="ngspice"))
         nodes = []
         for k in d.contexts:
             for a in (0, 1):
@@ -1016,12 +1492,11 @@ class Lane:
         v0 = 0.0 if ev[0][1] > 0 else vdd
         out += ["vhck hck0 0 " + _ramps(ev, v0, d.tick), "rhck hck0 hck %g" % CTL_R,
                 "vhckb hckb0 0 " + _ramps([(t, vdd - v) for t, v in ev], vdd - v0, d.tick),
-                "rhckb hckb0 hckb %g" % CTL_R,
-                "xdec %s hck hckb be bo ue uo vdd 0 %s" % (" ".join(nodes), sub)]
+                "rhckb hckb0 hckb %g" % CTL_R] + _decide(sub, twin_text, vdd, trim)
         out += ["c%s %s 0 %.6g" % (x, x, sc.OUT_LOAD) for x in ("be", "bo", "ue", "uo")]
         return out
 
-    def run(self, sub, twin_text, at, twins_dir, corner="typical", q_v=None):
+    def run(self, sub, twin_text, at, twins_dir, corner="typical", q_v=None, trim=None):
         """Simulate; returns dict(wrong: bits decided wrong, counted,
         margin: the least and the median difference at the comparators,
         tagged and expected: decisions tagged and those whose difference is
@@ -1035,10 +1510,10 @@ class Lane:
         nodes = ["d%d%d" % (k, a) for k in d.contexts for a in (0, 1)]
         sig = ["v(be)", "v(bo)", "v(ue)", "v(uo)", "i(vdd)", "v(xdec.cb)"] + ["v(%s)" % x for x in nodes]
         t_end = self.strobe(n_sym - 1, at) + 4.0 * d.ui
-        got = ngspice.batch("\n".join(self.deck(sub, twin_text, at, vdd)),
+        got = ngspice.batch("\n".join(self.deck(sub, twin_text, at, vdd, trim)),
                             "tran %.6g %.6g\nwrdata w.txt %s\n" % (d.ui / 500.0, t_end, " ".join(sig)),
                             os.path.join(twins_dir, "ngspice-osdi"), self.pdk_root, corner=lib, temp=temp,
-                            save=sig)["w"]
+                            save=sig, large=True)["w"]
         t = got[:, 0]
         col = {name: got[:, 2 * i + 1] for i, name in enumerate(sig)}
         q_v = design_vq(d) if q_v is None else q_v
@@ -1117,7 +1592,7 @@ def select_pattern(design, symbols=SELECT_BITS):
 
 
 def selection(design, twins_dir, sub, text, corner="typical", pdk_root=None, rate=None, symbols=SELECT_BITS,
-              inside=True):
+              inside=True, trim=None):
     """The decision circuit `sub` of `text` on differences given by ideal
     sources (select_pattern()), so that what it selects by is put to the
     test: in a lane the two contexts' comparators rarely disagree.
@@ -1158,14 +1633,15 @@ def selection(design, twins_dir, sub, text, corner="typical", pdk_root=None, rat
     ev = [(strobe(n), vdd if n % 2 == 0 else 0.0) for n in range(-3, symbols + 4)]
     nodes = ["d%d%d" % (k, a) for k in d.contexts for a in (0, 1)]
     deck += ["vhck hck0 0 " + _ramps(ev, 0.0, d.tick), "rhck hck0 hck %g" % CTL_R,
-             "vhckb hckb0 0 " + _ramps([(t, vdd - v) for t, v in ev], vdd, d.tick), "rhckb hckb0 hckb %g" % CTL_R,
-             "xdec %s hck hckb be bo ue uo vdd 0 %s" % (" ".join(nodes), sub)]
+             "vhckb hckb0 0 " + _ramps([(t, vdd - v) for t, v in ev], vdd, d.tick), "rhckb hckb0 hckb %g" % CTL_R]
+    deck += _decide(sub, text, vdd, trim)
     deck += ["c%s %s 0 %.6g" % (x, x, sc.OUT_LOAD) for x in ("be", "bo", "ue", "uo")]
     inner = (["ca", "cb", "ce", "cen", "co", "con"] + (["se", "sen", "so", "son"] if two else [])) if inside else []
     sig = ["v(be)", "v(bo)", "v(ue)", "v(uo)", "i(vdd)"] + ["v(xdec.%s)" % x for x in inner]
     t_end = strobe(symbols - 1) + 4.0 * ui
     got = ngspice.batch("\n".join(deck), "tran %.6g %.6g\nwrdata w.txt %s\n" % (ui / 500.0, t_end, " ".join(sig)),
-                        os.path.join(twins_dir, "ngspice-osdi"), pdk_root, corner=lib, temp=temp, save=sig)["w"]
+                        os.path.join(twins_dir, "ngspice-osdi"), pdk_root, corner=lib, temp=temp, save=sig,
+                        large=True)["w"]
     t = got[:, 0]
     col = {name: got[:, 2 * i + 1] for i, name in enumerate(sig)}
     counted = range(SKIP, symbols - 4)
@@ -1251,46 +1727,82 @@ def alone(design, twins_dir, pdk_root=None, log=print, layout=None):
     one's text, True: the offset one's}), to measure in the twin's place."""
     s = design.spec
     meas = dict(v_q=design.blocks["qor"]["v_q"], v_margin=design.report["v_margin_min"])
-    meas["corners"] = {}
-    for corner in CORNERS:
-        meas["corners"][corner] = resolution(design, twins_dir, corner, pdk_root=pdk_root, layout=layout)
-    # A corner that is too slow at the rate: at three quarters of it.
-    slow = meas["corners"]["slow"]
-    if slow["least"] is None or slow["least"] > 0.025:
-        meas["slow_at"] = 0.75 * s.rate
-        meas["slow_there"] = resolution(design, twins_dir, "slow", period=2.0 / meas["slow_at"], pdk_root=pdk_root,
-                                        layout=layout)
-    # the offset comparators' threshold: the middle of where it is going up and coming down
-    vref, thr, half = reference(design, twins_dir, pdk_root, log=log, layout=layout)
-    meas["vref"], meas["threshold"], meas["threshold_half"] = vref, thr, half
-    base = baseline(design)
-    wide = dict(span=_wide(vref), steps=WIDE_STEPS, pdk_root=pdk_root, layout=layout)
-    levels = {"lower": middle(design, twins_dir, vref, level=base - LEVEL_STEP, **wide),
-              "higher": middle(design, twins_dir, vref, level=base + LEVEL_STEP, **wide)}
-    corners = {c: middle(design, twins_dir, vref, corner=c, **wide) for c in ("slow", "fast")}
-    meas["threshold_levels"] = {k: v[0] for k, v in levels.items()}
-    meas["threshold_corners"] = {k: v[0] for k, v in corners.items()}
-    # how far apart the one going up and the one coming down are there: a middle alone does not say
-    meas["threshold_apart"] = {k: (None if v[1] is None else 2.0 * v[1]) for k, v in {**levels, **corners}.items()}
-    # What the comparator does about a difference of nothing, its transistors without error: its own
-    # offset (what a layout's two sides differ by) and what the verdict before leaves behind
-    for key, offset in (("", False), ("_q", True)):
+    with _RUNS_LOCK:
+        before = dict(_RUNS)
+    # the trim first: everything after is measured at the code that leaves a comparator where it is.
+    # The comparator with the second pair has a table of its own: its first stage has half the gain,
+    # and what is on the second stage counts twice.
+    meas["trim"] = {}
+    with ThreadPoolExecutor(2) as pool:
+        tables = list(pool.map(lambda offset: trim_table(design, twins_dir, offset, pdk_root, layout=layout), (False, True)))
+    for (key, offset), table in zip((("", False), ("_q", True)), tables):
+        # the codes to try, in the order of their thresholds: of two that give one threshold, one
+        order = trim_order(table, offset)
+        found = [table[k] for k in order]
+        meas["trim"].update({"table" + key: table, "code" + key: trim_zero(table, offset), "codes" + key: order,
+                             "low" + key: found[0], "high" + key: found[-1],
+                             "step" + key: float(max(b - a for a, b in zip(found, found[1:]))) if len(found) > 1 else None})
+    table, code, code_q = meas["trim"]["table"], meas["trim"]["code"], meas["trim"]["code_q"]
+    kw = dict(pdk_root=pdk_root, layout=layout, trim=code)
+    kq = dict(pdk_root=pdk_root, layout=layout, trim=code_q)
+    # The runs that do not wait for one another are made together.
+    with ThreadPoolExecutor(max(1, sc.jobs())) as pool:
+        corner_ = {c: pool.submit(resolution, design, twins_dir, c, **kw) for c in CORNERS}
+        # the offset comparators' threshold: the middle of where it is going up and coming down
+        ref = pool.submit(reference, design, twins_dir, pdk_root, log=log, layout=layout, trim=code_q)
+        # What the comparator does about a difference of nothing, its transistors without error: its own
+        # offset (what a layout's two sides differ by, and its trim's steps leave) and what the verdict
+        # before leaves behind
+        own = {key: pool.submit(memory, design, twins_dir, offset, **(kq if offset else kw))
+               for key, offset in (("", False), ("_q", True))}
+        c_in = pool.submit(input_capacitance, design, twins_dir, pdk_root, layout=layout)
+        noise_ = pool.submit(noise_estimate, design, twins_dir, **kw)
+        meas["corners"] = {c: f.result() for c, f in corner_.items()}
+        # A corner that is too slow at the rate: at three quarters of it.
+        slow, there = meas["corners"]["slow"], None
+        if slow["least"] is None or slow["least"] > 0.025:
+            meas["slow_at"] = 0.75 * s.rate
+            there = pool.submit(resolution, design, twins_dir, "slow", period=2.0 / meas["slow_at"], **kw)
+        vref, thr, half = ref.result()
+        meas["vref"], meas["threshold"], meas["threshold_half"] = vref, thr, half
+        base = baseline(design)
+        wide = dict(span=_wide(vref), steps=WIDE_STEPS, **kq)
+        levels = {"lower": pool.submit(middle, design, twins_dir, vref, level=base - LEVEL_STEP, **wide),
+                  "higher": pool.submit(middle, design, twins_dir, vref, level=base + LEVEL_STEP, **wide)}
+        corners = {c: pool.submit(middle, design, twins_dir, vref, corner=c, **wide) for c in ("slow", "fast")}
+        levels, corners = {k: f.result() for k, f in levels.items()}, {k: f.result() for k, f in corners.items()}
+        if there is not None:
+            meas["slow_there"] = there.result()
+        meas["threshold_levels"] = {k: v[0] for k, v in levels.items()}
+        meas["threshold_corners"] = {k: v[0] for k, v in corners.items()}
+        # how far apart the one going up and the one coming down are there: a middle alone does not say
+        meas["threshold_apart"] = {k: (None if v[1] is None else 2.0 * v[1]) for k, v in {**levels, **corners}.items()}
+        for key, f in own.items():
+            try:
+                meas["own_offset" + key], meas["memory" + key] = f.result()
+            except ValueError:
+                meas["own_offset" + key], meas["memory" + key] = None, None
+        meas["c_in"] = c_in.result()
         try:
-            meas["own_offset" + key], meas["memory" + key] = memory(design, twins_dir, offset, pdk_root, layout=layout)
-        except ValueError:
-            meas["own_offset" + key], meas["memory" + key] = None, None
-    meas["c_in"] = input_capacitance(design, twins_dir, pdk_root, layout=layout)
+            meas["noise"] = noise_.result()
+        except ValueError as e:
+            meas["noise"] = None
+            log("  no estimate of the noise: %s" % str(e).splitlines()[0])
+    log("  its offset over %d draws of its transistors' errors, as they are and with each calibrated" % DRAWS)
+    for key in ("offset", "trimmed", "offset_q", "trimmed_q"):
+        meas[key] = None
     try:
-        meas["noise"] = noise_estimate(design, twins_dir, pdk_root, layout=layout)
+        meas["offset"] = offsets(design, twins_dir, **kw)
+        meas["trimmed"] = trimmed(design, twins_dir, table, pdk_root=pdk_root, layout=layout)
+        meas["trim"]["drift"] = drift(design, twins_dir, meas["offset"], meas["trimmed"], pdk_root, layout=layout)
+        meas["offset_q"] = offsets(design, twins_dir, offset=True, **kq)
+        meas["trimmed_q"] = trimmed(design, twins_dir, meas["trim"]["table_q"], pdk_root=pdk_root, layout=layout,
+                                    offset=True)
     except ValueError as e:
-        meas["noise"] = None
-        log("  no estimate of the noise: %s" % str(e).splitlines()[0])
-    log("  its offset over %d draws of its transistors' errors" % DRAWS)
-    try:
-        meas["offset"] = offsets(design, twins_dir, pdk_root=pdk_root, layout=layout)
-    except ValueError as e:
-        meas["offset"] = None
         log("  %s" % str(e).splitlines()[0])
+    # how many of these runs ngspice gave up on with the tolerances asked for first
+    with _RUNS_LOCK:
+        meas["runs"] = {k: _RUNS[k] - before[k] for k in _RUNS}
     return meas
 
 
@@ -1305,7 +1817,7 @@ def block_capacitance(design, twins_dir, sub, text, pdk_root=None):
     deck = ['.include "%s"' % sc.library_files(pdk_root)[0], text, "vdd vdd 0 %.6g" % s.vdd,
             "vhck hck 0 %.6g" % s.vdd, "vhckb hckb 0 %.6g" % s.vdd]
     deck += ["v%s %s 0 dc %.6g ac 0" % (x, x, base) for x in nodes]
-    deck.append("xdec %s hck hckb be bo ue uo vdd 0 %s" % (" ".join(nodes), sub))
+    deck += _decide(sub, text, s.vdd)
     ctl = "".join("alter v%s ac=1\nac lin 1 %g %g\nwrdata %s.txt i(v%s)\nalter v%s ac=0\n" % (x, f, f, x, x, x)
                   for x in nodes)
     got = ngspice.batch("\n".join(deck), ctl, os.path.join(twins_dir, "ngspice-osdi"), pdk_root)
@@ -1313,35 +1825,46 @@ def block_capacitance(design, twins_dir, sub, text, pdk_root=None):
 
 
 def lane_runs(design, ip_dir, name, sub, text, with_reference, c_load, comparators, pdk_root=None, log=print,
-              what="twin"):
+              what="twin", trim=None):
     """The lane at every strobe position, and once more with every decision
     tagged: dict, or raises ValueError where the lane cannot be run.
     with_reference(v): the decision circuit's text with the offset
     comparators' reference at v."""
     twins_dir = os.path.join(ip_dir, "twins")
     drv = os.path.join(twins_dir, "%s_drv_%s.json" % (name, PROCESS))
-    lane = Lane(design, ip_dir, name, driver=drv if os.path.isfile(drv) else None, c_load=c_load, pdk_root=pdk_root)
-    log("  the lane: line (%s), four integrators, %d comparators and the selection%s, at %d strobe positions"
-        % ("from the driver's twin" if lane.driver else "from the behavioral driver", comparators,
+    # The integrators from their layout too, where they have one that was drawn for these comparators.
+    from_layout = False
+    dint = os.path.join(twins_dir, "%s_dint_%s.json" % (name, PROCESS))
+    if what != "twin" and os.path.isfile(dint):
+        with open(dint) as f:
+            rec = json.load(f)
+        drawn_for = (rec.get("size") or {}).get("load") or 0.0
+        from_layout = bool(rec.get("layout")) and abs(drawn_for - c_load) <= 0.1 * c_load
+    lane = Lane(design, ip_dir, name, driver=drv if os.path.isfile(drv) else None, c_load=c_load, pdk_root=pdk_root,
+                integrators="layout" if from_layout else "twin")
+    log("  the lane: line (%s), four integrators%s, %d comparators and the selection%s, at %d strobe positions"
+        % ("from the driver's twin" if lane.driver else "from the behavioral driver",
+           " as extracted from their layout" if from_layout else "", comparators,
            "" if what == "twin" else " as extracted from their layout", len(strobes(design))))
     with ThreadPoolExecutor(max(1, sc.jobs())) as pool:
-        runs = list(pool.map(lambda at: _try(lambda: lane.run(sub, text, at, twins_dir), at), strobes(design)))
+        runs = list(pool.map(lambda at: _try(lambda: lane.run(sub, text, at, twins_dir, trim=trim), at), strobes(design)))
     out = dict(runs=runs, driver="twin" if lane.driver else "block", c_int=lane.c_int, c_load=c_load,
-               bits=len(lane.bits), late=lane.late)
+               bits=len(lane.bits), late=lane.late, integrators=lane.integrators)
     # The tags once more, where they have something to say: with the
     # reference well above any difference every decision is tagged.
     ok = sorted((r for r in runs if good(r)), key=lambda r: r["at"])
     if ok:
         mid = ok[len(ok) // 2]
         high = 2.0 * mid["margin_median"]
-        out["all_tagged"] = _try(lambda: lane.run(sub, with_reference(high), mid["at"], twins_dir, q_v=high), mid["at"])
+        out["all_tagged"] = _try(lambda: lane.run(sub, with_reference(high), mid["at"], twins_dir, q_v=high, trim=trim),
+                                 mid["at"])
     return out
 
 
 LOWER = (0.875, 0.75, 0.5)     # the rates the selection's bench is tried at where it is not right at the rate
 
 
-def selection_runs(design, twins_dir, sub, text, pdk_root=None, log=print, what="twin"):
+def selection_runs(design, twins_dir, sub, text, pdk_root=None, log=print, what="twin", trim=None):
     """The selection's bench at the three corners; and where it is not right
     at the rate, at the typical and the slow corner, at lower rates until it
     is: dict(typical, fast, slow, slower: {corner: [its runs at the lower
@@ -1354,7 +1877,7 @@ def selection_runs(design, twins_dir, sub, text, pdk_root=None, log=print, what=
 
     def one(kw):
         try:
-            return selection(design, twins_dir, sub, text, pdk_root=pdk_root, **kw)
+            return selection(design, twins_dir, sub, text, pdk_root=pdk_root, trim=trim, **kw)
         except ValueError as e:
             return dict(kw, failed=str(e).splitlines()[0])
 
@@ -1396,7 +1919,8 @@ def build(ip_dir, name, design, pdk_root=None, log=print, layout=False, run=True
     v_q = design.blocks["qor"]["v_q"]
     # what a layout is of: one made before of anything else is not this twin's
     of = dict(size=SIZE, fingers=FINGERS, keep=KEEP, contexts=len(design.contexts),
-              cells=[CLOCK, SEL, NOR2B] + list(TAKE_LATER))
+              cells=[CLOCK, SEL, NOR2B, NOT] + list(TAKE_LATER),
+              trim=[TRIM_W, [list(t) for t in TRIM + TRIM_Q], BIT])
     before, drawn = {}, None
     if os.path.isfile(os.path.join(twins_dir, sub + ".json")):
         with open(os.path.join(twins_dir, sub + ".json")) as f:
@@ -1423,18 +1947,29 @@ def build(ip_dir, name, design, pdk_root=None, log=print, layout=False, run=True
             f.write(text)
         return text
 
+    partial = os.path.join(twins_dir, sub + ".partial.json")
+
+    def keep():
+        # The runs take hours: what has been measured is written as it comes, for a run that does
+        # not reach its end.  It is not the twin's record, and goes when that is written.
+        with open(partial, "w") as f:
+            json.dump(record, f, indent=1)
+
     if run:
         log("%s: a comparator on its own" % sub)
-        meas = alone(design, twins_dir, pdk_root, log)
+        meas = record["measured"] = alone(design, twins_dir, pdk_root, log)
         text = write(meas["vref"])
         meas["comparators"] = comparators
-        meas["select"] = selection_runs(design, twins_dir, sub, text, pdk_root, log)
+        keep()
+        meas["select"] = selection_runs(design, twins_dir, sub, text, pdk_root, log, trim=(meas["trim"]["code"], meas["trim"]["code_q"]))
+        keep()
         # the lane: every strobe position, with the comparators' inputs taken off the integrators' capacitors;
         # an integrator's output has an input of every comparator of its earlier symbol
         meas["lane"] = None
         try:
             meas["lane"] = lane_runs(design, ip_dir, name, sub, text, lambda v: netlist(sub, design, pins, v)[0],
-                                     (comparators // len(design.contexts)) * meas["c_in"], comparators, pdk_root, log)
+                                     (comparators // len(design.contexts)) * meas["c_in"], comparators, pdk_root, log,
+                                     trim=(meas["trim"]["code"], meas["trim"]["code_q"]))
         except ValueError as e:
             log("  the lane was not run: %s" % str(e).splitlines()[0])
         meas["cover"] = None
@@ -1443,15 +1978,16 @@ def build(ip_dir, name, design, pdk_root=None, log=print, layout=False, run=True
                 meas["cover"] = cover(sub, comparators, count, pdk_root, contexts=len(design.contexts))
             except ValueError as e:
                 log("  the devices were not drawn: %s" % str(e).splitlines()[0])
-        record["measured"] = meas
+        keep()
         if drawn:
             log("%s: a comparator on its own, as extracted from its layout" % sub)
             decks = {}
             for key in ("decision", "c", "q"):
                 with open(os.path.join(twins_dir, drawn[key]["file"])) as f:
                     decks[key] = f.read()
-            got = alone(design, twins_dir, pdk_root, log, layout={False: decks["c"], True: decks["q"]})
+            got = drawn["measured"] = alone(design, twins_dir, pdk_root, log, layout={False: decks["c"], True: decks["q"]})
             got["comparators"] = comparators
+            keep()
 
             def with_reference(v):
                 out, n = re.subn(r"^vq rq vss \S+$", "vq rq vss %.6g" % v, decks["decision"], flags=re.M)
@@ -1460,20 +1996,23 @@ def build(ip_dir, name, design, pdk_root=None, log=print, layout=False, run=True
                 return out
 
             got["select"] = selection_runs(design, twins_dir, drawn["decision"]["subckt"], with_reference(got["vref"]),
-                                           pdk_root, log, what="layout")
+                                           pdk_root, log, what="layout", trim=(got["trim"]["code"], got["trim"]["code_q"]))
+            keep()
             got["lane"] = None
             try:
                 load_ = block_capacitance(design, twins_dir, drawn["decision"]["subckt"], decks["decision"], pdk_root)
                 got["lane"] = lane_runs(design, ip_dir, name, drawn["decision"]["subckt"], with_reference(got["vref"]),
-                                        with_reference, load_, comparators, pdk_root, log, what="layout")
+                                        with_reference, load_, comparators, pdk_root, log, what="layout",
+                                        trim=(got["trim"]["code"], got["trim"]["code_q"]))
             except ValueError as e:
                 log("  the lane was not run: %s" % str(e).splitlines()[0])
-            drawn["measured"] = got
     else:
         write(v_q)
     with open(os.path.join(twins_dir, sub + ".json"), "w") as f:
         json.dump(record, f, indent=1)
         f.write("\n")
+    if os.path.isfile(partial):
+        os.remove(partial)
     return record
 
 
@@ -1504,6 +2043,49 @@ def span(runs, tags=True):
         else:
             cur = None
     return (best[0]["at"] + best[0]["arrive"], best[1]["at"] + best[1]["arrive"]) if best else None
+
+
+def _lane_lines(lane, rate, laid=False):
+    """What the report says of the lane's runs (lane_runs()'s result, or
+    None where it was not run)."""
+    lines = []
+    if lane:
+        runs = lane["runs"]
+        both, bits = span(runs), span(runs, tags=False)
+        ok = [r for r in runs if good(r)]
+        lost = [r for r in runs if "failed" in r]
+        lines.append("  in the lane       line %s, integrators%s with %s capacitors (the comparators' inputs"
+                     % ("from the driver's twin" if lane["driver"] == "twin" else "from the behavioral driver",
+                        " as extracted from their layout," if lane.get("integrators") == "layout" else "' twins",
+                        eng(lane["c_int"], "F")))
+        lines.append("                    %sare %s of each output)" % ("and the wires to them " if laid else "",
+                                                                    eng(lane["c_load"], "F")))
+        if both:
+            r = ok[len(ok) // 2]
+            lines.append("  strobe            every bit and tag right with the comparators' clock from %s to %s"
+                         % (eng(both[0], "s"), eng(both[1], "s")))
+            lines.append("                    after the integrators stop (%d bits a run); the bits alone to %s"
+                         % (r["counted"], eng(bits[1], "s") if bits else "?"))
+            lines.append("  there             least difference at the comparators %s (median %s); %d tagged, %d expected"
+                         % (eng(r["margin"], "V"), eng(r["margin_median"], "V"), r["tagged"], r["expected"]))
+            lines.append("  power             %s for the comparators, selection and clock buffers at %s"
+                         % (eng(r["power"], "W"), eng(rate, "b/s")))
+            every = lane.get("all_tagged")
+            if every and "failed" not in every:
+                lines.append("  tags              with the reference at twice that difference %d of %d decisions are "
+                             "tagged, %d bits wrong" % (every["tagged"], every["counted"], every["wrong"]))
+        elif len(lost) == len(runs):
+            # not a lane that decides wrong: one that was not simulated
+            lines.append("  strobe            not found: none of the %d runs gave a result (%s)"
+                         % (len(runs), lost[0]["failed"]))
+        else:
+            lines.append("  strobe            no position at which every bit and tag is right%s" % (
+                "; the bits alone from %s to %s" % (eng(bits[0], "s"), eng(bits[1], "s")) if bits else ""))
+        if lost and len(lost) < len(runs):
+            lines.append("                    %d of the %d runs gave no result (%s)" % (len(lost), len(runs), lost[0]["failed"]))
+    else:
+        lines.append("  in the lane       not run (that takes the integrator's twin: pgrin twin DIR dint)")
+    return lines
 
 
 def _report(m, record, design, laid=False):
@@ -1555,6 +2137,16 @@ def _report(m, record, design, laid=False):
             none(m["own_offset"]), ", %s with the second pair" % none(m["own_offset_q"]) if both else ""))
         lines.append("  after a verdict   a difference under %s%s does not change it: it is decided too late" % (
             eng(m["memory"], "V"), " (%s with the second pair)" % eng(m["memory_q"], "V") if both else ""))
+    trim = m.get("trim")
+    if trim:
+        tried = lambda key: len(trim["codes" + key]) if trim.get("codes" + key) else len([v for v in trim["table" + key] if v is not None])
+        lines.append("  trim              its codes put its threshold at %d places from %s to %s, no two more than %s"
+                     % (tried(""), eng(trim["low"], "V"), eng(trim["high"], "V"), eng(trim["step"], "V")))
+        lines.append("                    apart; with the second pair at %d from %s to %s, %s apart.  Its bits are"
+                     % (tried("_q"), eng(trim["low_q"], "V"), eng(trim["high_q"], "V"), eng(trim["step_q"], "V")))
+        lines.append("                    held by memory cells.  Measured here at code %d, and with the second pair at"
+                     % trim["code"])
+        lines.append("                    code %d (%d: nothing switched in)" % (trim["code_q"], TRIM_ZERO))
     if m.get("offset"):
         o = m["offset"]
         lines.append("  offset            %s rms over %d comparators drawn from the PDK's mismatch models "
@@ -1562,6 +2154,33 @@ def _report(m, record, design, laid=False):
                                                 eng(o["worst"], "V")))
     else:
         lines.append("  offset            not found")
+    if m.get("trimmed"):
+        o = m["trimmed"]
+        lines.append("  calibrated        %s rms over those %d, each with the code a calibration finds "
+                     "(mean %s, largest %s)%s" % (
+                         eng(o["sigma"], "V"), o["draws"], eng(o["mean"], "V"), eng(o["worst"], "V"),
+                         "" if not o["lost"] else "; %d beyond the trim's range" % o["lost"]))
+        d = (trim or {}).get("drift")
+        if d:
+            by = [abs(x) for x in d["trimmed_by"]]
+            said = lambda k: "none found" if d[k]["sigma"] is None else "%s rms, %s at most" % (
+                eng(d[k]["sigma"], "V"), eng(d[k]["worst"], "V"))
+            lines.append("  and afterwards    the %d trimmed by most (%s to %s), their codes kept: at 125 C %s; on 0.9 of"
+                         % (len(by), eng(min(by), "V"), eng(max(by), "V"), said("hot")))
+            lines.append("                    the supply %s; slow corner %s; fast corner %s"
+                         % (said("low"), said("slow"), said("fast")))
+    if m.get("offset_q"):
+        o, c = m["offset_q"], m.get("trimmed_q")
+        lines.append("  with second pair  %s rms as they are (mean %s, largest %s%s)%s" % (
+            eng(o["sigma"], "V"), eng(o["mean"], "V"), eng(o["worst"], "V"),
+            "" if not o["lost"] else "; %d not found within %s" % (o["lost"], eng(0.75 * OFFSET_SPAN, "V")),
+            "" if not c else "; calibrated %s rms (mean %s, largest %s)%s" % (
+                eng(c["sigma"], "V"), eng(c["mean"], "V"), eng(c["worst"], "V"),
+                "" if not c["lost"] else ", %d beyond the trim's range" % c["lost"])))
+    if (m.get("runs") or {}).get("looser"):
+        lines.append("  its runs          %d of the %d runs of a comparator on its own were made with looser tolerances:"
+                     % (m["runs"]["looser"], m["runs"]["made"]))
+        lines.append("                    ngspice gave up on them with the ones asked for first")
     if m.get("noise"):
         z = m["noise"]
         lines.append("  noise             about %s rms at its input, worked out from the first stage (%s on each "
@@ -1597,35 +2216,7 @@ def _report(m, record, design, laid=False):
         for corner in ("typical", "slow"):
             for r in sel.get("slower", {}).get(corner, []):
                 lines.append("                    %s corner at %s: %s" % (corner, eng(r.get("rate", 0.0), "b/s"), said(r)))
-    lane = m.get("lane")
-    if lane:
-        runs = lane["runs"]
-        both, bits = span(runs), span(runs, tags=False)
-        ok = [r for r in runs if good(r)]
-        lines.append("  in the lane       line %s, integrators' twins with %s capacitors (the comparators' inputs"
-                     % ("from the driver's twin" if lane["driver"] == "twin" else "from the behavioral driver",
-                        eng(lane["c_int"], "F")))
-        lines.append("                    %sare %s of each output)" % ("and the wires to them " if laid else "",
-                                                                    eng(lane["c_load"], "F")))
-        if both:
-            r = ok[len(ok) // 2]
-            lines.append("  strobe            every bit and tag right with the comparators' clock from %s to %s"
-                         % (eng(both[0], "s"), eng(both[1], "s")))
-            lines.append("                    after the integrators stop (%d bits a run); the bits alone to %s"
-                         % (r["counted"], eng(bits[1], "s") if bits else "?"))
-            lines.append("  there             least difference at the comparators %s (median %s); %d tagged, %d expected"
-                         % (eng(r["margin"], "V"), eng(r["margin_median"], "V"), r["tagged"], r["expected"]))
-            lines.append("  power             %s for the comparators, selection and clock buffers at %s"
-                         % (eng(r["power"], "W"), eng(s.rate, "b/s")))
-            every = lane.get("all_tagged")
-            if every and "failed" not in every:
-                lines.append("  tags              with the reference at twice that difference %d of %d decisions are "
-                             "tagged, %d bits wrong" % (every["tagged"], every["counted"], every["wrong"]))
-        else:
-            lines.append("  strobe            no position at which every bit and tag is right%s" % (
-                "; the bits alone from %s to %s" % (eng(bits[0], "s"), eng(bits[1], "s")) if bits else ""))
-    else:
-        lines.append("  in the lane       not run (that takes the integrator's twin: pgrin twin DIR dint)")
+    lines += _lane_lines(m.get("lane"), s.rate, laid)
     return lines
 
 
@@ -1633,8 +2224,9 @@ def summary(record, design):
     """The twin's record as text."""
     m, lay = record["measured"], record.get("layout")
     lines = ["%s" % record["subckt"],
-             "  what it is        %d comparators in two sets that take alternate symbols, 6 keepers of a set's wires;" % (
+             "  what it is        %d comparators in two sets that take alternate symbols, 6 keepers of a set's wires," % (
                  3 * 2 * len(design.contexts)),
+             "                    %d bits of memory for the comparators' trims;" % (3 * 2 * len(design.contexts) * TRIM_BITS),
              "                    %s" % ", ".join("%d %s" % (k, c.replace("sg13g2_", ""))
                                                    for c, k in sorted(record["cells"].items()))]
     if m:

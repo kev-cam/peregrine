@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -117,13 +118,161 @@ class TestTwinNetlist(unittest.TestCase):
         for big, small in (("xa1 b inp ta", "xa2 s tpl ta"), ("xb1 b tpl tb", "xb2 s inp tb")):
             self.assertIn(big + " vdd sg13_lv_pmos w=1e-06 l=1.3e-07 ng=1 m=8", net)
             self.assertIn(small + " vdd sg13_lv_pmos w=1e-06 l=1.3e-07 ng=1 m=1", net)
-        # the two loads are in the same ratio
+        # beside each small device one that does nothing, as every copy of a large one has a neighbour
+        self.assertIn("xa0 ta ta ta vdd sg13_lv_pmos w=1e-06 l=1.3e-07 ng=1 m=1", net)
+        self.assertIn("xb0 tb tb tb vdd sg13_lv_pmos w=1e-06 l=1.3e-07 ng=1 m=1", net)
+        # the two loads are in the same ratio, each so many pieces of the PDK's resistor as a row has room for
         rs = float(re.search(r"^rs s 0 (\S+)$", net, re.M).group(1))
         rb = float(re.search(r"^rb b 0 (\S+)$", net, re.M).group(1))
-        self.assertAlmostEqual(rs / rb, dint_sg13g2.RATIO)
+        self.assertAlmostEqual(rs / rb, dint_sg13g2.RATIO, places=4)
+        self.assertAlmostEqual(rs, 2 * rows.rppd_value(0.5e-6, 1.55e-6), places=2)
+        # the second pair's wells are on the supply too
+        self.assertIn("xo1 q b to vdd sg13_lv_pmos", net)
+        self.assertIn("xo2 0 s to vdd sg13_lv_pmos", net)
         # the second pair has its own bias branch
         self.assertIn("xmto to vbq vdd", net)
         self.assertNotIn("xmto to vbp", net)
+
+    def test_its_transistors_are_as_wide_as_their_fingers_in_a_row(self):
+        t = {x[0]: x for x in dint_sg13g2.transistors(dict(units=1, c_int=10e-15, w_rst=5.574e-6))}
+        # a mirror's fingers are alike: the squarer's branch and its tails 8 of 1 um each; the second
+        # pair's branch 5 of 0.8 um and its tail 4
+        self.assertEqual({t[k][5:8] for k in ("mb1", "mta", "mtb")}, {(8, 1000, 500)})
+        self.assertEqual((t["mb2"][5:8], t["mto"][5:8]), ((5, 800, 500), (4, 800, 500)))
+        # the reset switch in as many fingers as its strip asks for: its width is what they come to
+        self.assertEqual(t["rs"][5:7], (8, 695))
+        self.assertIn("xrs out rst 0 0 sg13_lv_nmos w=5.56e-06 l=1.3e-07 ng=8 m=1",
+                      dint_sg13g2.netlist("x", dict(units=1, c_int=10e-15, w_rst=5.574e-6), dialect="ngspice"))
+        # the second pair's other output goes to ground
+        self.assertEqual(t["o2"][2:5], ("vss", "s", "to"))
+
+    def test_a_size_from_a_layout_says_what_the_layout_has(self):
+        size = dict(units=1, c_int=5e-15, w_rst=5.574e-6, pieces=3, pair=2, c_b=55e-15,
+                    wiring=dict(s=3e-15, b=12e-15, out=4e-15), load=12.5e-15)
+        net = dint_sg13g2.netlist("x", size, dialect="ngspice")
+        r = dint_sg13g2.passives(size)
+        # loads of three pieces a unit; the capacitors as they are drawn
+        self.assertAlmostEqual(float(re.search(r"^rs s 0 (\S+)$", net, re.M).group(1)), 3 * rows.rppd_value(0.5e-6, 1.55e-6), places=2)
+        self.assertEqual((r["pieces"], r["cb"][:2]), (3, rows.mim_size(55e-15)))
+        self.assertIn("cb b 0 %.6g" % r["cb"][2], net)
+        self.assertIn("cint out 0 %.6g" % r["cint"][2], net)
+        # the second pair and its tail twice a unit's
+        self.assertIn("xmto to vbq vdd vdd sg13_lv_pmos w=6.4e-06 l=5e-07 ng=8 m=1", net)
+        self.assertIn("xo1 q b to vdd sg13_lv_pmos w=8e-06 l=1.3e-07 ng=8 m=1", net)
+        # each net's wiring, and what it was drawn to drive
+        for line in ("cw_s s 0 3e-15", "cw_b b 0 1.2e-14", "cw_out out 0 4e-15", "cload out 0 1.25e-14"):
+            self.assertIn(line, net)
+        bare = dint_sg13g2.netlist("x", dict(units=1, c_int=5e-15, w_rst=5.574e-6), dialect="ngspice")
+        self.assertNotIn("cw_", bare)
+        self.assertNotIn("cload", bare)
+        # the devices drawn one by one are the same
+        devs = {d["name"]: d for d in dint_sg13g2.devices("x", size)}
+        self.assertEqual((devs["rs"]["count"], devs["rb"]["count"]), (3, 24))
+
+    def test_the_capacitor_is_the_smaller_by_what_the_integrator_drives(self):
+        from unittest import mock
+        d = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9, hold_ticks=4))
+        k = d.blocks["dint"]["k_int"]
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def gain(design, twins_dir, sub):
+            # a circuit of 100 uA/V2 with 9 fF of its own, on the capacitor its file has
+            with open(os.path.join(twins_dir, sub + ".sp")) as f:
+                c = float(re.search(r"^cint out 0 (\S+)$", f.read(), re.M).group(1))
+            return 100e-6 / (c + 9e-15), 0.0
+
+        with mock.patch.object(dint_sg13g2, "_gain", gain), mock.patch.object(sg13g2, "Cards", lambda *a, **kw: None), \
+                mock.patch.object(dint_sg13g2, "netlist", lambda sub, size, **kw: "cint out 0 %.6g\n" % dint_sg13g2.passives(size)["cint"][2]):
+            size, gm2, c_par = dint_sg13g2.size_twin(d, tmp, "x", log=lambda *a: None)
+            self.assertAlmostEqual(gm2, 100e-6, delta=1e-9)
+            self.assertAlmostEqual(c_par, 9e-15, delta=1e-18)
+            self.assertAlmostEqual(size["c_int"], 100e-6 / k - 9e-15, delta=1e-18)
+            self.assertNotIn("load", size)
+            # with something on its output it has that much less of its own
+            said = []
+            less, _, _ = dint_sg13g2.size_twin(d, tmp, "x", log=said.append, given=dict(load=5e-15, pieces=3))
+            self.assertAlmostEqual(less["c_int"], size["c_int"] - 5e-15, delta=1e-18)
+            self.assertEqual((less["load"], less["pieces"]), (5e-15, 3))
+            # more than there is: the least capacitor, and it says what gain that leaves
+            most, _, _ = dint_sg13g2.size_twin(d, tmp, "x", log=said.append, given=dict(load=30e-15))
+            self.assertEqual(most["c_int"], dint_sg13g2.C_MIN)
+            self.assertTrue(any("of the behavioral gain" in line for line in said))
+
+    def test_a_layout_is_made_again_until_its_capacitors_are_those_it_asks_for(self):
+        from unittest import mock
+        d = engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=4e9, hold_ticks=4))
+        k = d.blocks["dint"]["k_int"]
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        made = []
+
+        def layout(twins_dir, sub, size, pdk_root=None, log=print):
+            made.append(dict(size))
+            with open(os.path.join(twins_dir, "x_layout.sp"), "w") as f:
+                f.write("* a layout\n")
+            wires = {n: 2e-15 for n in dint_sg13g2.WIRED}
+            wires.update(s=3e-15, b=12e-15)
+            return dict(file="x_layout.sp", extracted=dict(matches=True, passives_match=True, wiring_of=wires))
+
+        def sized(design, twins_dir, sub, log=print, pdk_root=None, given=None):
+            # 60 uA/V2 for each piece of resistor and each multiple of the second pair; 15 fF of its own
+            gm2 = 30e-6 * given["pieces"] * given["pair"]
+            c = max(dint_sg13g2.C_MIN, gm2 / k - 15e-15 - given["load"])
+            return dict(given, units=1, c_int=c, w_rst=5e-6), gm2, 15e-15
+
+        with mock.patch.multiple(dint_sg13g2, layout=layout, size_twin=sized, netlist=lambda *a, **kw: ""), \
+                mock.patch.object(sg13g2, "Cards", lambda *a, **kw: None):
+            size, gm2, c_par, record, deck = dint_sg13g2.size_on_layout(
+                d, tmp, "x", dict(units=1, c_int=10e-15, w_rst=5e-6), 12e-15, log=lambda *a: None)
+        # the first layout: the capacitor the smaller by what the comparators put there, the other as a unit has it
+        self.assertAlmostEqual(made[0]["c_int"], dint_sg13g2.C_MIN, delta=1e-18)
+        self.assertIsNone(made[0].get("c_b"))
+        # too little gain with the least capacitor: the second pair is made larger, until there is room
+        self.assertEqual([m.get("pair", 1) for m in made][:3], [1, 2, 3])
+        self.assertEqual(size["pair"], made[-1]["pair"])
+        self.assertGreaterEqual(gm2 / (dint_sg13g2.C_MIN + c_par + 12e-15) / k, dint_sg13g2.LAYOUT_GAIN)
+        # the capacitor on the larger load makes up what the wiring is out of the loads' ratio
+        self.assertAlmostEqual(size["c_b"], dint_sg13g2.UNIT_CB + 8 * 3e-15 - 12e-15, delta=1e-18)
+        # the last layout was drawn with the capacitors the twin now has, and the twin has its wiring
+        self.assertAlmostEqual(made[-1]["c_int"], size["c_int"], delta=dint_sg13g2.LAYOUT_NEAR)
+        self.assertAlmostEqual(made[-1]["c_b"], size["c_b"], delta=dint_sg13g2.LAYOUT_NEAR)
+        self.assertEqual((size["wiring"]["s"], size["load"]), (3e-15, 12e-15))
+        self.assertLessEqual(record["near"], dint_sg13g2.LAYOUT_NEAR)
+        self.assertEqual(deck, "* a layout\n")
+        # a layout whose devices are not the twin's is refused
+        bad = lambda *a, **kw: dict(file="x_layout.sp", extracted=dict(matches=True, passives_match=False, wiring_of={}))
+        with mock.patch.multiple(dint_sg13g2, layout=bad, size_twin=sized):
+            with self.assertRaisesRegex(ValueError, "resistors and capacitors are not the twin's"):
+                dint_sg13g2.size_on_layout(d, tmp, "x", dict(units=1, c_int=10e-15, w_rst=5e-6), 0.0, log=lambda *a: None)
+
+    def test_what_the_comparators_put_on_an_integrator_is_read_from_their_record(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.assertEqual(dint_sg13g2.comparators_load(tmp, "x"), 0.0)
+        rec = dict(measured=dict(lane=dict(c_load=5.9e-15)), layout=None)
+        path = os.path.join(tmp, "x_cmp_sg13g2.json")
+        with open(path, "w") as f:
+            json.dump(rec, f)
+        self.assertEqual(dint_sg13g2.comparators_load(tmp, "x"), 5.9e-15)
+        # their layout's, with the wires to them, where they have one
+        rec["layout"] = dict(measured=dict(lane=dict(c_load=12.5e-15)))
+        with open(path, "w") as f:
+            json.dump(rec, f)
+        self.assertEqual(dint_sg13g2.comparators_load(tmp, "x"), 12.5e-15)
+
+    def test_the_circuit_from_a_layout_takes_the_twins_place_on_ngspice(self):
+        size = dict(units=1, c_int=5e-15, w_rst=5.574e-6)
+        deck = "* extracted\n.subckt x_layout inp tpl en rst out\nvdd vdd 0 1.2\n.ends\n"
+        text = dint_sg13g2.circuit("dint", size, deck, load=12e-15)
+        # under the name asked for, with the PDK's resistors and capacitors, and what it drives on its output
+        self.assertTrue(text.startswith(".lib cornerRES.lib res_typ\n.lib cornerCAP.lib cap_typ\n"))
+        self.assertIn(".subckt dint inp tpl en rst out\n", text)
+        self.assertIn("cload out vss 1.2e-14\n.ends", text)
+        self.assertNotIn("cload", dint_sg13g2.circuit("dint", size, deck))
+        self.assertEqual(dint_sg13g2.circuit("dint", size), dint_sg13g2.netlist("dint", size, dialect="ngspice"))
+        with self.assertRaisesRegex(ValueError, "not the difference integrator's"):
+            dint_sg13g2.circuit("dint", size, ".subckt x a b\n.ends\n")
 
     def test_twin_needs_a_process(self):
         tmp = tempfile.mkdtemp(prefix="pgrin-test-")
@@ -149,10 +298,11 @@ class TestWhatTheDevicesCover(unittest.TestCase):
         self.assertEqual(len(mos), len(re.findall(r"^x\w+ .* sg13_lv_[np]mos ", text, re.M)))
         # The squarer: each pair one device and eight copies of it.
         self.assertEqual(sorted(d["count"] for d in mos if d["name"] in ("a1", "a2", "b1", "b2")), [1, 1, 8, 8])
-        # Nine unit resistors: one, and eight side by side for an eighth of it.
-        self.assertEqual(sum(d["count"] for d in devs if d["kind"] == "resistors"), 1 + dint_sg13g2.RATIO)
-        caps = {d["name"]: d["params"]["C"] for d in devs if d["kind"] == "capacitors"}
-        self.assertEqual(caps, {"cb": "40f", "cint": "15f"})
+        # Nine unit resistors of two pieces each: one unit, and eight side by side for an eighth of it.
+        self.assertEqual(sum(d["count"] for d in devs if d["kind"] == "resistors"), 2 * (1 + dint_sg13g2.RATIO))
+        caps = {d["name"]: float(d["params"]["C"][:-1]) for d in devs if d["kind"] == "capacitors"}
+        self.assertAlmostEqual(caps["cb"], 40.0, delta=0.05)
+        self.assertAlmostEqual(caps["cint"], 15.0, delta=0.05)
 
     def test_what_they_cover(self):
         c = dint_sg13g2.cover("x_dint_sg13g2", self.SIZE)
@@ -280,6 +430,56 @@ class TestModelsAgainstNgspice(unittest.TestCase):
             got = waves.at(":o%d" % k, 390e-12)
             self.assertLess(ref[k], -0.05, (w, ng))
             self.assertAlmostEqual(got / ref[k], 1.0, delta=0.02, msg="w=%g ng=%d: %g against %g" % (w, ng, got, ref[k]))
+
+
+class TestNgspiceDeck(unittest.TestCase):
+    """What a deck for ngspice is given, with ngspice itself stood in for."""
+
+    def deck(self, has, **kw):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, sg13g2.PDK, "libs.tech"))
+        seen = {}
+
+        class Ran:
+            pid = 0
+
+            def __init__(self, argv, cwd=None, **_):
+                with open(os.path.join(cwd, "deck.cir")) as f:
+                    seen["deck"] = f.read()
+                with open(os.path.join(cwd, "w.txt"), "w") as f:
+                    f.write("0 0\n1e-9 1\n")
+
+            def communicate(self, timeout=None):
+                return "", None
+
+        with mock.patch.object(ngspice, "compile_models", lambda *a: []), \
+                mock.patch.object(ngspice, "has_klu", lambda: has), \
+                mock.patch.object(ngspice.subprocess, "Popen", Ran):
+            got = ngspice.batch("r1 a 0 1k", "tran 1e-12 1e-9\nwrdata w.txt v(a)\n", tmp, tmp, **kw)
+        self.assertEqual(got["w"].shape, (2, 2))
+        return seen["deck"]
+
+    def test_a_large_circuit_is_solved_with_klu_where_ngspice_has_it(self):
+        self.assertIn("\n.options klu\n", self.deck(True, large=True))
+        # the option is ahead of the circuit
+        text = self.deck(True, large=True)
+        self.assertLess(text.index(".options klu"), text.index("r1 a 0 1k"))
+        self.assertNotIn("klu", self.deck(False, large=True))
+        # a small one is left to ngspice's own solver: its runs are what they were
+        self.assertNotIn("klu", self.deck(True))
+
+    def test_whether_ngspice_has_klu_is_read_from_its_version(self):
+        said = lambda text: mock.patch.object(
+            ngspice.subprocess, "run", lambda *a, **kw: mock.Mock(stdout=text))
+        with mock.patch.object(ngspice.shutil, "which", lambda name: "/x/" + name):
+            with mock.patch.dict(ngspice._KLU, clear=True), said("** ngspice-45\n** Compiled with KLU Direct Linear Solver\n"):
+                self.assertTrue(ngspice.has_klu())
+            with mock.patch.dict(ngspice._KLU, clear=True), said("** ngspice-38\n"):
+                self.assertFalse(ngspice.has_klu())
+        # no ngspice at all: not a crash
+        with mock.patch.object(ngspice.shutil, "which", lambda name: None), mock.patch.dict(ngspice._KLU, clear=True):
+            self.assertFalse(ngspice.has_klu())
 
 
 @unittest.skipUnless(HAVE_PDK and find_vamos(), "needs PDK_ROOT and vamos")
@@ -763,9 +963,13 @@ class TestTreeLayout(unittest.TestCase):
         self.assertEqual(again["layout"]["extracted"], self.record["layout"]["extracted"])
         self.assertEqual(again["layout"]["file"], "kite_tree_sg13g2_layout.sp")
 
-    def test_only_the_tree_is_laid_out(self):
-        with self.assertRaises(ValueError):
-            twin.build(self.ip, "dint", log=lambda *_: None, layout=True)
+    def test_every_twin_can_be_laid_out(self):
+        self.assertEqual(set(twin.LAID_OUT), {"tree", "dtree", "pat", "drv", "cmp", "dint"})
+        # the integrator's twin is sized by running it: it is not written without
+        with self.assertRaisesRegex(ValueError, "sized by running"):
+            twin.build(self.ip, "dint", log=lambda *_: None, run=False)
+        with self.assertRaisesRegex(ValueError, "no twin generator"):
+            twin.build(self.ip, "sync", log=lambda *_: None, layout=True)
 
     @unittest.skipUnless(ngspice.available(), "ngspice or openvaf-r not found")
     def test_the_extracted_circuit_serializes(self):
@@ -1243,11 +1447,13 @@ class TestStandardCellTwins(unittest.TestCase):
 
     def test_layouts_are_for_the_twins_that_have_one(self):
         self.assertEqual(twin.STANDARD_CELLS, ("tree", "dtree", "pat"))
-        self.assertEqual(twin.LAID_OUT, ("tree", "dtree", "pat", "drv", "cmp"))
+        # every twin has one now: the integrator's was the last
+        self.assertEqual(twin.LAID_OUT, ("tree", "dtree", "pat", "drv", "cmp", "dint"))
         tmp = tempfile.mkdtemp(prefix="pgrin-test-")
         self.addCleanup(shutil.rmtree, tmp, True)
         write_all(engine.design_link(LinkSpec(name="x", process="sg13g2", rate=4e9)), tmp)
-        with self.assertRaisesRegex(ValueError, "are for the twins that have a layout: tree, dtree, pat, drv, cmp"):
+        # the integrator is sized by running it, as the line driver is
+        with self.assertRaisesRegex(ValueError, "sized by running it"):
             twin.build(tmp, "dint", log=lambda *_: None, run=False)
         # the line driver is sized by running it
         with self.assertRaisesRegex(ValueError, "--no-run is not for it"):
@@ -1661,9 +1867,9 @@ class TestCmpTwinNetlist(unittest.TestCase):
 
     def test_a_comparator_is_two_stages_and_what_puts_its_verdict_out(self):
         text = cmp_sg13g2.comparator("c")
-        self.assertTrue(text.startswith(".subckt c p n ckb en enb q qn vdd vss\n"))
+        self.assertTrue(text.startswith(".subckt c p n ckb en enb q qn t3 t2 t1 t0 vdd vss\n"))
         d = self.devices(text)
-        self.assertEqual(len(d), 31)
+        self.assertEqual(len(d), 31 + 4)
         # the inputs are PMOS under a clocked tail; the first stage's outputs are emptied to ground
         self.assertEqual(d["1"][:3] + d["1"][4:5], ("da", "p", "tl", "p"))
         self.assertEqual(d["2"][:3] + d["2"][4:5], ("db", "n", "tl", "p"))
@@ -1711,11 +1917,183 @@ class TestCmpTwinNetlist(unittest.TestCase):
 
     def test_an_offset_comparator_has_a_second_pair(self):
         text = cmp_sg13g2.comparator("q", offset=True)
-        self.assertTrue(text.startswith(".subckt q p n ckb en enb q qn rp rn vdd vss\n"))
+        self.assertTrue(text.startswith(".subckt q p n ckb en enb q qn t3 t2 t1 t0 rp rn vdd vss\n"))
         d = self.devices(text)
-        self.assertEqual(len(d), 33)
+        self.assertEqual(len(d), 33 + 4)
         self.assertEqual((d["1r"][:3], d["2r"][:3]), (("da", "rp", "tl"), ("db", "rn", "tl")))
         self.assertEqual(d["1r"][5:], d["1"][5:])
+
+    def test_the_trim_is_transistors_that_are_capacitors_under_the_second_stage(self):
+        d = self.devices(cmp_sg13g2.comparator("c"))
+        # each bit's transistor: its gate on the node under an output of the second stage, its source
+        # and drain on the bit; two on one side and two on the other
+        got = {k: d["v%d" % k] for k in range(4)}
+        self.assertEqual([got[k][:3] for k in (3, 2, 1, 0)],
+                         [("t3", "xb", "t3"), ("t2", "xa", "t2"), ("t1", "xa", "t1"), ("t0", "xb", "t0")])
+        self.assertEqual({v[4] for v in got.values()}, {"n"})
+        # nothing else of the trim: none that is always a capacitor
+        self.assertEqual(sorted(k for k in d if k.startswith("v")), ["v0", "v1", "v2", "v3"])
+        self.assertEqual(len(d), 31 + 4)
+        # a bit's effect goes with its transistor's gate length: longest first, and as much gate on
+        # one node as on the other, about
+        lengths = [float(got[k][6]) for k in (3, 2, 1, 0)]
+        self.assertEqual(lengths, sorted(lengths, reverse=True))
+        self.assertLess(abs((lengths[0] + lengths[3]) - (lengths[1] + lengths[2])), 0.05e-6)
+        # with every bit high nothing is switched in: that is the code of no offset
+        self.assertEqual(cmp_sg13g2.TRIM_ZERO, 15)
+        for offset in (False, True):
+            nominal = cmp_sg13g2.trim_nominal(offset)
+            self.assertEqual(nominal[15], 0.0)
+            self.assertEqual(cmp_sg13g2.trim_zero(nominal, offset), 15)
+            # effects as 5 and 1 on one side, 4 and 2 on the other: thirteen thresholds a step apart,
+            # six either way
+            step = nominal[0b1110]
+            self.assertGreater(step, 0.008)
+            for code, units in ((0b0111, 5), (0b1011, -4), (0b1101, -2), (0b1110, 1), (0b0110, 6), (0b1001, -6)):
+                self.assertAlmostEqual(nominal[code] / step, units, delta=0.2, msg=code)
+            order = cmp_sg13g2.trim_order(nominal, offset)
+            self.assertEqual(len(order), 13)
+            steps = np.diff([nominal[c] for c in order])
+            self.assertTrue(0.9 * step < steps.min() and steps.max() < 1.1 * step, steps)
+            self.assertEqual(order[6], 15)
+            # of two codes that give one threshold, the one with less switched in is the one to try
+            # (all of them switched in is no offset too, and is not tried)
+            self.assertNotIn(0, order)
+            self.assertEqual(cmp_sg13g2.trim_load(15, offset), 0.0)
+        self.assertLess(max(cmp_sg13g2.trim_nominal()), 0.07)
+        # the comparator with the second pair has smaller ones, each: the same capacitor moves it further
+        q = self.devices(cmp_sg13g2.comparator("q", offset=True))
+        for k in range(4):
+            self.assertLess(float(q["v%d" % k][6]), float(d["v%d" % k][6]), k)
+        plain, wide = cmp_sg13g2.trim_nominal(), cmp_sg13g2.trim_nominal(offset=True)
+        self.assertGreater(max(wide) - min(wide), 1.4 * (max(plain) - min(plain)))
+        # nothing of the trim is on an input or on a first-stage output
+        on = lambda node: [k for k, v in d.items() if node in v[:3] and k.startswith("v")]
+        self.assertEqual([on(x) for x in ("p", "n", "da", "db")], [[], [], [], []])
+
+    def test_codes_that_give_one_threshold_are_tried_once(self):
+        # a table with two codes 1 mV apart: the one with less of the trim switched in is kept
+        table = [None] * 16
+        for code, v in ((15, 0.0), (0, 0.001), (14, 0.010), (11, -0.040), (7, 0.050), (6, 0.060), (9, -0.060)):
+            table[code] = v
+        self.assertEqual(cmp_sg13g2.trim_order(table), [9, 11, 15, 14, 7, 6])
+        self.assertEqual(cmp_sg13g2.trim_zero(table), 15)
+        # what is switched in at a code: metres of gate
+        self.assertEqual(cmp_sg13g2.trim_load(15), 0.0)
+        self.assertAlmostEqual(cmp_sg13g2.trim_load(0), sum(l for _, l in cmp_sg13g2.TRIM), places=12)
+        self.assertAlmostEqual(cmp_sg13g2.trim_load(0b0111), cmp_sg13g2.TRIM[0][1], places=12)
+        self.assertAlmostEqual(cmp_sg13g2.trim_load(0b1110, offset=True), cmp_sg13g2.TRIM_Q[3][1], places=12)
+        with self.assertRaises(ValueError):
+            cmp_sg13g2.trim_zero([None] * 16)
+
+    def test_a_bit_of_the_trim_is_kept_by_two_inverters_and_written_from_both_sides(self):
+        text = cmp_sg13g2.bit_cell("m")
+        self.assertTrue(text.startswith(".subckt m d dn w q vdd vss\n"))
+        d = self.devices(text)
+        self.assertEqual(len(d), 6)
+        self.assertEqual((d["bqp"][:3], d["bqn"][:3]), (("q", "qn", "vdd"), ("q", "qn", "vss")))
+        self.assertEqual((d["bqnp"][:3], d["bqnn"][:3]), (("qn", "q", "vdd"), ("qn", "q", "vss")))
+        self.assertEqual((d["bd"][:3], d["be"][:3]), (("d", "w", "q"), ("dn", "w", "qn")))
+        # what holds a side high is weak by its length: an NMOS writes against it
+        self.assertEqual({d[k][6] for k in ("bqp", "bqnp")}, {"2.6e-07"})
+        self.assertEqual({d[k][6] for k in ("bqn", "bqnn", "bd", "be")}, {"1.3e-07"})
+
+    def test_a_calibration_takes_the_first_code_at_which_the_verdict_changes(self):
+        from unittest import mock
+        table = [0.0075 * (c - 6) for c in (5, 0, 9, 3, 12, 7, 1, 14, 2, 10, 4, 15, 13, 11, 8, 6)]
+        order = cmp_sg13g2.trim_order(table)
+        self.assertEqual([table[c] for c in order], sorted(table))
+        self.assertEqual(table[cmp_sg13g2.trim_zero(table)], 0.0)
+        self.assertEqual(cmp_sg13g2.trim_zero(table), 15)
+        asked = {}
+
+        def run(design, twins_dir, diffs, codes=None, **kw):
+            # a comparator 20 mV off: its verdict is 1 until the code's threshold has made that up
+            asked.update(diffs=diffs, codes=codes, kw=kw)
+            return dict(q=[int(table[c] + 0.020 < 0.0) for c in codes])
+
+        with mock.patch.object(cmp_sg13g2, "simulate_one", run):
+            code = cmp_sg13g2.calibrate(None, "/nowhere", order, seed=7)
+        # nothing between the inputs; every code in the order of its threshold, twice, up and down again
+        self.assertEqual(set(asked["diffs"]), {0.0})
+        up = [c for c in order for _ in range(2)]
+        self.assertEqual(asked["codes"], up + up[::-1])
+        self.assertEqual(asked["kw"]["seed"], 7)
+        # the first code whose threshold is past what the comparator has of its own: within a step of it
+        self.assertTrue(0.0 <= table[code] + 0.020 < 0.0075 + 1e-12, table[code])
+
+        def sticky(off, h):
+            """A comparator `off` volts off that keeps its last verdict within h of its threshold."""
+            def run(design, twins_dir, diffs, codes=None, **kw):
+                q, last = [], 1
+                for c in codes:
+                    x = table[c] + off
+                    last = 0 if x > h else 1 if x < -h else last
+                    q.append(last)
+                return dict(q=q)
+            return run
+
+        # a verdict that leaves 3 mV behind: a code within that of the offset is told from its
+        # neighbours by the way down, and is the one taken
+        for off in (0.0205, 0.0165, 0.0, -0.0325):
+            with mock.patch.object(cmp_sg13g2, "simulate_one", sticky(off, 0.003)):
+                code = cmp_sg13g2.calibrate(None, "/nowhere", order)
+            self.assertLess(abs(table[code] + off), 0.003, off)
+        # and where no code is, the first one past it
+        with mock.patch.object(cmp_sg13g2, "simulate_one", sticky(0.01875, 0.003)):
+            code = cmp_sg13g2.calibrate(None, "/nowhere", order)
+        self.assertAlmostEqual(table[code] + 0.01875, 0.00375, places=9)
+        # an offset beyond the trim's range is not found
+        with mock.patch.object(cmp_sg13g2, "simulate_one", lambda *a, codes=None, **k: dict(q=[1] * len(codes))):
+            self.assertIsNone(cmp_sg13g2.calibrate(None, "/nowhere", order))
+
+    def test_a_comparator_alone_has_its_ports_on_nodes_of_their_names(self):
+        for offset in (False, True):
+            text = cmp_sg13g2.comparator("cmp", offset)
+            line = cmp_sg13g2._alone(text).split()
+            # a bit of its trim is on what a memory cell keeps, not on a source
+            want = "xc p n ckb vdd 0 q qn m3 m2 m1 m0 %svdd 0 cmp" % ("rp rn " if offset else "")
+            self.assertEqual(line, want.split())
+        # a circuit from before the trim has no bits to connect
+        self.assertEqual(cmp_sg13g2._alone(".subckt cmp p n ckb en enb q qn vdd vss\n.ends"),
+                         "xc p n ckb vdd 0 q qn vdd 0 cmp")
+
+    def test_a_comparator_alone_has_its_bits_held_by_memory_cells(self):
+        lines = cmp_sg13g2._bits(0b1010, 1.2)
+        # the cell, as the block has it
+        self.assertEqual(lines[0], cmp_sg13g2.bit_cell("trimbit"))
+        # each bit: its data line a source at the code, the opposite line another, and a cell that
+        # keeps it on m<k>
+        self.assertEqual([l for l in lines if re.match(r"vt\d ", l)],
+                         ["vt0 t0_ 0 0", "vt1 t1_ 0 1.2", "vt2 t2_ 0 0", "vt3 t3_ 0 1.2"])
+        self.assertEqual([l for l in lines if re.match(r"vtn\d ", l)],
+                         ["vtn0 tn0_ 0 1.2", "vtn1 tn1_ 0 0", "vtn2 tn2_ 0 1.2", "vtn3 tn3_ 0 0"])
+        # every line comes through a little resistance, as the clock does
+        self.assertIn("rt2 t2_ t2 %g" % cmp_sg13g2.CTL_R, lines)
+        self.assertIn("rtn2 tn2_ tn2 %g" % cmp_sg13g2.CTL_R, lines)
+        self.assertEqual(sum(l.startswith("r") for l in lines), 9)
+        self.assertIn("xm2 t2 tn2 tw m2 vdd 0 trimbit", lines)
+        self.assertEqual(sum(l.startswith("xm") for l in lines), 4)
+        # the cells' line is high as the run begins and low after: the bits are kept, not driven
+        self.assertEqual(lines[-2:], ["vtw tw_ 0 pwl(0 1.2 2.5e-10 1.2 2.6e-10 0)", "rtw tw_ tw %g" % cmp_sg13g2.CTL_R])
+        self.assertEqual(cmp_sg13g2._bits(3, 1.2, 5e-10)[-2], "vtw tw_ 0 pwl(0 1.2 2e-10 1.2 2.1e-10 0)")
+        # a code for each cycle: the data lines move as a cycle begins, and the cells are written
+        # again in each, before the comparator decides in its second half
+        moving = cmp_sg13g2._bits(0, 1.2, 5e-10, [0, 1, 1, 0])
+        data = [l for l in moving if re.match(r"vtn?\d ", l)]
+        self.assertTrue(data[0].startswith("vt0 t0_ 0 pwl(0 0 "))
+        self.assertTrue(data[1].startswith("vtn0 tn0_ 0 pwl(0 1.2 "))
+        self.assertEqual(data[2:4], ["vt1 t1_ 0 pwl(0 0)", "vtn1 tn1_ 0 pwl(0 1.2)"])
+        word = [float(x) for x in re.search(r"pwl\((.*)\)", moving[-2]).group(1).split()]
+        times, levels = word[0::2], word[1::2]
+        self.assertEqual(times, sorted(times))
+        self.assertEqual(levels[0], 1.2)
+        self.assertEqual(levels[-1], 0.0)
+        # low over the second half of every cycle
+        for k in range(4):
+            at = (k + 0.5) * 5e-10
+            self.assertEqual(float(np.interp(at, times, levels)), 0.0, k)
+            self.assertEqual(float(np.interp((k + 0.3) * 5e-10, times, levels)), 1.2, k)
 
     def test_a_size_can_be_given(self):
         d = self.devices(cmp_sg13g2.comparator("c", size=dict(w_in=2e-6)))
@@ -1770,6 +2148,70 @@ class TestCmpTwinNetlist(unittest.TestCase):
         self.assertIsNone(cmp_sg13g2.span([run(0.0, 1)]))
         self.assertFalse(cmp_sg13g2.good(dict(at=0.0, failed="x")))
 
+    def test_a_lane_that_was_not_simulated_is_not_reported_as_one_that_decides_wrong(self):
+        run = lambda at, wrong=0: dict(at=at, wrong=wrong, counted=60, tags_wrong=0, arrive=96e-12, margin=0.05,
+                                       margin_median=0.07, tagged=0, expected=0, power=3e-3)
+        lane = lambda runs: dict(runs=runs, driver="twin", c_int=2e-15, c_load=11e-15, integrators="layout")
+        lost = lambda at: dict(at=at, failed="ngspice gave no result after 10800 s")
+        said = lambda runs: "\n".join(cmp_sg13g2._lane_lines(lane(runs), 4e9, True))
+        # every run lost: nothing is known of where the strobe may be
+        text = said([lost(-150e-12), lost(-135e-12)])
+        self.assertIn("not found: none of the 2 runs gave a result (ngspice gave no result after 10800 s)", text)
+        self.assertNotIn("no position", text)
+        # runs that were made, and decided wrong
+        text = said([run(-150e-12, 3), run(-135e-12, 1)])
+        self.assertIn("no position at which every bit and tag is right", text)
+        self.assertNotIn("gave no result", text)
+        # some lost beside good ones: the window, and how many it was not found from
+        text = said([run(-150e-12), run(-135e-12), lost(-120e-12)])
+        self.assertIn("every bit and tag right", text)
+        self.assertIn("1 of the 3 runs gave no result", text)
+        self.assertIn("not run", "\n".join(cmp_sg13g2._lane_lines(None, 4e9)))
+
+    def test_a_run_ngspice_gives_up_on_is_made_again_with_looser_tolerances(self):
+        d = engine.design_link(LinkSpec(name="tl", process="sg13g2", rate=4e9, hold_ticks=4))
+        asked = []
+
+        def batch(netlist, control, *a, **kw):
+            asked.append(netlist.splitlines()[0])
+            if len(asked) < 2:
+                raise ValueError("ngspice stopped at 4e-14 s of 1e-09: doAnalyses: TRAN:  Timestep too small")
+            t = np.linspace(0.0, 1.5 * 2.0 * d.ui, 301)
+            cols = [t, np.zeros_like(t)] * (4 + cmp_sg13g2.TRIM_BITS)
+            for b in range(cmp_sg13g2.TRIM_BITS):
+                cols[9 + 2 * b] = np.full_like(t, d.spec.vdd)        # every bit of the zero code is high
+            return {"w": np.array(cols).T}
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cmp_sg13g2.ngspice, "batch", batch):
+            before = dict(cmp_sg13g2._RUNS)
+            got = cmp_sg13g2.simulate_one(d, tmp, [0.01])
+            self.assertEqual(got["tolerance"], 1)
+            self.assertEqual(asked, [".options " + x for x in cmp_sg13g2.TOLERANCES[:2]])
+            # counted as one run, and as one that took looser tolerances
+            self.assertEqual({k: cmp_sg13g2._RUNS[k] - before[k] for k in before}, dict(made=1, looser=1))
+            # anything else that goes wrong is not tried again
+            asked.clear()
+
+            def broken(netlist, control, *a, **kw):
+                asked.append(netlist.splitlines()[0])
+                raise ValueError("ngspice wrote no w")
+
+            with mock.patch.object(cmp_sg13g2.ngspice, "batch", broken):
+                with self.assertRaisesRegex(ValueError, "wrote no w"):
+                    cmp_sg13g2.simulate_one(d, tmp, [0.01])
+            self.assertEqual(len(asked), 1)
+            # and with the last of them it is given up on
+            asked.clear()
+
+            def never(netlist, control, *a, **kw):
+                asked.append(netlist.splitlines()[0])
+                raise ValueError("ngspice stopped at 4e-14 s of 1e-09: doAnalyses: TRAN:  Timestep too small")
+
+            with mock.patch.object(cmp_sg13g2.ngspice, "batch", never):
+                with self.assertRaisesRegex(ValueError, "Timestep too small"):
+                    cmp_sg13g2.simulate_one(d, tmp, [0.01])
+            self.assertEqual(len(asked), len(cmp_sg13g2.TOLERANCES))
+
 
 @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
 class TestCmpTwinDecision(unittest.TestCase):
@@ -1783,23 +2225,25 @@ class TestCmpTwinDecision(unittest.TestCase):
 
     def test_two_sets_of_three_for_each_earlier_symbol(self):
         self.assertEqual(self.many, 12)
-        self.assertIn(".subckt tk_cmp_sg13g2 d00 d01 d10 d11 hck hckb be bo ue uo vdd vss", self.text)
+        self.assertIn(".subckt tk_cmp_sg13g2 d00 d01 d10 d11 hck hckb be bo ue uo td3 td2 td1 td0 "
+                      "wke0 wle0 whe0 wke1 wle1 whe1 wko0 wlo0 who0 wko1 wlo1 who1 vdd vss", self.text)
         self.assertEqual(len(re.findall(r"(?m)^xk\w+ .* tk_cmp_sg13g2_c$", self.text)), 4)
         self.assertEqual(len(re.findall(r"(?m)^x[lh]\w+ .* tk_cmp_sg13g2_q$", self.text)), 8)
         self.assertEqual(self.count, {"sg13g2_buf_8": 2, "sg13g2_tiehi": 1, "sg13g2_inv_2": 4, "sg13g2_buf_1": 4,
-                                      "sg13g2_nor2b_1": 2, "sg13g2_dfrbpq_1": 4})
+                                      "sg13g2_nor2b_1": 2, "sg13g2_dfrbpq_1": 4, "sg13g2_inv_1": 4})
         # the file holds what it uses
-        self.assertIn(".subckt tk_cmp_sg13g2_c p n ckb en enb q qn vdd vss", self.text)
-        self.assertIn(".subckt tk_cmp_sg13g2_q p n ckb en enb q qn rp rn vdd vss", self.text)
+        self.assertIn(".subckt tk_cmp_sg13g2_c p n ckb en enb q qn t3 t2 t1 t0 vdd vss", self.text)
+        self.assertIn(".subckt tk_cmp_sg13g2_q p n ckb en enb q qn t3 t2 t1 t0 rp rn vdd vss", self.text)
         self.assertIn(".subckt tk_cmp_sg13g2_k q qn vdd vss", self.text)
+        self.assertIn(".subckt tk_cmp_sg13g2_m d dn w q vdd vss", self.text)
         self.assertTrue(self.text.startswith("* tk_cmp_sg13g2 -- the comparators of a lane"))
         self.assertIn("SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n", self.text)
 
     def test_a_set_decides_on_one_phase_and_is_taken_on_the_other(self):
         t = self.text
         # even symbols: comparators on cb (hckb buffered), their flip-flops on ca (hck buffered)
-        self.assertRegex(t, r"(?m)^xke0 d00 d01 cb \S+ \S+ ce cen vdd vss tk_cmp_sg13g2_c$")
-        self.assertRegex(t, r"(?m)^xko1 d10 d11 ca \S+ \S+ co con vdd vss tk_cmp_sg13g2_c$")
+        self.assertRegex(t, r"(?m)^xke0 d00 d01 cb \S+ \S+ ce cen tke0_3 tke0_2 tke0_1 tke0_0 vdd vss tk_cmp_sg13g2_c$")
+        self.assertRegex(t, r"(?m)^xko1 d10 d11 ca \S+ \S+ co con tko1_3 tko1_2 tko1_1 tko1_0 vdd vss tk_cmp_sg13g2_c$")
         ff = {m.group(1): m.group(2) for m in re.finditer(r"(?m)^xf(\w+) (\S+) .* sg13g2_dfrbpq_1$", t)}
         order = self.pins["sg13g2_dfrbpq_1"]
         pin = lambda name, p: re.search(r"(?m)^xf%s (.*) sg13g2_dfrbpq_1$" % name, t).group(1).split()[order.index(p)]
@@ -1842,8 +2286,8 @@ class TestCmpTwinDecision(unittest.TestCase):
 
     def test_a_decision_is_tagged_between_the_two_offset_comparators(self):
         # low: above minus the reference; high: above plus it
-        self.assertRegex(self.text, r"(?m)^xle0 d00 d01 cb son so le len rq vss vdd vss tk_cmp_sg13g2_q$")
-        self.assertRegex(self.text, r"(?m)^xhe0 d00 d01 cb son so he hen vss rq vdd vss tk_cmp_sg13g2_q$")
+        self.assertRegex(self.text, r"(?m)^xle0 d00 d01 cb son so le len( tle0_\d){4} rq vss vdd vss tk_cmp_sg13g2_q$")
+        self.assertRegex(self.text, r"(?m)^xhe0 d00 d01 cb son so he hen( the0_\d){4} vss rq vdd vss tk_cmp_sg13g2_q$")
         self.assertIn("vq rq vss 0.02", self.text)
         order = self.pins["sg13g2_nor2b_1"]
         got = re.search(r"(?m)^xte (.*) sg13g2_nor2b_1$", self.text).group(1).split()
@@ -1855,14 +2299,61 @@ class TestCmpTwinDecision(unittest.TestCase):
         self.assertEqual(many, 6)
         self.assertNotIn("sg13g2_inv_2", count)
         self.assertEqual(count["sg13g2_tielo"], 1)
-        self.assertIn(".subckt s d00 d01 hck hckb be bo ue uo vdd vss", text)
+        self.assertIn(".subckt s d00 d01 hck hckb be bo ue uo td3 td2 td1 td0 wke0 wle0 whe0 wko0 wlo0 who0 vdd vss", text)
         # every comparator is always let onto its wires: its enables on the two cells that tie them
-        self.assertIn("xke0 d00 d01 cb hi lo ce cen vdd vss s_c", text)
+        self.assertIn("xke0 d00 d01 cb hi lo ce cen tke0_3 tke0_2 tke0_1 tke0_0 vdd vss s_c", text)
 
-    def test_the_transistors_counted_are_the_comparators_and_the_keepers(self):
+    def test_every_comparator_has_its_own_code_and_a_line_that_makes_it_take_one(self):
+        t = self.text
+        # four bits to a comparator, each a cell on the data line of its weight, that line's opposite
+        # and the comparator's own line; what it keeps is the comparator's bit
+        cells = re.findall(r"(?m)^xm(\w+)_(\d) td(\d) tn(\d) w(\w+) t(\w+)_(\d) vdd vss tk_cmp_sg13g2_m$", t)
+        self.assertEqual(len(cells), 12 * 4)
+        for inst, k, d, dn, w, line, bit in cells:
+            self.assertEqual((k, d, dn, bit), (k,) * 4)
+            self.assertEqual((w, line), (inst, inst))
+        self.assertEqual(len(set(c[0] for c in cells)), 12)
+        # a data line's opposite is made once, for all of them
+        order = self.pins["sg13g2_inv_1"]
+        for k in range(4):
+            got = re.search(r"(?m)^xtn%d (.*) sg13g2_inv_1$" % k, t).group(1).split()
+            self.assertEqual((got[order.index("A")], got[order.index("Y")]), ("td%d" % k, "tn%d" % k))
+
+    def test_a_bench_gives_every_comparator_one_code_as_a_run_begins(self):
+        lines = cmp_sg13g2._decide("tk_cmp_sg13g2", self.text, 1.2, 0b0110)
+        self.assertEqual(lines[:4], ["vtd3 td3 0 0", "vtd2 td2 0 1.2", "vtd1 td1 0 1.2", "vtd0 td0 0 0"])
+        # every comparator's own line on one source, high as the run begins and low before a symbol is counted
+        self.assertRegex(lines[4], r"^vtwk twk 0 pwl\(0 1.2 \S+ 1.2 \S+ 0\)$")
+        inst = lines[5].split()
+        self.assertEqual(inst[0], "xdec")
+        self.assertEqual(inst.count("twk"), 12)
+        self.assertEqual(inst[-3:], ["vdd", "0", "tk_cmp_sg13g2"])
+        self.assertEqual(inst[1:11], "d00 d01 d10 d11 hck hckb be bo ue uo".split())
+        self.assertLess(cmp_sg13g2.TRIM_WRITE, 2.0 * self.design.ui)
+        # the code that is given if none is: the one that leaves the twin's comparator without an offset
+        self.assertEqual(cmp_sg13g2._decide("tk_cmp_sg13g2", self.text, 1.2)[:4],
+                         cmp_sg13g2._decide("tk_cmp_sg13g2", self.text, 1.2, cmp_sg13g2.TRIM_ZERO)[:4])
+        # a code for the plain comparators and another for those with the second pair: one after the other
+        two = cmp_sg13g2._decide("tk_cmp_sg13g2", self.text, 1.2, (0b0110, 0b0101))
+        self.assertEqual(two[0], "vtd3 td3 0 0")
+        self.assertRegex(two[1], r"^vtd2 td2 0 1.2$")
+        self.assertRegex(two[2], r"^vtd1 td1 0 pwl\(0 1.2 \S+ 1.2 \S+ 0\)$")
+        self.assertRegex(two[3], r"^vtd0 td0 0 pwl\(0 0 \S+ 0 \S+ 1.2\)$")
+        inst = two[-1].split()
+        self.assertEqual((inst.count("twk"), inst.count("twq")), (4, 8))
+        when = lambda line: [float(x) for x in re.findall(r" (\d\S*e-\d+) ", line + " ")]
+        # the first lines are low before the data moves, the second ones high only after
+        self.assertLess(max(when(two[4])), min(when(two[2])) + 1e-15)
+        self.assertGreater(min(when(two[5])), max(when(two[2])) - 1e-15)
+        self.assertLess(2 * cmp_sg13g2.TRIM_WRITE, 4.0 * self.design.ui)
+        # a circuit from before the trim has neither
+        old = ".subckt x d00 d01 hck hckb be bo ue uo vdd vss\n.ends"
+        self.assertEqual(cmp_sg13g2._decide("x", old, 1.2), ["xdec d00 d01 hck hckb be bo ue uo vdd 0 x"])
+
+    def test_the_transistors_counted_are_the_comparators_the_keepers_and_the_bits(self):
         devs = cmp_sg13g2.devices("s", 12)
-        self.assertEqual(sum(d["count"] for d in devs), 4 * 31 + 8 * 33 + 6 * 4)
-        self.assertEqual(sum(d["count"] for d in cmp_sg13g2.devices("s", 6, contexts=1)), 2 * 31 + 4 * 33 + 6 * 4)
+        self.assertEqual(sum(d["count"] for d in devs), 4 * 35 + 8 * 37 + 6 * 4 + 48 * 6)
+        self.assertEqual(sum(d["count"] for d in cmp_sg13g2.devices("s", 6, contexts=1)), 2 * 35 + 4 * 37 + 6 * 4 + 24 * 6)
 
     def test_the_link_check_does_not_take_it(self):
         from peregrine import cli
@@ -1904,12 +2395,21 @@ class TestCmpTwinDecision(unittest.TestCase):
             # at the slow corner the two are far apart, about the same middle
             return (vref, 0.040) if corner == "slow" else (vref + (0.001 if level else 0.0), 0.005)
 
+        given = []
         fakes = dict(resolution=lambda *a, **k: dict(least=0.005, delay=2e-10, power=2e-4, gain=1.6, t_first=4e-11),
                      reference=lambda *a, **k: (0.0246, 0.0252, 0.0049), middle=mid,
-                     memory=lambda *a, **k: (0.0, 0.00275), input_capacitance=lambda *a, **k: 2.6e-15,
-                     noise_estimate=lambda *a, **k: None, offsets=lambda *a, **k: None)
+                     memory=lambda *a, **k: given.append(k.get("trim")) or (0.0, 0.00275),
+                     input_capacitance=lambda *a, **k: 2.6e-15,
+                     noise_estimate=lambda *a, **k: None, offsets=lambda *a, **k: None,
+                     trim_table=lambda *a, **k: [0.0075 * (c - 5) for c in range(16)] + [],
+                     trimmed=lambda *a, **k: None, drift=lambda *a, **k: None)
         with mock.patch.multiple(cmp_sg13g2, **fakes):
             m = cmp_sg13g2.alone(self.design, "/nowhere", log=lambda *a: None)
+        # the trim's table first: everything after is measured at the code that leaves no offset
+        self.assertEqual(m["trim"]["code"], 5)
+        self.assertEqual(given, [5, 5])
+        self.assertAlmostEqual(m["trim"]["step"], 0.0075, places=9)
+        self.assertAlmostEqual(m["trim"]["high"] - m["trim"]["low"], 15 * 0.0075, places=9)
         self.assertEqual((m["vref"], m["threshold"], m["threshold_half"]), (0.0246, 0.0252, 0.0049))
         # the middle alone would say the slow corner's threshold is where it should be
         self.assertEqual(m["threshold_corners"], {"slow": 0.0246, "fast": 0.0246})

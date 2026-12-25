@@ -25,6 +25,11 @@ same wells and implants, so that they abut the PDK's cells and each other.
             same lines of a recipe draw both.
   Cell      rectangles on the PDK's layers, pins, and the metal that is not
             a pin; written as GDS and as LEF.
+  poly_resistor(), mim()
+            a piece of the PDK's polysilicon resistor standing in a row, and
+            its capacitor between Metal5 and TopMetal1, each as the PDK's
+            own generator draws it; with what each is worth by the PDK's
+            model.
 
 Lengths here are whole nanometres, on the process's 5 nm grid.  The rules
 the drawing keeps are the PDK's (its KLayout deck checks them): they are
@@ -41,6 +46,7 @@ LAYER = {"Activ": (1, 0), "GatPoly": (5, 0), "Cont": (6, 0), "Metal1": (8, 0), "
          "NWell": (31, 0), "Via1": (19, 0), "Metal2": (10, 0), "Via2": (29, 0), "Metal3": (30, 0),
          "Via3": (49, 0), "Metal4": (50, 0), "Via4": (66, 0), "Metal5": (67, 0),
          "SalBlock": (28, 0), "PolyRes": (128, 0), "EXTBlock": (111, 0), "HeatRes": (52, 0),
+         "MIM": (36, 0), "Vmim": (129, 0), "TopVia1": (125, 0), "TopMetal1": (126, 0),
          "text": (8, 25), "boundary": (189, 4)}
 METALS = ("Metal1", "Metal2", "Metal3", "Metal4", "Metal5")
 VIAS = ("Via1", "Via2", "Via3", "Via4")
@@ -182,6 +188,10 @@ def strip(name, groups, pins=True):
     or an "n" gate on "vdd" is joined to that rail too, in the half its
     strip leaves free.  The other columns and gates have pins, named by
     their net with a number: Cell.net tells which net each pin is on.
+    A column written "vss:x" (or "vdd:x") is joined to its rail and has a
+    pin of the net x as well: what the router brings to that pin is on the
+    supply (a PMOS drain that goes to ground has no other way to the lower
+    rail: a column cannot pass between the gates' pads).
 
     pins=False draws no pins: the cell is wired by hand (Hand).  Its columns
     and its gates' pads are then listed in Cell.cols and Cell.pads, each
@@ -246,14 +256,24 @@ def strip(name, groups, pins=True):
                 for y in ys:
                     cell.box("Cont", cols[k] - CONT // 2, y, cols[k] + CONT // 2, y + CONT)
                 y0, y1 = ys[0] - M1_END, ys[-1] + CONT + M1_END
-                net = nets[k]
+                net, _, also = nets[k].partition(":")
                 if net == ("vdd" if top else "vss"):
+                    via, strip_ = (VIA_P, PIN_P) if top else (VIA_N, PIN_N)
+                    if also:
+                        y0, y1 = min(y0, via - VIA - M1_END), max(y1, via + VIA + M1_END)
                     if top:
                         cell.box("Metal1", cols[k] - COL, y0, cols[k] + COL, H - RAIL)
                     else:
                         cell.box("Metal1", cols[k] - COL, RAIL, cols[k] + COL, y1)
                     cell.cols.append(dict(net=net, side=side, x=cols[k], y0=y0, y1=y1, group=tag, rail=True))
+                    if also:
+                        if not pins:
+                            raise ValueError("%s: a supply's column with a pin, in a cell wired by hand" % name)
+                        cell.box("Via1", cols[k] - VIA, via - VIA, cols[k] + VIA, via + VIA)
+                        pin(also, "Metal2", cols[k] - PIN, strip_[0], cols[k] + PIN, strip_[1])
                     continue
+                if also:
+                    raise ValueError("%s: %s is not the %s strip's rail" % (name, net, side))
                 if net in ("vdd", "vss"):
                     raise ValueError("%s: a column of the %s strip on %s" % (name, side, net))
                 via, strip_ = (VIA_P, PIN_P) if top else (VIA_N, PIN_N)
@@ -691,6 +711,130 @@ def stack(cell, x0, y0, x1, y1, lo="Metal1", hi="Metal5", metal=True, most=None)
                     cell.box(VIAS[k], fx + i * (size + space), fy + j * (size + space),
                              fx + i * (size + space) + size, fy + j * (size + space) + size)
     return nx * ny
+
+
+# ---- resistors and capacitors ------------------------------------------------
+
+# The PDK's unsilicided polysilicon resistor (rppd) as its generator draws one: the body on the
+# resistor's own layer, polysilicon with a contact at each end.
+RES_END = 430               # an end: the polysilicon past the body, with its contact and first metal
+RES_SPACE = 180             # Rppd.b, between two pieces side by side
+RES_AROUND = 200            # the salicide block past a body's sides; the implant and the extraction's block 180
+RES_PAST = 610              # and those two past a body's ends
+
+
+def poly_resistor(cell, x, y, w, l):
+    """One piece of polysilicon resistor standing in a row: its lower end's
+    polysilicon begins at x, y, and its body is w wide and l long (nm).
+    Returns the first metal on its lower end and on its upper end, each
+    (x0, y0, x1, y1).  The blocks and the implant around the pieces of a
+    bank are drawn once for all of them (resistor_surround())."""
+    body = y + RES_END
+    cell.box("GatPoly", x, y, x + w, body)
+    cell.box("GatPoly", x, body + l, x + w, body + l + RES_END)
+    cell.box("PolyRes", x, body, x + w, body + l)
+    cell.box("HeatRes", x, body, x + w, body + l)
+    cell.box("Cont", x + 70, y + 70, x + w - 70, y + 230)
+    cell.box("Cont", x + 70, body + l + 200, x + w - 70, body + l + 360)
+    lo, hi = (x + 20, y, x + w - 20, y + 300), (x + 20, body + l + 130, x + w - 20, body + l + 430)
+    cell.box("Metal1", *lo)
+    cell.box("Metal1", *hi)
+    return lo, hi
+
+
+def resistor_surround(cell, x0, x1, y, l):
+    """What goes round the pieces of a bank whose polysilicon runs from x0
+    to x1 with lower ends at y and bodies l long."""
+    body = y + RES_END
+    cell.box("SalBlock", x0 - RES_AROUND, body, x1 + RES_AROUND, body + l)
+    cell.box("EXTBlock", x0 - RES_AROUND, body - RES_PAST, x1 + RES_AROUND, body + l + RES_PAST)
+    cell.box("pSD", x0 - 180, body - RES_PAST, x1 + 180, body + l + RES_PAST)
+
+
+RPPD_SHEET, RPPD_END, RPPD_DW = 260.0, 35e-6, 6e-9      # ohm/square, ohm m, m: the PDK's model of one (rppd)
+
+
+def rppd_value(w, l):
+    """Ohms of one piece w wide and l long (m), by the PDK's model: its sheet
+    resistance over its length and width, and a resistance at each end."""
+    return RPPD_SHEET * l / (w + RPPD_DW) + 2.0 * RPPD_END / w
+
+
+# The PDK's capacitor between Metal5 and TopMetal1 (cmim), as its generator draws one.
+MIM_MIN = 1140              # MIM.a: the insulator's least width
+MIM_PLATE = 600             # MIM.c: Metal5 past the insulator
+MIM_VIA = 420               # a via from the insulator's top to TopMetal1 (TV1.a), and the least between two (TV1.b)
+MIM_VIA_IN = 360            # MIM.d: the insulator past such a via
+TOP_PAST = 420              # TV1.d: TopMetal1 past a via under it
+TOP_MIN = 1640              # TM1.a, TM1.b: TopMetal1's least width and space
+TOP_VIA_M5 = 100            # TV1.c: Metal5 past a via to TopMetal1
+MIM_AREA, MIM_EDGE = 1.5e-3, 40e-12        # F/m2 and F/m of its edge: the PDK's model (cap_cmim), typical
+
+
+def mim_value(w, l):
+    """Farads of a capacitor w by l (nm), by the PDK's model."""
+    return MIM_AREA * w * l * 1e-18 + MIM_EDGE * 2.0 * (w + l) * 1e-9
+
+
+def mim_size(c, across=2300):
+    """(w, l) in nm, on the grid, of the capacitor nearest c farads that is
+    at most `across` wide: as nearly square as that allows, and no smaller
+    than the process's least."""
+    side = (c / MIM_AREA) ** 0.5 * 1e9
+    w = int(min(across, max(MIM_MIN, round(side / GRID) * GRID)))
+    l = (c - MIM_EDGE * 2.0 * w * 1e-9) / (MIM_AREA * w * 1e-9 + 2.0 * MIM_EDGE) * 1e9
+    return w, int(max(MIM_MIN, round(l / GRID) * GRID))
+
+
+def mim(cell, x, y, w, l, out=1):
+    """A capacitor: its insulator w high and l long (nm) with its corner at
+    x, y; the lower plate, Metal5, 600 nm past it all round; the upper
+    plate's vias, and TopMetal1 over them, which goes on past the lower
+    plate at the right end (out=1) or the left (-1) and comes down there
+    through one via onto a piece of Metal5 of its own, with a via to
+    Metal4 under it.  Returns dict(plate: the lower plate's Metal5, pad:
+    that piece's rectangle (the upper plate's net, to be drawn on Metal4 as a
+    pin or as metal), top: a point on the TopMetal1)."""
+    if w < MIM_MIN or l < MIM_MIN:
+        raise ValueError("%s: a capacitor of %d by %d nm is under the process's least" % (cell.name, w, l))
+    cell.box("MIM", x, y, x + l, y + w)
+    plate = (x - MIM_PLATE, y - MIM_PLATE, x + l + MIM_PLATE, y + w + MIM_PLATE)
+    cell.metal("Metal5", *plate)
+    pitch = 3 * MIM_VIA
+    nx = max(1, (l - 2 * MIM_VIA_IN - MIM_VIA) // pitch + 1)
+    ny = max(1, (w - 2 * MIM_VIA_IN - MIM_VIA) // pitch + 1)
+    fx = x + (l - ((nx - 1) * pitch + MIM_VIA)) // 2
+    fy = y + (w - ((ny - 1) * pitch + MIM_VIA)) // 2
+    fx, fy = fx - fx % GRID, fy - fy % GRID
+    for i in range(nx):
+        for j in range(ny):
+            cell.box("Vmim", fx + i * pitch, fy + j * pitch, fx + i * pitch + MIM_VIA, fy + j * pitch + MIM_VIA)
+    # the piece of Metal5 the upper plate comes down on, past the lower plate
+    size = MIM_VIA + 2 * TOP_VIA_M5
+    px = plate[2] + SPACE if out > 0 else plate[0] - SPACE - size
+    py = y + (w - size) // 2
+    py -= py % GRID
+    pad = (px, py, px + size, py + size)
+    cell.metal("Metal5", *pad)
+    cell.box("TopVia1", px + TOP_VIA_M5, py + TOP_VIA_M5, px + TOP_VIA_M5 + MIM_VIA, py + TOP_VIA_M5 + MIM_VIA)
+    cx, cy = px + size // 2, py + size // 2
+    cell.box("Via4", cx - VIA, cy - VIA, cx + VIA, cy + VIA)
+    # TopMetal1: over the vias and the pad's, at least as wide as the rule asks
+    ty0 = min(fy - TOP_PAST, py + TOP_VIA_M5 - TOP_PAST)
+    ty1 = max(fy + (ny - 1) * pitch + MIM_VIA + TOP_PAST, py + size - TOP_VIA_M5 + TOP_PAST)
+    if ty1 - ty0 < TOP_MIN:
+        ty0 -= -(-(TOP_MIN - (ty1 - ty0)) // (2 * GRID)) * GRID
+        ty1 = ty0 + TOP_MIN
+    tx0, tx1 = fx - TOP_PAST, fx + (nx - 1) * pitch + MIM_VIA + TOP_PAST
+    if out > 0:
+        tx1 = px + size - TOP_VIA_M5 + TOP_PAST
+    else:
+        tx0 = px + TOP_VIA_M5 - TOP_PAST
+    if tx1 - tx0 < TOP_MIN:
+        tx0, tx1 = (tx1 - TOP_MIN, tx1) if out > 0 else (tx0, tx0 + TOP_MIN)
+    cell.box("TopMetal1", tx0, ty0, tx1, ty1)
+    return dict(plate=plate, pad=pad, top=((tx0 + tx1) // 2, (ty0 + ty1) // 2), topmetal=(tx0, ty0, tx1, ty1),
+                insulator=(x, y, x + l, y + w))
 
 
 # ---- files -----------------------------------------------------------------
