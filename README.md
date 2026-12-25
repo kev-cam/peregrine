@@ -1534,6 +1534,18 @@ own transmitter: those are the engine's (see "Both directions on one line"),
 for a link generated with `--bidir`, whose macro then has the one pair
 without being told.
 
+## IP projects round the generator
+
+`contrib/` holds designs that use a `pgrin` link and are not the generator.
+
+- **`contrib/ethercat`**: an EtherCAT slave controller whose ports talk die
+  to die at 200 Mb/s, both directions on one pair, through the macro that
+  `pgrin macro` writes. The controller is RTL (no distributed clocks), with
+  its link layer, an independent master (SOEM) run against it in
+  simulation, synthesis on SG13G2 and a die placed and routed round two
+  macro frames. Its README says what is checked and what is not. It has its
+  own `make` and tests, which the generator's tests do not run.
+
 ## How it has been checked
 
 `pgrin check` runs the PRBS7 testbench on vamos (nvc for the digital blocks,
