@@ -261,9 +261,9 @@ module esc_regs #(
             12'h005: rmux = NS;
             12'h006: rmux = RAM_KB;
             12'h007: rmux = {NP > 3 ? 2'b11 : 2'b00, NP > 2 ? 2'b11 : 2'b00, NP > 1 ? 2'b11 : 2'b00, 2'b11};
-            // features: FMMUs by the byte; no distributed clocks; frames that
-            // came bad are counted apart from those that went bad here
-            12'h008: rmux = 8'h81;
+            // features: FMMUs map bits; no distributed clocks; frames that came
+            // bad are counted apart from those that went bad here
+            12'h008: rmux = 8'h80;
             12'h009: rmux = 8'h00;
             12'h012: rmux = alias_r[7:0];
             12'h013: rmux = alias_r[15:8];

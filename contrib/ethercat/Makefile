@@ -23,7 +23,7 @@ VFLAGS := --cc --exe --build -j 8 --timing -Wno-fatal -Wno-WIDTH -Wno-SYNCASYNCN
 VERILATE := MAKE=/usr/bin/make MAKEFLAGS= $(VERILATOR) $(VFLAGS)
 CPP := $(abspath tb/sim_main.cpp) $(abspath tb/sim_core.cpp) -CFLAGS -I$(abspath tb)
 
-all: build/esc_sim build/chain_sim build/esc_sim_noesm
+all: build/esc_sim build/chain_sim build/esc_sim_noesm build/esc_sim_wq2
 
 # ---------------------------------------------------------------- the macro
 # One end of the link as pgrin writes it: 200 Mb/s, words of eight on a 25 MHz
@@ -46,6 +46,12 @@ build/esc_sim: $(CORE) $(TB) $(HARNESS)
 build/esc_sim_noesm: $(CORE) $(TB) $(HARNESS)
 	mkdir -p build/obj_noesm
 	$(VERILATE) -GHW_ESM=0 --Mdir build/obj_noesm --top-module tb_esc -o ../esc_sim_noesm $(TB) $(CORE) $(CPP)
+
+# With two places in the queue of the master's writes and not eight, so that the
+# tests can fill it (sim/test_fmmu.py).
+build/esc_sim_wq2: $(CORE) $(TB) $(HARNESS)
+	mkdir -p build/obj_wq2
+	$(VERILATE) -GWQ=2 --Mdir build/obj_wq2 --top-module tb_esc -o ../esc_sim_wq2 $(TB) $(CORE) $(CPP)
 
 # With the PDK's two-port SRAMs as the process memory (their Verilog models):
 #   ESC_SIM=$PWD/build/esc_sim_sram python3 -m unittest discover -s sim
@@ -106,7 +112,13 @@ pnr: $(VIEWS)
 	grep "STAGE\|worst slack\|Number of violations\|Design area" build/pnr/die.log | tail -20
 	python3 pnr/check_clear.py build/pnr/die.def
 
+# The routed die timed afresh, at the typical corner and the slow one: the cells as placed and
+# buffered at the typical one, the wires estimated from where the cells are.
+corner:
+	cd build/pnr && CORNER=typ_1p20V_25C openroad -exit ../../pnr/corner.tcl | grep "^CORNER\|worst slack\|^Path Group\|slack ("
+	cd build/pnr && CORNER=slow_1p08V_125C openroad -exit ../../pnr/corner.tcl | grep "^CORNER\|worst slack\|^Path Group\|slack ("
+
 clean:
 	rm -rf build
 
-.PHONY: all views test synth sta pnr clean
+.PHONY: all views test synth sta pnr corner clean

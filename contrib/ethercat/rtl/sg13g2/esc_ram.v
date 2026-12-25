@@ -19,6 +19,7 @@ module esc_ram #(
     input  wire          a_we,
     input  wire [AW-1:0] a_addr,
     input  wire [7:0]    a_din,
+    input  wire [7:0]    a_bm,
     output wire [7:0]    a_dout,
     input  wire          b_en,
     input  wire          b_we,
@@ -45,7 +46,7 @@ module esc_ram #(
         for (h = 0; h < 2; h = h + 1) begin : g_half
             RM_IHPSG13_2P_512x8_c2_bm_bist u_ram (
                 .A_CLK(clk), .A_MEN(a_en && (a_addr[9] == h)), .A_WEN(a_we), .A_REN(!a_we),
-                .A_ADDR(a_addr[8:0]), .A_DIN(a_din), .A_BM(8'hFF), .A_DLY(1'b1), .A_DOUT(a_q[h]),
+                .A_ADDR(a_addr[8:0]), .A_DIN(a_din), .A_BM(a_bm), .A_DLY(1'b1), .A_DOUT(a_q[h]),
                 .A_BIST_CLK(1'b0), .A_BIST_EN(1'b0), .A_BIST_MEN(1'b0), .A_BIST_WEN(1'b0), .A_BIST_REN(1'b0),
                 .A_BIST_ADDR(9'd0), .A_BIST_DIN(8'd0), .A_BIST_BM(8'd0),
                 .B_CLK(clk), .B_MEN(b_en && (b_addr[9] == h)), .B_WEN(b_we), .B_REN(!b_we),

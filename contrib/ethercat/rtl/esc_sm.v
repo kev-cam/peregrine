@@ -22,13 +22,18 @@ module esc_sm (
     input  wire [15:0] len,         // 0x0802+8n
     input  wire [7:0]  ctrl,        // 0x0804+8n
     input  wire        act,         // enabled by the master and not deactivated by the PDI
-    // EtherCAT side: at most one access a cycle
-    input  wire [15:0] e_addr,
+    // EtherCAT side: a read and a write may come in one cycle, at addresses of
+    // their own.  A SyncManager is the master's to read or to write, never both.
+    input  wire [15:0] e_raddr,
     input  wire        e_rd,
+    output wire        e_rhit,      // the address is this SyncManager's
+    output wire        e_rok,       // and the read is allowed
+    output wire [1:0]  e_rbuf,      // which of the three buffers it is from
+    input  wire [15:0] e_waddr,
     input  wire        e_wr,
-    output wire        e_hit,       // the address is in the range
-    output wire        e_ok,        // and this access is allowed
-    output wire [1:0]  e_buf,       // which of the three buffers it goes to
+    output wire        e_whit,
+    output wire        e_wok,
+    output wire [1:0]  e_wbuf,
     input  wire        e_commit,    // the frame ended well
     input  wire        e_discard,   // the frame ended badly
     // application side
@@ -46,15 +51,18 @@ module esc_sm (
 );
     wire mbx  = (ctrl[1:0] == 2'b10);
     wire wdir = ctrl[2];                    // 1: the master writes, the PDI reads
-    wire [15:0] e_rel = e_addr - start;
+    wire [15:0] er_rel = e_raddr - start;
+    wire [15:0] ew_rel = e_waddr - start;
+    wire [15:0] e_rel = wdir ? ew_rel : er_rel;          // of the kind of access that is the master's here
     wire [15:0] p_rel = p_addr - start;
     wire        on    = act && (len != 16'd0);
     // the two buffers after the range are this SyncManager's too: nothing
     // may be read or written there by its address
     wire [17:0] span  = mbx ? {2'd0, len} : ({2'd0, len} + {1'b0, len, 1'b0});
-    wire        e_in  = on && (e_addr >= start) && (e_rel < len);
+    wire        e_in  = on && ((wdir ? e_waddr : e_raddr) >= start) && (e_rel < len);
     wire        p_in  = on && (p_addr >= start) && (p_rel < len);
-    assign e_hit = on && (e_addr >= start) && ({2'd0, e_rel} < span);
+    assign e_rhit = on && (e_raddr >= start) && ({2'd0, er_rel} < span);
+    assign e_whit = on && (e_waddr >= start) && ({2'd0, ew_rel} < span);
     assign p_hit = on && (p_addr >= start) && ({2'd0, p_rel} < span);
     wire e_first = (e_rel == 16'd0);
     wire p_first = (p_rel == 16'd0);
@@ -66,12 +74,14 @@ module esc_sm (
     reg       e_open, e_done, e_began, p_open;
 
     // the EtherCAT side
-    wire e_is_w = e_wr && wdir, e_is_r = e_rd && !wdir;
+    wire e_acc = wdir ? e_wr : e_rd;
     wire e_start_ok = wdir ? (mbx ? (!mfull && !e_done) : 1'b1)
                            : (mbx ? (mfull && !e_done)  : nvalid);
-    wire e_acc_ok = e_in && (e_is_w || e_is_r) && (e_first ? e_start_ok : e_open);
-    assign e_ok  = e_acc_ok;
-    assign e_buf = mbx ? 2'd0 : wdir ? wbuf : (e_first ? nbuf : rbuf);
+    wire e_acc_ok = e_in && e_acc && (e_first ? e_start_ok : e_open);
+    assign e_rok  = !wdir && e_acc_ok;
+    assign e_wok  = wdir && e_acc_ok;
+    assign e_rbuf = mbx ? 2'd0 : (e_first ? nbuf : rbuf);
+    assign e_wbuf = mbx ? 2'd0 : wbuf;
 
     // the application side
     wire p_is_w = p_wr && !wdir, p_is_r = p_rd && wdir;

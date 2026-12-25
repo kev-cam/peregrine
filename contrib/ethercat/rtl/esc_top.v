@@ -13,7 +13,7 @@
 //   memory     registers 0x0000..0x0FFF, process memory from 0x1000.
 //   PDI        a byte-wide bus on clk for the logic or processor on this die.
 //   no         distributed clocks, SYNC or latch signals, MII management,
-//              EtherCAT in UDP, bit-wise FMMUs.
+//              EtherCAT in UDP.
 `default_nettype none
 module esc_top #(
     parameter NP = 2,
@@ -25,6 +25,7 @@ module esc_top #(
     parameter SM_OUT = 0,
     parameter SM_IN = 1,
     parameter OP_WAIT = 25,
+    parameter WQ = 8,                   // places in the queue of the master's writes: a power of two
     parameter [7:0]  ESC_TYPE = 8'hC5,
     parameter [7:0]  ESC_REV = 8'h01,
     parameter [15:0] ESC_BUILD = 16'h0001
@@ -81,18 +82,19 @@ module esc_top #(
     reg  [NP-1:0]    closed;
     reg  [NP-1:0]    link_s1, link_s, link_q, ac_closed;
     wire             reg_wok;
-    wire             ev_puerr, e_commit, e_discard;
+    wire             ev_puerr, pu_commit, pu_discard;
+    reg              e_commit, e_discard;
     wire [7:0]       reg_rd;
     wire             ee_cmd_rd, ee_cmd_wr, ee_cmd_reload, ee_busy, ee_rd_done, ee_nack, ee_loaded, ee_cksum_err, cfg_load;
     wire [31:0]      ee_addr, ee_rdata;
     wire [15:0]      ee_wdata, cfg_w0, cfg_w1, cfg_w3, cfg_w4;
 
-    // the processing unit's memory port
-    wire        mem_re, mem_we;
-    wire [15:0] mem_ra, mem_wa;
-    wire [7:0]  mem_wd;
-    wire [15:0] e_addr = mem_we ? mem_wa : mem_ra;
-    wire        e_isreg = (e_addr[15:12] == 4'd0);
+    // the processing unit's memory port: a read and a write in any cycle
+    wire        mr_en, mw_en;
+    wire [15:0] mr_addr, mw_addr;
+    wire [7:0]  mw_data, mw_mask;
+    wire        r_isreg = (mr_addr[15:12] == 4'd0);
+    wire        w_isreg = (mw_addr[15:12] == 4'd0);
 
     // the application's access, as its bus sequencer makes it
     reg         p_go;                   // one cycle: the access is made now
@@ -103,8 +105,9 @@ module esc_top #(
     esc_regs #(.NP(NP), .NF(NF), .NS(NS), .RAM_KB((RAM_BYTES + 1023) / 1024), .ESC_TYPE(ESC_TYPE),
                .ESC_REV(ESC_REV), .ESC_BUILD(ESC_BUILD), .HW_ESM(HW_ESM)) u_regs (
         .clk(clk), .rst_n(rst_n),
-        .er_addr(e_addr[11:0]), .er_en(mem_re && e_isreg),
-        .ew_addr(e_addr[11:0]), .ew_en(mem_we && e_isreg), .ew_data(mem_wd),
+        .er_addr(mr_addr[11:0]), .er_en(mr_en && r_isreg),
+        // a register is written by the byte: a write of some of its bits is not taken
+        .ew_addr(mw_addr[11:0]), .ew_en(mw_en && w_isreg && mw_mask == 8'hFF), .ew_data(mw_data),
         .ew_ack(reg_wok), .e_commit(e_commit), .e_discard(e_discard),
         .p_addr(pdi_addr[11:0]), .p_rreq(p_rreq), .p_rgnt(p_rgnt), .p_wr(p_reg_wr), .p_wdata(pdi_wdata),
         .rd_data(reg_rd),
@@ -151,18 +154,22 @@ module esc_top #(
     endgenerate
 
     // ------------------------------------------- SyncManagers and the memory
-    wire [NS-1:0]   se_hit, se_ok, sp_hit, sp_ok;
-    wire [2*NS-1:0] se_buf, sp_buf;
-    wire            e_isram = (e_addr >= 16'h1000) && ((e_addr - 16'h1000) < RAM_BYTES);
+    wire [NS-1:0]   sr_hit, sr_ok, sw_hit, sw_ok, sp_hit, sp_ok;
+    wire [2*NS-1:0] sr_buf, sw_buf, sp_buf;
+    wire            r_isram = (mr_addr >= 16'h1000) && ((mr_addr - 16'h1000) < RAM_BYTES);
+    wire            w_isram = (mw_addr >= 16'h1000) && ((mw_addr - 16'h1000) < RAM_BYTES);
     wire            p_isram = (pdi_addr >= 16'h1000) && ((pdi_addr - 16'h1000) < RAM_BYTES);
+    wire            wq_full;
     genvar g;
     generate
         for (g = 0; g < NS; g = g + 1) begin : g_sm
             esc_sm u_sm (
                 .clk(clk), .rst_n(rst_n),
                 .start(sm_start[16*g +: 16]), .len(sm_len[16*g +: 16]), .ctrl(sm_ctrl[8*g +: 8]), .act(sm_act[g]),
-                .e_addr(e_addr), .e_rd(mem_re && e_isram), .e_wr(mem_we && e_isram),
-                .e_hit(se_hit[g]), .e_ok(se_ok[g]), .e_buf(se_buf[2*g +: 2]),
+                .e_raddr(mr_addr), .e_rd(mr_en && r_isram),
+                .e_rhit(sr_hit[g]), .e_rok(sr_ok[g]), .e_rbuf(sr_buf[2*g +: 2]),
+                .e_waddr(mw_addr), .e_wr(mw_en && w_isram && !wq_full),
+                .e_whit(sw_hit[g]), .e_wok(sw_ok[g]), .e_wbuf(sw_buf[2*g +: 2]),
                 .e_commit(e_commit), .e_discard(e_discard),
                 .p_addr(pdi_addr), .p_rd(p_go && !pdi_we && p_isram), .p_wr(p_go && pdi_we && p_isram),
                 .p_hit(sp_hit[g]), .p_ok(sp_ok[g]), .p_buf(sp_buf[2*g +: 2]),
@@ -174,45 +181,85 @@ module esc_top #(
 
     // the first SyncManager that has the address decides, and says which of
     // its buffers the access goes to
-    reg         e_smhit, e_smok, p_smhit, p_smok;
-    reg  [16:0] e_off, p_off;
+    reg         r_smhit, r_smok, w_smhit, w_smok, p_smhit, p_smok;
+    reg  [16:0] r_off, w_off, p_off;
+    function [16:0] buf_off(input [1:0] which, input [15:0] len);
+        buf_off = (which == 2'd0) ? 17'd0 : (which == 2'd1) ? {1'b0, len} : {len, 1'b0};
+    endfunction
     integer k;
     always @* begin
-        e_smhit = 1'b0; e_smok = 1'b0; e_off = 17'd0;
+        r_smhit = 1'b0; r_smok = 1'b0; r_off = 17'd0;
+        w_smhit = 1'b0; w_smok = 1'b0; w_off = 17'd0;
         p_smhit = 1'b0; p_smok = 1'b0; p_off = 17'd0;
         for (k = NS - 1; k >= 0; k = k - 1) begin
-            if (se_hit[k]) begin
-                e_smhit = 1'b1; e_smok = se_ok[k];
-                e_off = (se_buf[2*k +: 2] == 2'd0) ? 17'd0 : (se_buf[2*k +: 2] == 2'd1) ? {1'b0, sm_len[16*k +: 16]}
-                                                           : {sm_len[16*k +: 16], 1'b0};
-            end
-            if (sp_hit[k]) begin
-                p_smhit = 1'b1; p_smok = sp_ok[k];
-                p_off = (sp_buf[2*k +: 2] == 2'd0) ? 17'd0 : (sp_buf[2*k +: 2] == 2'd1) ? {1'b0, sm_len[16*k +: 16]}
-                                                           : {sm_len[16*k +: 16], 1'b0};
-            end
+            if (sr_hit[k]) begin r_smhit = 1'b1; r_smok = sr_ok[k]; r_off = buf_off(sr_buf[2*k +: 2], sm_len[16*k +: 16]); end
+            if (sw_hit[k]) begin w_smhit = 1'b1; w_smok = sw_ok[k]; w_off = buf_off(sw_buf[2*k +: 2], sm_len[16*k +: 16]); end
+            if (sp_hit[k]) begin p_smhit = 1'b1; p_smok = sp_ok[k]; p_off = buf_off(sp_buf[2*k +: 2], sm_len[16*k +: 16]); end
         end
     end
-    wire [17:0] e_ramx = {2'd0, e_addr} - 18'h1000 + {1'b0, e_off};
+    wire [17:0] r_ramx = {2'd0, mr_addr} - 18'h1000 + {1'b0, r_off};
+    wire [17:0] w_ramx = {2'd0, mw_addr} - 18'h1000 + {1'b0, w_off};
     wire [17:0] p_ramx = {2'd0, pdi_addr} - 18'h1000 + {1'b0, p_off};
-    wire        e_ram_ok = e_isram && (!e_smhit || e_smok) && (e_ramx < RAM_BYTES);
+    wire        r_ram_ok = r_isram && (!r_smhit || r_smok) && (r_ramx < RAM_BYTES);
+    wire        w_ram_ok = w_isram && (!w_smhit || w_smok) && (w_ramx < RAM_BYTES);
     wire        p_ram_ok = p_isram && (!p_smhit || p_smok) && (p_ramx < RAM_BYTES);
 
+    // The master's port of the memory does one thing a cycle, and its reads
+    // cannot wait: they go first.  Its writes go through a queue, each with
+    // the place its SyncManager gave it when it was let in, and are made in
+    // the cycles that have no read.  What a frame wrote is taken over, or
+    // dropped, when the queue is empty.
+    //
+    // A byte of a datagram comes every other cycle and brings two fetches and
+    // two writes at most.  A mapping that goes on takes one of each, so the
+    // queue neither grows nor shrinks; it grows where mappings begin, end or
+    // meet in a byte, by two at most, and four FMMUs have few such bytes in a
+    // datagram; between datagrams there are twenty cycles and more without a
+    // read.  Eight places are not filled by mappings a master makes.  If they
+    // are, the write is refused and the processing unit told (mw_full): the
+    // datagram's working counter then does not count its writes.
+    localparam QW = $clog2(WQ);
+    reg  [RAM_AW+15:0] wq [0:WQ-1];
+    reg  [QW-1:0] wq_r, wq_w;
+    reg  [QW:0]   wq_n;
+    reg         c_pend, d_pend;
+    assign wq_full = (wq_n == WQ);
+    wire        ram_rd = mr_en && r_ram_ok;
+    wire        wq_push = mw_en && w_ram_ok && !wq_full;
+    wire        wq_pop = !ram_rd && (wq_n != {(QW+1){1'b0}});
+    wire        mw_full = mw_en && w_ram_ok && wq_full;
+    wire [RAM_AW+15:0] wq_head = wq[wq_r];
     wire [7:0] ram_a, ram_b;
     esc_ram #(.AW(RAM_AW)) u_ram (
         .clk(clk),
-        .a_en((mem_re || mem_we) && e_ram_ok), .a_we(mem_we), .a_addr(e_ramx[RAM_AW-1:0]), .a_din(mem_wd), .a_dout(ram_a),
+        .a_en(ram_rd || wq_pop), .a_we(!ram_rd), .a_addr(ram_rd ? r_ramx[RAM_AW-1:0] : wq_head[RAM_AW+15:16]),
+        .a_din(wq_head[15:8]), .a_bm(wq_head[7:0]), .a_dout(ram_a),
         .b_en(p_go && p_ram_ok), .b_we(pdi_we), .b_addr(p_ramx[RAM_AW-1:0]), .b_din(pdi_wdata), .b_dout(ram_b)
     );
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) begin
+            wq_r <= {QW{1'b0}}; wq_w <= {QW{1'b0}}; wq_n <= {(QW+1){1'b0}}; c_pend <= 1'b0; d_pend <= 1'b0;
+            e_commit <= 1'b0; e_discard <= 1'b0;
+        end else begin
+            if (wq_push) begin wq[wq_w] <= {w_ramx[RAM_AW-1:0], mw_data, mw_mask}; wq_w <= wq_w + 1'b1; end
+            if (wq_pop) wq_r <= wq_r + 1'b1;
+            wq_n <= wq_n + {{QW{1'b0}}, wq_push} - {{QW{1'b0}}, wq_pop};
+            e_commit <= 1'b0; e_discard <= 1'b0;
+            if (pu_commit) c_pend <= 1'b1;
+            if (pu_discard) d_pend <= 1'b1;
+            if ((c_pend || d_pend) && wq_n == {(QW+1){1'b0}} && !wq_push) begin
+                e_commit <= c_pend; e_discard <= d_pend; c_pend <= 1'b0; d_pend <= 1'b0;
+            end
+        end
 
     // every register address can be read; a write counts where it is allowed
-    reg  e_rok_q, e_rreg_q;
+    reg  r_ok_q, r_reg_q;
     always @(posedge clk or negedge rst_n)
-        if (!rst_n) begin e_rok_q <= 1'b0; e_rreg_q <= 1'b0; end
-        else begin e_rok_q <= mem_re && (e_isreg || e_ram_ok); e_rreg_q <= e_isreg; end
-    wire [7:0] mem_rdata = e_rreg_q ? reg_rd : ram_a;
-    wire       mem_rok = e_rok_q;
-    wire       mem_wok = mem_we && (e_isreg ? reg_wok : e_ram_ok);
+        if (!rst_n) begin r_ok_q <= 1'b0; r_reg_q <= 1'b0; end
+        else begin r_ok_q <= mr_en && (r_isreg || r_ram_ok); r_reg_q <= r_isreg; end
+    wire [7:0] mr_data = r_reg_q ? reg_rd : ram_a;
+    wire       mr_ok = r_ok_q;
+    wire       mw_ok = mw_en && (w_isreg ? (reg_wok && mw_mask == 8'hFF) : (w_ram_ok && !wq_full));
 
     // ---------------------------------------------- the application's bus
     // pdi_cs with the address (and data) is held until pdi_ack, then taken
@@ -322,9 +369,9 @@ module esc_top #(
         .station_addr(station_addr), .station_alias(station_alias), .alias_en(alias_en),
         .fwd_rule(fwd_rule), .port0_closed(closed[0]), .irq_field(irq_field),
         .fm_ls(fm_ls), .fm_len(fm_len), .fm_ps(fm_ps), .fm_bits(fm_bits), .fm_type(fm_type), .fm_act(fm_act),
-        .mem_re(mem_re), .mem_ra(mem_ra), .mem_rdata(mem_rdata), .mem_rok(mem_rok),
-        .mem_we(mem_we), .mem_wa(mem_wa), .mem_wd(mem_wd), .mem_wok(mem_wok),
-        .e_commit(e_commit), .e_discard(e_discard), .ev_puerr(ev_puerr), .busy(pu_busy)
+        .mr_en(mr_en), .mr_addr(mr_addr), .mr_data(mr_data), .mr_ok(mr_ok),
+        .mw_en(mw_en), .mw_addr(mw_addr), .mw_data(mw_data), .mw_mask(mw_mask), .mw_ok(mw_ok), .mw_full(mw_full),
+        .e_commit(pu_commit), .e_discard(pu_discard), .ev_puerr(ev_puerr), .busy(pu_busy)
     );
 endmodule
 `default_nettype wire

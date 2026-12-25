@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 D. Kevin Cameron
 // Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
 // The process memory: two ports, each reading or writing one byte a cycle,
-// data out the cycle after.  Port A is the master's, port B the application's.
+// data out the cycle after.  Port A is the master's, and writes under a mask
+// of bits (an FMMU maps bits); port B is the application's.
 // A model for simulation and for synthesis to flip-flops at small sizes; for a
 // product it is one of the PDK's two-port SRAMs behind the same pins.
 `default_nettype none
@@ -14,6 +15,7 @@ module esc_ram #(
     input  wire          a_we,
     input  wire [AW-1:0] a_addr,
     input  wire [7:0]    a_din,
+    input  wire [7:0]    a_bm,          // the bits a write changes
     output reg  [7:0]    a_dout,
     input  wire          b_en,
     input  wire          b_we,
@@ -28,7 +30,7 @@ module esc_ram #(
 `endif
     always @(posedge clk) begin
         if (a_en) begin
-            if (a_we) mem[a_addr] <= a_din;
+            if (a_we) mem[a_addr] <= (mem[a_addr] & ~a_bm) | (a_din & a_bm);
             else a_dout <= mem[a_addr];
         end
     end

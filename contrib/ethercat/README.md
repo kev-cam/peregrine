@@ -41,9 +41,13 @@ event or run free.
 
 **Not there either, and not asked for:**
 
-- FMMUs map by the byte only (the feature register says so). An FMMU set to
-  begin or end inside a byte does not match. Masters that pack single bits
-  of several slaves into one byte will not work with it.
+- FMMUs map bits, with two limits. The FMMUs of one direction that meet in
+  one logical byte may need two physical bytes between them that the byte
+  before did not leave (a controller with a faster clock inside has time for
+  more): three that read from three places in one byte are too many. What
+  is over is not done, and the datagram's working counter then does not
+  count that direction, so a master sees it and gets no wrong data unawares.
+  And a register is written through an FMMU by whole bytes only.
 - EtherCAT in UDP is not recognised (EtherType 0x88A4 only, with or without
   one VLAN tag).
 - No MII management interface, no register write protection (0x0020,
@@ -68,11 +72,25 @@ with a right check sequence, as the standard has it; a frame that came
 damaged changes nothing, is sent on with a wrong check sequence and one
 nibble more, and the next station counts it as forwarded.
 
+An FMMU maps a run of logical bits on a run of physical ones that begins at
+any bit, so a logical byte is eight bits out of two physical bytes, and what
+is written goes to bits of two. The processing unit has two fetches and two
+writes for each byte that passes; a mapping keeps the upper of its two
+physical bytes for the next logical byte, and holds back the bits for a
+physical byte until the next logical byte has completed it, so that a byte
+of a SyncManager's buffer is written once. The master's reads go to the
+memory first; its writes wait their turn in a queue of eight, and a frame's
+effect is taken over when the queue is empty. A mapping that goes on needs
+one fetch and one write a byte, which the queue keeps up with; it fills
+only where mappings begin, end and meet, and a write that finds it full is
+refused and the datagram's writes not counted.
+
 The process memory has two ports, the master's and the application's, each
 reading or writing a byte in a clock period. `rtl/esc_ram.v` is a model;
 `rtl/sg13g2/esc_ram.v` has the same pins on two of the PDK's two-port SRAMs
-(`RM_IHPSG13_2P_512x8`, 1 kB), and the 70 tests of one controller pass with
-the PDK's Verilog model of them (`make build/esc_sim_sram`). The macros do
+(`RM_IHPSG13_2P_512x8`, 1 kB), and the tests of one controller pass with the
+PDK's Verilog model of them (`make build/esc_sim_sram`), the writes under a
+mask of bits included. The macros do
 nothing about both ports at one address in the same cycle.
 
 ### Numbers
@@ -82,15 +100,20 @@ yosys (no placement, no wires):
 
 | | |
 |---|---|
-| controller | 19 478 cells, 3 751 flip-flops, 0.346 mm2 of cells |
+| controller | 26 792 cells, 4 604 flip-flops, 0.453 mm2 of cells |
 | process memory, 1 kB | not in that: two `RM_IHPSG13_2P_512x8`, 0.115 mm2 |
 | link adapter, one port | 936 cells, 150 flip-flops, 0.015 mm2 |
-| a die's logic: the controller and two adapters | 21 982 cells, 4 047 flip-flops, 0.377 mm2 of cells |
+| a die's logic: the controller and two adapters | 28 658 cells, 4 900 flip-flops, 0.482 mm2 of cells |
 | the two macros | not built: 0.146 mm2 each is what their views allow, a coil of 180 um in it |
-| timing at 25 MHz, before placement | worst slack 18.1 ns typical, 10.6 ns at 1.08 V and 125 C |
+| timing at 25 MHz | see the die below: this netlist has no buffers, and one gate in it drives 305 others |
 
 Most of the flip-flops are the registers a master writes, each with its
-shadow. Nothing has been placed or routed.
+shadow. Mapping bits and not bytes is over a quarter of the cells: with
+FMMUs by the byte the controller was 19 478. `make sta` times this netlist
+as it is (6.6 ns of slack at the typical corner, 6.0 ns short at 1.08 V and
+125 C), which says little: the path is from the application's address
+through the one gate that selects among the registers for 305 others, and
+place and route gives such nets their buffers.
 
 ### A die, placed and routed
 
@@ -104,24 +127,36 @@ memory at the top.
 
 | | |
 |---|---|
-| cells | 22 674 from synthesis; 2 219 buffers added for long and heavy nets, 792 for the clocks |
-| core used | 49% (0.83 mm2 of cells and macros in 1.7 mm2) |
-| clock skew | 0.07 ns on the 25 MHz clock |
-| timing with the wires estimated from global routing | worst slack 19.8 ns of 40 (typical corner); hold met by 0.03 ns after repair |
-| routing | 1.88 m of wire on Metal2 to Metal5, 190 192 vias, no violation left by the router after seven passes |
+| cells | 29 479 from synthesis; 2 813 buffers added for long and heavy nets, 1 466 for the clocks |
+| core used | 56% (0.95 mm2 of cells and macros in 1.7 mm2) |
+| clock skew | 0.05 ns on the 25 MHz clock |
+| the 25 MHz clock's paths, wires estimated from global routing | worst slack 18.0 ns of 40 (typical corner) |
+| the routed die timed afresh (`make corner`), wires estimated from the placement, typical corner | 24.0 ns on the 25 MHz clock, 15.5 ns of the half period on the macros' receive clocks; hold met by 0.02 ns |
+| the same at 1.08 V and 125 C | 20.0 ns and 14.2 ns; hold misses by 0.02 ns |
+| routing | 2.33 m of wire on Metal2 to Metal5, 251 823 vias, no violation left by the router after seven passes |
 | over the macros' inductors and their margins | nothing of the chip's on any layer (`pnr/check_clear.py`) |
 
 ![The die placed and routed: logic round the two SRAMs at the top and between the two SERDES macros at left and right; over each macro only the power straps that reach its supply pins, and nothing over the part with the inductor](doc/die_routed.png)
 
 Hold needed repair because the macro's Liberty view assumes 0.5 ns of hold
-at its data pins, which a register next to it does not give by itself. The
-cells have to be spread (a placement density of 0.40) and part of each
-layer's tracks kept back from the global router: packed tighter, the
-detailed router was left with thousands of shorts on Metal2.
+at its data pins, which a register next to it does not give by itself; it
+was repaired at the typical corner only, and at the slow one a path is
+0.02 ns short. The cells have to be spread (a placement density of 0.40)
+and part of each layer's tracks kept back from the global router: packed
+tighter, the detailed router was left with thousands of shorts on Metal2.
 
-Not done on it: timing at the slow corner and with extracted wires, antenna
-repair, fill, and the PDK's design-rule check of the result (the router's
-"no violation" is of its own rules). The macros in it are frames, and the
+The words from a macro change on its receive clock's falling edge, by its
+Liberty view, so the registers that take them have half a period. OpenROAD's
+reports in the session that built the clock trees leave those paths out;
+`pnr/corner.tcl` reads the routed die back and times all of it, at either
+corner. The slow corner's figures are of cells placed and buffered for the
+typical one, with wires estimated from the placement: by that estimate the
+25 MHz clock has 24.0 ns at the typical corner, where the global router's
+wires leave 18.0.
+
+Not done on it: buffering and hold repair for the slow corner, timing with
+extracted wires, antenna repair, fill, and the PDK's design-rule check of
+the result (the router's "no violation" is of its own rules). The macros in it are frames, and the
 SRAMs' supplies are connected by the power grid's defaults, unchecked.
 
 ## The die-to-die link
@@ -156,7 +191,7 @@ states.
 ## How it has been checked
 
 `make` builds the simulators (Verilator) and has `pgrin` write the macro's
-views; `make test` runs 92 tests in ten seconds:
+views; `make test` runs 109 tests in a quarter of a minute:
 
 - frames: addressing, the working counter for every kind of command, what is
   changed on the way, damaged frames, frames that are not EtherCAT, short
@@ -164,7 +199,17 @@ views; `make test` runs 92 tests in ten seconds:
 - ports: the way round, loop control, a port that loses its link, a frame
   that circulates, clocks that differ;
 - process data: both SyncManager modes from both sides, a reader that is
-  overtaken by the writer, FMMUs;
+  overtaken by the writer;
+- FMMUs: 650 datagrams over mappings drawn at random (bit offsets, lengths,
+  FMMUs that meet in a byte and overlap) against an account of the standard
+  that looks up every bit on its own (`sim/fmmuref.py`): the data returned,
+  the working counter and the memory afterwards; 80 frames of several such
+  datagrams, each seeing what the one before wrote; the mappings masters
+  make (bits packed after another slave's, a SyncManager under shifted bits,
+  a register's bit among the inputs); and where more is asked than the
+  controller does (120 mappings past the limit of two a byte, and a build
+  with two places in the write queue), that what is not done whole is not
+  counted;
 - the state machine, the watchdog, the EEPROM;
 - two dies joined by the link: bring-up, every nibble, longest frames with
   the least gap between clocks 200 ppm apart, a die that goes away and comes

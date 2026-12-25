@@ -208,10 +208,8 @@ class TestFmmu(PD):
         self.assertEqual(self.lrw(LRD, 0x00010005, b"\x00"), (b"\x00", 0))
         self.assertEqual(self.lrw(LRW, 0x00010004, b"\x00\x00"), (b"\xa5\x5a", 1))     # the inputs alone
 
-    def test_a_mapping_that_is_off_or_not_by_the_byte(self):
+    def test_a_mapping_that_is_off(self):
         fmmu_set(self.m, 0, 0x00010000, 4, 0x1000, 2, act=0)
-        self.assertEqual(self.lrw(LWR, 0x00010000, bytes(4))[1], 0)
-        fmmu_set(self.m, 0, 0x00010000, 4, 0x1000, 2, lsb=4)
         self.assertEqual(self.lrw(LWR, 0x00010000, bytes(4))[1], 0)
         fmmu_set(self.m, 0, 0x00010000, 4, 0x1000, 2)
         self.assertEqual(self.lrw(LWR, 0x00010000, bytes(4))[1], 1)

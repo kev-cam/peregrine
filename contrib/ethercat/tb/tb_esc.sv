@@ -10,6 +10,7 @@ module tb_esc;
     parameter int NS = 4;
     parameter int RAM_AW = 10;
     parameter int HW_ESM = 1;
+    parameter int WQ = 8;
     parameter bit EE_TWO_BYTE = 0;
 
     import "DPI-C" function int  tb_cfg(input int what);          // 0: output bytes, 1: input bytes
@@ -39,7 +40,7 @@ module tb_esc;
 
     tb_eeprom #(.TWO_BYTE(EE_TWO_BYTE)) u_ee (.scl(scl), .sda(sda), .sda_oe(sda_ee));
 
-    esc_top #(.NP(NP), .NF(NF), .NS(NS), .RAM_AW(RAM_AW), .SII_DIV(2), .HW_ESM(HW_ESM), .OP_WAIT(14)) dut (
+    esc_top #(.NP(NP), .NF(NF), .NS(NS), .RAM_AW(RAM_AW), .SII_DIV(2), .HW_ESM(HW_ESM), .OP_WAIT(14), .WQ(WQ)) dut (
         .clk(clk), .rst_n(rst_n),
         .rx_clk(rx_clk), .rx_dv(rx_dv), .rx_er(rx_er), .rxd(rxd), .tx_en(tx_en), .txd(txd), .link(link),
         .frame_soon(frame_soon),

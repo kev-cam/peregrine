@@ -10,6 +10,7 @@ module esc_ram #(parameter AW = 10) (
     input  wire          a_we,
     input  wire [AW-1:0] a_addr,
     input  wire [7:0]    a_din,
+    input  wire [7:0]    a_bm,
     output wire [7:0]    a_dout,
     input  wire          b_en,
     input  wire          b_we,

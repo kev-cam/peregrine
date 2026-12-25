@@ -14,9 +14,10 @@ from ecat import (APRD, APRW, APWR, ARMW, BRD, BRW, BWR, FPRD, FPRW, FPWR, FRMW,
 class Case(unittest.TestCase):
     EEPROM = None
     LINKS = (0,)
+    PROG = None                                 # another build of the model than the usual one
 
     def setUp(self):
-        self.s = Sim(self.EEPROM)
+        self.s = Sim(self.EEPROM, prog=self.PROG)
         for p in self.LINKS:
             self.s.link(p, 1)
         self.s.run(400000)                      # the EEPROM is read at the simulation's fast I2C clock
@@ -35,7 +36,7 @@ class TestIdentity(Case):
         self.assertEqual(ports, 0x0F)                       # two ports, both MII
         self.assertEqual(features & 0x0004, 0)              # no distributed clocks
         self.assertEqual(features & 0x0008, 0)              # and no 64 bit ones
-        self.assertEqual(features & 0x0001, 1)              # FMMUs by the byte
+        self.assertEqual(features & 0x0001, 0)              # FMMUs map bits
         self.assertEqual(features & 0x0080, 0x80)           # errors forwarded are counted apart
 
     def test_the_distributed_clock_registers_are_not_there(self):
