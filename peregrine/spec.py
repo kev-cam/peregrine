@@ -123,6 +123,10 @@ class LinkSpec:
     xtalk_db: float = None           # dB, or: the crosstalk the two neighbours give at Nyquist
     xtalk_skew: float = 0.1          # UI, how far a neighbour's data edges may sit from this lane's
     lane_skew: float = 0.0           # UI, how far the lane may sit from where its alignment puts it
+    bidir: bool = False              # both directions on the one line at once: each end drives it and
+                                     # listens, taking a replica of its own drive off what it hears
+    echo_gain: float = 0.02          # relative error of that replica's size
+    echo_skew: float = 0.02          # UI, and how far it is from its drive in time
     lanes: int = 1                   # lanes of a module on one timing generator and one alignment
     mm_offset: float = 0.0           # V rms, offset of a matcher's reading (its comparator's included)
     mm_gain: float = 0.0             # rms, relative error of a matcher's gain
@@ -171,6 +175,30 @@ class LinkSpec:
                                      # takes a bit on each edge of a clock at half the bit rate
     pattern: int = 0                 # the order of the test pattern the IP makes for itself (a
                                      # pseudo-random sequence of 2**order - 1 bits); 0 = none
+
+    # The ends of the line.  With both directions on it each pad carries a
+    # driver and a receiver, and the far driver's output resistance, to its
+    # level, is what ends the line: the level is taken at rest, mid-swing.
+    @property
+    def c_pad_tx(self):
+        """F at the pad a symbol is sent from."""
+        return self.c_tx + (self.c_rx if self.bidir else 0.0)
+
+    @property
+    def c_pad_rx(self):
+        """F at the pad it is received at."""
+        return self.c_rx + (self.c_tx if self.bidir else 0.0)
+
+    @property
+    def r_end(self):
+        """ohm that ends the line at the receiver: the termination, or the
+        driver that stands there too; 0 = none."""
+        return self.r_tx if self.bidir else self.r_term
+
+    @property
+    def v_end(self):
+        """V that it returns to."""
+        return self.swing / 2.0 if self.bidir else self.v_term
 
     @property
     def mismatch(self):
@@ -316,6 +344,12 @@ class LinkSpec:
             raise ValueError("xtalk_skew must be between 0 and 0.5 UI")
         if not 0.0 <= self.lane_skew <= 0.25:
             raise ValueError("lane_skew must be between 0 and 0.25 UI")
+        if not 0.0 <= self.echo_gain < 0.5 or not 0.0 <= self.echo_skew <= 0.25:
+            raise ValueError("echo_gain is a fraction under 0.5 and echo_skew at most 0.25 UI")
+        if self.bidir and (self.lanes > 1 or self.mismatch or self.trim_steps > 0 or self.repair > 0):
+            # A module's analysis (lanes.py) does not have the echo in it yet.
+            raise ValueError("both directions on a line (bidir) are worked out for a lane on its own: "
+                             "not with lanes > 1, matchers' errors, trims or repair")
         if not 1 <= self.lanes <= 128:
             raise ValueError("lanes must be between 1 and 128")
         if self.mm_offset < 0 or self.mm_gain < 0 or self.mm_swing < 0:

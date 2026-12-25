@@ -1421,6 +1421,60 @@ known. The receiver has a second tree for the "dubious" tags, which doubles
 the first's figures. The pattern generator has no checker at the other end:
 the testbench checks what is received.
 
+## Both directions on one line
+
+`--bidir` puts both directions on the one line at once: each end drives it
+and listens, and takes a replica of its own drive off what it hears.
+
+```sh
+./pgrin gen --name d2d --rate 200M --process sg13g2 --word 8 --ser tree --des tree --bidir
+```
+
+What changes in the design:
+
+- **The other end's driver ends the line.** Each pad carries a driver and a
+  receiver, so both pad capacitances are at each end, and the line is ended
+  by the far driver's output resistance to its level (a termination given
+  with `--r-term` is not used). The symbols arrive at half the size.
+- **A receiver hears its own end.** A symbol of its own driver is at its pad
+  at once and larger than the other end's (117 mV beside 82 mV on 2 mm of
+  interposer), and it is on this end's clock, not on the clock of the
+  symbols received. A replica takes it off. What the replica leaves, for a
+  replica wrong in size by `--echo-gain` (2% unless given) and in time by
+  `--echo-skew` (0.02 UI), is treated as the neighbours' crosstalk is: its
+  worst data at the worst place in the symbol comes off the margin. Every
+  place counts, the two clocks being what they are, and of large or small
+  and early or late the worst is taken.
+- **Neighbours that drive at this end** add to that with nothing to take
+  them off, when the lane has neighbours (`--xtalk-db`).
+- **The line is held between two drivers.** Half the time they are at
+  different levels, with the swing across both output resistances and the
+  line, whatever the rate.
+
+For that link (200 Mb/s, 2 mm of interposer, 0.4 V swing):
+
+| | worst margin | line energy for a bit |
+|---|---|---|
+| one direction | 99.9 mV, 41.3 sigma | 20 fJ |
+| both, the replica exact | 88.2 mV, 21.1 sigma | 2.07 pJ |
+| both, the replica 2% and 0.02 UI off | 79.2 mV, 18.8 sigma | 2.07 pJ |
+| both, the replica 5% and 0.05 UI off | 65.5 mV, 15.4 sigma | 2.07 pJ |
+
+So the margin is there, with sigmas to spare over the 8 that the target
+takes, and the cost is the line's standing current: 0.41 mW for each
+direction, nearly all of it standing, where one direction on an
+unterminated line takes 4 uW at this rate. At 4 Gb/s the same line gives
+18.8 sigma both ways, at 115 fJ for a bit (0.46 mW).
+
+What this is and is not. It is the engine's estimate with a bound for the
+echo, tested against a search over every place and against the dividers the
+line makes. The replica and its subtraction are not designed, and its noise
+is not counted. The model written (`vams/`) is of one direction with the
+other end's driver at rest: it has the line as both directions load it and
+no echo, so `pgrin check` checks that direction alone. A module of lanes,
+matchers with errors, trims and the repair are not worked out with both
+directions and are refused.
+
 ## A link as a hard macro
 
 `pgrin macro DIR` writes one end of a generated link as a hard macro, in the
@@ -1430,6 +1484,7 @@ box, a model, a layout (GDS) and a netlist (CDL), into `DIR/macro`.
 ```sh
 ./pgrin gen --name d2d --rate 200M --process sg13g2 --word 8 --ser tree --des tree
 ./pgrin macro d2d --bidir --inductor 180     # both directions on one pair; a coil of 180 um in it
+                                             # (a link generated with --bidir has the one pair anyway)
 ```
 
 **What they are today is the macro's outside.** The circuits of a whole
@@ -1475,10 +1530,9 @@ The model has the pins' behaviour and not the circuit's: both directions on
 the pair as a line of three states, a recovered clock that follows the other
 end's, lock after 2000 bits of training pattern and gone when the line stops
 changing. It says nothing of margins, of noise or of the echo of the macro's
-own transmitter. The engine and the Verilog-AMS model are of one direction
-on a pair: both directions at once, and what that costs (half the swing at
-the receiver, and whatever of the macro's own drive is not subtracted), are
-not in them yet.
+own transmitter: those are the engine's (see "Both directions on one line"),
+for a link generated with `--bidir`, whose macro then has the one pair
+without being told.
 
 ## How it has been checked
 
@@ -2089,9 +2143,10 @@ which `pgrin twin` puts in the `twins` directory).
   simulator.
 - A transceiver macro's inside. `pgrin macro` writes the six views of one,
   and they are its outside: an allowance for a size, assumed timing, a frame
-  for a layout, a netlist with no devices. Both directions on one pair are
-  in the macro's pins and its model, and not in the engine or the
-  Verilog-AMS model.
+  for a layout, a netlist with no devices.
+- Both directions on a line beyond the engine's estimate: the replica of a
+  driver's own drive and its subtraction as circuits, the Verilog-AMS model
+  with both ends sending, and modules, trims and repair with it.
 - Twins of the other blocks (the generators of the expected waveforms, the
   timing generator, the delay, the alignment loops), corners and mismatch
   for the integrator's, and supply pins on the blocks. The integrator's

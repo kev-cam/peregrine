@@ -492,13 +492,16 @@ def gds(plan):
 
 # --------------------------------------------------------------------- write
 
-def write(ip_dir, name=None, bidir=False, inductors=(), keepout=40.0, core=(300.0, 200.0)):
+def write(ip_dir, name=None, bidir=None, inductors=(), keepout=40.0, core=(300.0, 200.0)):
     """Write the views of the IP in `ip_dir` as a macro into ip_dir/macro;
-    the record (dict) of what was written."""
+    the record (dict) of what was written.  bidir: both directions on one
+    pair; None = as the link was generated."""
     from .check import load
     _, ip, _ = load(ip_dir)
     spec = ip["spec"]
     rate, word = float(spec["rate"]), int(spec["word"])
+    if bidir is None:
+        bidir = bool(spec.get("bidir", False))
     name = name or spec["name"] + "_serdes"
     ref_mhz = rate / word / 1e6
     plan = Plan(name, word=word, bidir=bidir, core=core, inductors=inductors, keepout=keepout)

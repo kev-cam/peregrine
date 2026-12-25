@@ -101,6 +101,8 @@ class Design:
     weights: np.ndarray = None      # integration weight over the window
     v_rx: float = 0.0               # variance the receiver's own noise gives a decision, (V^2 s)^2
     v_keep: float = 0.0             # and the keeper of the least margin a comparison of two
+    echo: dict = None               # both directions on the line: what this end's own drive and its
+                                    # neighbours' leave at its receiver (see design_link); None: one way
     report: dict = field(default_factory=dict)
     blocks: dict = field(default_factory=dict)
 
@@ -154,6 +156,7 @@ class _Eval:
         pats = ((np.arange(2 ** nb)[:, None] >> np.arange(nb)[None, :]) & 1) * 2.0 - 1.0
         self.bits = pats                      # column i belongs to offsets[i]
         self.cur = (pats[:, 1] > 0).astype(int)
+        self._echoes = {}                     # echo(): what it gave for a set of statistics
         self.prev = (pats[:, 2] > 0).astype(int) if nb > 2 else np.zeros(len(pats), int)
 
     def rows(self, shift=0):
@@ -197,12 +200,47 @@ class _Eval:
         the worst place counts.  All the lines are taken at their worst
         together.
         """
+        return self._bound(weighted, self.d.xpulses, int(round(self.d.spec.xtalk_skew * self.d.osr)),
+                           shift, max(1, SUB // 2))
+
+    def echo(self, weighted, shift=0):
+        """The same for what this end's own transmitter leaves at its
+        receiver where the line carries both directions, and for the
+        neighbours' transmitters at this end.  They are on this end's clock
+        and the symbols received are on the other end's, so every place in
+        the symbol counts.  Of the ways the replica can be off (large or
+        small, early or late) the worst is taken."""
+        # Every place in the symbol counts, so where the window sits (shift)
+        # makes no difference: the responses are kept cut into symbols for
+        # each place their edges can have (_fold), and the most over the
+        # places is taken.
+        e = self.d.echo
+        key = weighted.tobytes()
+        if key in self._echoes:
+            return self._echoes[key].copy()
+
+        def most(folded):
+            # [place, symbol] of each row's statistic, summed over the symbols
+            return 2.0 * self.d.dt * np.abs(np.tensordot(weighted, folded, axes=([1], [2]))).sum(axis=2).max(axis=1)
+
+        worst = np.zeros(len(weighted))
+        for folded in e["resid"]:
+            worst = np.maximum(worst, most(folded))
+        for folded in e["near"]:
+            worst = worst + most(folded)
+        self._echoes[key] = worst
+        return worst.copy()
+
+    def _bound(self, weighted, pulses, late, shift, step):
+        """Most the symbols of other transmitters, each adding one of
+        `pulses` with either sign, can move the statistics of `weighted`:
+        their edges anywhere up to `late` samples either side of this
+        lane's, looked at every `step` samples."""
         d = self.d
         osr = d.osr
         total = np.zeros(len(weighted))
-        late = int(round(d.spec.xtalk_skew * osr))
-        steps = list(range(0, late + 1, max(1, SUB // 2))) + [late]
-        for x in d.xpulses:
+        steps = list(range(0, late + 1, step)) + [late]
+        for x in pulses:
             worst = np.zeros(len(weighted))
             for ph in sorted(set(steps) | set(-v for v in steps)):
                 first = self.tau_idx + shift - ph
@@ -317,7 +355,63 @@ def _margins(ev, design, used, shift=0, other=False):
             var[m] = v_white + v_slow + v_isi + v_jit + d.v_rx
             if d.xpulses:
                 xt[m] = ev.xtalk(wd[None, :], shift)[0]
+            if d.echo:
+                xt[m] += ev.echo(wd[None, :], shift)[0]
     return margin, np.sqrt(var), dd, xt, lev
+
+
+def _echo_taken(ev, design, used, shift=0):
+    """Per pattern: what of _margins' fourth item is this end's own drive and
+    its neighbours' (zeros where the line carries one direction)."""
+    s, d = design.spec, design
+    out = np.zeros(len(ev.bits))
+    if not d.echo:
+        return out
+    for ctx in d.contexts:
+        sel = (ev.prev == ctx) if s.history else np.ones(len(out), bool)
+        for sym in (0, 1):
+            wd = d.weights * (used[(ctx, sym)] - used[(ctx, 1 - sym)])
+            out[sel & (ev.cur == sym)] = ev.echo(wd[None, :], shift)[0]
+    return out
+
+
+def _fold(x, osr, step):
+    """A response cut into symbols, for each place its edges can have in a
+    symbol: [place, symbol, sample], the places `step` samples apart."""
+    n_sym = len(x) // osr + 2
+    out = np.zeros((osr // step, n_sym, osr))
+    for i, ph in enumerate(range(0, osr, step)):
+        late = np.zeros(n_sym * osr)
+        late[ph:ph + len(x)] = x
+        out[i] = late.reshape(n_sym, osr)
+    return out
+
+
+def _echo(s, osr, t_ctl, dt):
+    """What a receiver has of its own end's transmitters where the line
+    carries both directions: dict(own, resid, near, near_peak).
+
+    own     the pad's response to one symbol of this end's driver: as large
+            as the other end's symbol, and not on its clock.
+    resid   what is left of it when a replica has been taken off, for a
+            replica too large or too small by echo_gain and early or late by
+            echo_skew: one response for each way of being off (none when the
+            replica is taken to be exact), each as _fold cuts it.
+    near    the responses to a symbol of each neighbour's driver at this end,
+            cut the same way.  Nothing takes those off.
+    """
+    own, near, _ = channel.symbol_responses(s, osr, t_ctl, near=True)
+    t = np.arange(len(own) + osr) * dt
+    e = np.concatenate([own, np.zeros(osr)])
+    step = max(1, SUB // 4)
+    resid = []
+    for g in sorted({s.echo_gain, -s.echo_gain}):
+        for late in sorted({s.echo_skew / s.rate, -s.echo_skew / s.rate}):
+            r = e - (1.0 + g) * np.interp(t - late, t, e, left=0.0, right=0.0)
+            if np.abs(r).max() > 0.0:
+                resid.append(_fold(r, osr, step))
+    return dict(own=own, resid=resid, near=[_fold(x, osr, step) for x in near],
+                near_peak=float(max(np.abs(x).max() for x in near)) if near else None)
 
 
 def _figure(ev, design, used, shift=0, quick=False):
@@ -366,6 +460,8 @@ def design_link(spec):
                v_dc=v_dc)
     d.weights = _weights(s, osr, t_ctl, dt)
     d.n_post = int(min(MAX_POST, max(2, len(pulse) // osr)))
+    if s.bidir:
+        d.echo = _echo(s, osr, t_ctl, dt)
 
     # --- where the window sits: the start that gives the widest margin ------
     # The receiver's own noise is a voltage at the integrators' outputs, so
@@ -470,14 +566,20 @@ def design_link(spec):
     margin = sigma = dd = None
     qmin, ber, q_quiet, xt_max = math.inf, 0.0, math.inf, 0.0
     raw, q_next = 0.0, math.inf
+    q_cancelled, echo_max = math.inf, 0.0
     for sign in (+1, -1):
         u = _used_templates(d, levels, g_lock * (1 + sign * eps))
         for k in sorted({0, -k_skew, k_skew}):
             q1, b1, m1, s1, d1, x1, r1, n1 = _figure(ev, d, u, lock_shift + k)
             qmin, ber, raw = min(qmin, q1), max(ber, b1), max(raw, r1)
             q_next = q_next if n1 is None else min(q_next, n1)
-            q_quiet = min(q_quiet, float(((m1 + x1) / np.maximum(s1, 1e-300)).min()))
-            xt_max = max(xt_max, float(x1.max()))
+            # x1 is what the neighbours and, on a line that carries both
+            # directions, this end's own drive take; e1 the second alone.
+            e1 = _echo_taken(ev, d, u, lock_shift + k)
+            q_quiet = min(q_quiet, float(((m1 + x1 - e1) / np.maximum(s1, 1e-300)).min()))
+            xt_max = max(xt_max, float((x1 - e1).max()))
+            q_cancelled = min(q_cancelled, float(((m1 + e1) / np.maximum(s1, 1e-300)).min()))
+            echo_max = max(echo_max, float(e1.max()))
             if margin is None or m1.min() < margin.min():
                 margin, sigma = m1, s1
             dd = d1 if dd is None else np.maximum(dd, d1)
@@ -593,6 +695,15 @@ def design_link(spec):
         xtalk=(dict(k_c=s.xtalk_c / s.c_per_m, k_l=s.xtalk_l / s.l_per_m, q_quiet=q_quiet,
                     v_worst=k_int * xt_max, peak=float(max(np.abs(x).max() for x in xpulses)))
                if xpulses else None),
+        # Both directions on the line: a symbol of this end's own driver at
+        # its pad beside one of the other end's, what the replica is taken
+        # to be off by, the most that can take from a decision (volts at the
+        # integrators), and the margin in sigma if the replica were exact
+        # and no neighbour drove at this end.
+        echo=(dict(own=float(np.abs(d.echo["own"]).max()), signal=float(np.abs(pulse).max()),
+                   gain=s.echo_gain, skew=s.echo_skew, v_worst=k_int * echo_max, q_cancelled=q_cancelled,
+                   near=d.echo["near_peak"])
+              if d.echo else None),
         timing_tolerance=dict(early=t_tol[0], late=t_tol[1]),
         gain_tolerance=dict(low=g_tol[0], high=g_tol[1]),
         module=module,

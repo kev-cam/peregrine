@@ -357,7 +357,7 @@ endmodule
     for line in nodes:
         ends.append("    I(%s) <+ ddt(ctx * V(%s));" % (line[0], line[0]))
         ends.append("    I(%s) <+ ddt(crx * V(%s));" % (line[-1], line[-1]))
-        if s.r_term > 0:
+        if s.r_end > 0:
             ends.append("    I(%s) <+ (V(%s) - vterm) / rterm;" % (line[-1], line[-1]))
     internal = [x for line in nodes for x in line[1:-1]] + [line[-1] for line in nodes[1:]]
     ports = "a, b, a1, a2" if coupled else "a, b"
@@ -381,7 +381,7 @@ endmodule
   parameter real rseg  = {rseg};
   parameter real lseg  = {lseg};
   parameter real cseg  = {cseg};{mutual}
-  parameter real ctx   = {ctx};               // transmitter pad
+  parameter real ctx   = {ctx};               // transmitter pad{both}
   parameter real crx   = {crx};               // receiver pad
   parameter real rterm = {rterm};             // to vterm; not used when unterminated
   parameter real vterm = {vterm};
@@ -393,10 +393,13 @@ endmodule
 """).format(n=n, nseg=ch["n"], len=eng(s.length, "m"), r=num(s.r_per_m), l=num(s.l_per_m),
            c=num(s.c_per_m), cm=num(s.xtalk_c), lm=num(s.xtalk_l), ports=ports,
            internal=", ".join(internal), rseg=num(ch["r"]),
-           lseg=num(ch["l"]), cseg=num(ch["c"]), ctx=num(s.c_tx), crx=num(s.c_rx),
+           lseg=num(ch["l"]), cseg=num(ch["c"]), ctx=num(s.c_pad_tx), crx=num(s.c_pad_rx),
            mutual=("\n  parameter real cmseg = %s;               // to each neighbour"
                    "\n  parameter real lmseg = %s;" % (num(ch["cm"]), num(ch["lm"])) if coupled else ""),
-           rterm=num(s.r_term if s.r_term > 0 else 1.0), vterm=num(s.v_term),
+           rterm=num(s.r_end if s.r_end > 0 else 1.0), vterm=num(s.v_end),
+           both=("\n  // The line carries both directions: each pad has a driver and a receiver on it,"
+                 "\n  // and what ends the line at b is the driver there, at rest at mid-swing.  This"
+                 "\n  // model is of one direction with the other quiet." if s.bidir else ""),
            body="\n".join(body), ends="\n".join(ends))
 
     # ------------------------------------------- expected-waveform generators

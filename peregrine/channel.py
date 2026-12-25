@@ -57,9 +57,10 @@ def aggressors(spec, lane):
     return out
 
 
-def _chain(spec, s, n, r, l, c):
+def _chain(spec, s, n, r, l, c, near=False):
     """V(far pad) / V(driver level) of one line: n pi sections of r, l, c
-    between the driver's resistance and pad and the far pad and termination."""
+    between the driver's resistance and pad and the far pad and what ends the
+    line there.  near: V(the driver's own pad) / V(driver level) instead."""
     # ABCD of the cascade, kept as four arrays.
     a = np.ones_like(s)
     b = np.zeros_like(s)
@@ -74,22 +75,28 @@ def _chain(spec, s, n, r, l, c):
         nonlocal a, b, cc, d
         a, b, cc, d = a + b * y, b, cc + d * y, d
 
-    series(spec.r_tx + 0 * s)
-    shunt(s * spec.c_tx)
+    shunt(s * spec.c_pad_tx)
     for _ in range(n):
         shunt(s * c / 2)
         series(r + s * l)
         shunt(s * c / 2)
-    y_load = s * spec.c_rx
-    if spec.r_term > 0:
-        y_load = y_load + 1.0 / spec.r_term
+    y_load = s * spec.c_pad_rx
+    if spec.r_end > 0:
+        y_load = y_load + 1.0 / spec.r_end
     shunt(y_load)
-    # Open output: V_in = A * V_out.
-    return 1.0 / a
+    # From the driver's pad on, with the far pad open: V_pad = A V_far and
+    # I_pad = C V_far.  The driver's resistance before it makes
+    # V_level = (A + r_tx C) V_far.
+    total = a + spec.r_tx * cc
+    return a / total if near else 1.0 / total
 
 
-def responses(spec, f, lane=None):
+def responses(spec, f, lane=None, near=False):
     """(through, [crosstalk, ...]) at the frequencies f (Hz), without the driver's edge.
+
+    near: the same at the drivers' own end instead, for a line that carries
+    both directions: (V(a driver's own pad) / V(its level), [V(that pad) /
+    V(another line's driver level at the same end), ...]).
 
     through: V(receiver pad) / V(driver's internal level) of line `lane`
     (default: the one the IP is designed on), the other lines quiet.  Chain:
@@ -103,7 +110,7 @@ def responses(spec, f, lane=None):
     s = 2j * np.pi * f
     n, r, l, c = segment_values(spec)
     if not coupled(spec):
-        return _chain(spec, s, n, r, l, c), []
+        return _chain(spec, s, n, r, l, c, near), []
     # Like lines with like ends come apart into modes, each a line on its
     # own.  For a row of m lines the modes are those of a chain of m masses:
     # line i has sin(i k pi / (m + 1)) of mode k, in which a line has
@@ -114,7 +121,7 @@ def responses(spec, f, lane=None):
     k = np.arange(1, m + 1)
     lam = 2.0 * np.cos(k * np.pi / (m + 1))
     share = lambda i: math.sqrt(2.0 / (m + 1)) * np.sin((i + 1) * k * np.pi / (m + 1))
-    chains = [_chain(spec, s, n, r, l + lam_k * lm, c - lam_k * cm) for lam_k in lam]
+    chains = [_chain(spec, s, n, r, l + lam_k * lm, c - lam_k * cm, near) for lam_k in lam]
     mix = lambda j: sum(w * ch for w, ch in zip(share(lane) * share(j), chains))
     return mix(lane), [mix(j) for j in aggressors(spec, lane)]
 
@@ -169,19 +176,19 @@ def coupling_for(spec, xtalk_db):
 
 def dc_gain(spec):
     """Low-frequency V(receiver pad) / V(driver level) about the termination."""
-    if spec.r_term <= 0:
+    if spec.r_end <= 0:
         return 1.0
-    return spec.r_term / (spec.r_tx + spec.r_per_m * spec.length + spec.r_term)
+    return spec.r_end / (spec.r_tx + spec.r_per_m * spec.length + spec.r_end)
 
 
 def rest_level(spec):
     """Receiver pad voltage midway between the two symbols' settled levels."""
-    if spec.r_term <= 0:
+    if spec.r_end <= 0:
         return spec.swing / 2.0
-    return spec.v_term + (spec.swing / 2.0 - spec.v_term) * dc_gain(spec)
+    return spec.v_end + (spec.swing / 2.0 - spec.v_end) * dc_gain(spec)
 
 
-def symbol_responses(spec, osr, t_ctl, lane=None):
+def symbol_responses(spec, osr, t_ctl, lane=None, near=False):
     """Responses at a line's receiver pad to one isolated symbol: (p, xs, dt).
 
     p[i] is the pad voltage, about its resting level, at time i*dt after the
@@ -190,30 +197,40 @@ def symbol_responses(spec, osr, t_ctl, lane=None):
     for each of aggressors(spec, lane), what a symbol of +1 on that line adds
     at this pad, from that line's data edge.  `t_ctl` is the ramp time of the
     control edge that tells a driver to switch.
+
+    near: at the drivers' own end, for a line that carries both directions:
+    p is what a driver's symbol makes of its own pad (the echo its receiver
+    has to take off), and xs what the neighbours' drivers at that end add.
     """
     ui = 1.0 / spec.rate
     dt = ui / osr
     span = 64
+    # A driver's own pad follows its edge at once, faster than the samples
+    # are apart, and the transform then rings a little before the edge: that
+    # comes out at the end of the array.  The last symbol of it is not looked
+    # at, here or where the settled tail is dropped.
+    guard = osr if near else 0
     while True:
         n = span * osr
         f = np.fft.rfftfreq(n, dt)
         # One UI-wide trapezoid with t_ctl edges, starting at t = 0.
         g = ui * np.sinc(f * ui) * np.sinc(f * t_ctl) * np.exp(-1j * np.pi * f * (ui + t_ctl))
         g = g / (1.0 + 2j * np.pi * f * spec.t_edge) / dt * (spec.swing / 2.0)
-        thru, xts = responses(spec, f, lane)
+        thru, xts = responses(spec, f, lane, near)
         p = np.fft.irfft(g * thru, n)
         xs = [np.fft.irfft(g * xt, n) for xt in xts]
         peak = np.max(np.abs(p))
-        tail = np.max(np.abs(p[-(n // 8):]))
+        tail = np.max(np.abs(p[-(n // 8):n - guard]))
         # Crosstalk rings on after the symbol has settled; what is still
         # there is measured against the symbol, not against itself.
-        xtail = max([np.max(np.abs(x[-(n // 8):])) for x in xs] + [0.0])
+        xtail = max([np.max(np.abs(x[-(n // 8):n - guard])) for x in xs] + [0.0])
         if (tail < 1e-7 * peak and xtail < 1e-5 * peak) or span >= 4096:
             break
         span *= 2
 
     def trim(v):
         # Drop the settled tail (what is left is under 1e-4 of the peak).
+        v = v[:len(v) - guard]
         last = np.nonzero(np.abs(v) > 1e-4 * peak)[0]
         keep = int(math.ceil((last[-1] + 1) / osr) + 1) * osr if len(last) else osr
         return v[:keep].copy()
@@ -233,11 +250,16 @@ def line_energy_per_bit(spec):
     Unterminated: a quarter of the bits are rising edges, each charging the
     pads and the line through the swing.  Terminated: the same charging, and
     what the driver's resistance, the line and the termination dissipate
-    while a level is held, averaged over the two levels.
+    while a level is held, averaged over the two levels.  With both
+    directions on the line: for each bit of one direction.
     """
-    c_total = spec.c_tx + spec.c_rx + spec.c_per_m * spec.length
+    c_total = spec.c_pad_tx + spec.c_pad_rx + spec.c_per_m * spec.length
     e = 0.25 * c_total * spec.swing * spec.swing * dc_gain(spec)
-    if spec.r_term > 0:
-        r_total = spec.r_tx + spec.r_per_m * spec.length + spec.r_term
-        e += 0.5 * ((spec.swing - spec.v_term) ** 2 + spec.v_term ** 2) / r_total / spec.rate
+    if spec.r_end > 0:
+        # With both directions on the line the two drivers hold it between
+        # them: half the time at different levels, the whole swing across
+        # both resistances and the line, and half of that is each
+        # direction's.  That comes to the same as a termination to mid-swing.
+        r_total = spec.r_tx + spec.r_per_m * spec.length + spec.r_end
+        e += 0.5 * ((spec.swing - spec.v_end) ** 2 + spec.v_end ** 2) / r_total / spec.rate
     return e

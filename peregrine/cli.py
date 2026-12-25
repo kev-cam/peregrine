@@ -8,7 +8,8 @@ import os
 import sys
 
 from . import __version__
-from .emit.report import (ber_text, channel_text, des_text, module_lines, pattern_text, repair_text, rx_noise_text,
+from .emit.report import (ber_text, channel_text, des_text, echo_text, module_lines, pattern_text, repair_text,
+                          rx_noise_text,
                           ser_text, tolerance_text,
                           xtalk_text)
 from .spec import LinkSpec, CHANNEL_PRESETS, PATTERNS, PROCESS_PROFILES, parse_si, eng
@@ -38,6 +39,10 @@ _NUMBERS = [
     ("--lane-skew", "lane_skew", "UI", "how far the lane may sit from where its alignment puts "
                                        "it, UI: the skew between lanes that share one alignment "
                                        "(default 0)"),
+    ("--echo-gain", "echo_gain", "", "with --bidir: relative error of the replica of a driver's own "
+                                     "drive that its receiver takes off (default 0.02)"),
+    ("--echo-skew", "echo_skew", "UI", "and how far that replica is from the drive in time, UI "
+                                       "(default 0.02)"),
     ("--t-edge", "t_edge", "s", "driver edge time constant (default UI/10)"),
     ("--gain-dither", "gain_dither", "", "relative amplitude dither (default 0.04)"),
     ("--sync-tc", "sync_tc", "UI", "alignment loop time constant in symbols (default 150)"),
@@ -119,6 +124,12 @@ def _link_arguments(p):
     p.add_argument("--track", action="store_true",
                    help="each lane goes on finding its trim (--trim-steps) as long as it runs: that "
                         "is then its timing loop, and the module has no timing loop of its own")
+    p.add_argument("--bidir", action="store_true",
+                   help="both directions on the one line at once: each end drives it and listens.  The "
+                        "other end's driver ends the line (a termination given is not used), the symbols "
+                        "arrive at half the size, and what a receiver's replica leaves of its own "
+                        "end's drive (--echo-gain, --echo-skew) is taken off the margin.  For a lane on "
+                        "its own; the model written is of one direction with the other quiet")
 
 
 def _spec(args):
@@ -133,6 +144,8 @@ def _spec(args):
             kw[key] = v
     if args.track:
         kw["track"] = True
+    if getattr(args, "bidir", False):
+        kw["bidir"] = True
     if args.ser:
         kw["ser"] = args.ser
     if args.des:
@@ -171,7 +184,8 @@ def _summary(design):
             100.0 * r["lock_offset"] / r["ui"]),
         "  amplitude lock    template gain %.3f" % r["gain_lock"],
         "  receiver noise    " + rx_noise_text(design),
-    ] + (["  neighbours        " + xtalk_text(r)] if r["xtalk"] else []) + [
+    ] + (["  neighbours        " + xtalk_text(r)] if r["xtalk"] else []) + (
+        ["  both directions   " + echo_text(r)] if r.get("echo") else []) + [
         "  a lane may be off " + tolerance_text(r),
         "  line energy       %s per bit%s" % (
             eng(r["energy_line"], "J"),
@@ -307,7 +321,7 @@ def cmd_twin(args):
 
 def cmd_macro(args):
     from . import macro
-    record = macro.write(args.dir, name=args.name, bidir=args.bidir, inductors=args.inductor or (),
+    record = macro.write(args.dir, name=args.name, bidir=args.bidir or None, inductors=args.inductor or (),
                          keepout=args.keepout, core=(args.core_width, args.core_height))
     print(macro.summary(record))
     for f in record["files"]:
@@ -392,7 +406,8 @@ def main(argv=None):
     p.add_argument("dir", help="directory written by `pgrin gen`")
     p.add_argument("--name", help="the macro's name (default: the IP's name with _serdes)")
     p.add_argument("--bidir", action="store_true",
-                   help="both directions on one pair (pad_p, pad_n); without it a pair each way")
+                   help="both directions on one pair (pad_p, pad_n), as a link generated with --bidir "
+                        "has it anyway; without either a pair each way")
     p.add_argument("--inductor", action="append", type=float, metavar="UM",
                    help="an inductor in the macro, by the side of its coil in um; once for each.  Round each, "
                         "with the margin of --keepout, the abstract closes every routing layer and the layout "

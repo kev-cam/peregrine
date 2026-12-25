@@ -533,7 +533,7 @@ endmodule
     for line in nodes:
         ends.append("    I(%s) <+ ddt(ctx * V(%s));" % (line[0], line[0]))
         ends.append("    I(%s) <+ ddt(crx * V(%s));" % (line[-1], line[-1]))
-        if s.r_term > 0:
+        if s.r_end > 0:
             ends.append("    I(%s) <+ (V(%s) - vterm) / rterm;" % (line[-1], line[-1]))
     ports = ", ".join(line[0] for line in nodes) + ", " + ", ".join(line[-1] for line in nodes)
     internal = [x for line in nodes for x in line[1:-1]]
@@ -551,7 +551,7 @@ module {n}_chan ({ports});
   parameter real rseg  = {rseg};
   parameter real lseg  = {lseg};
   parameter real cseg  = {cseg};{mutual}
-  parameter real ctx   = {ctx};               // transmitter pad
+  parameter real ctx   = {ctx};               // transmitter pad{both}
   parameter real crx   = {crx};               // receiver pad
   parameter real rterm = {rterm};             // to vterm; not used when unterminated
   parameter real vterm = {vterm};
@@ -565,10 +565,13 @@ endmodule
            couple=("  Each line is coupled to the next by %s F/m\n// and %s H/m."
                    % (num(s.xtalk_c), num(s.xtalk_l))) if coupled else "",
            internal=", ".join(internal), rseg=num(ch["r"]), lseg=num(ch["l"]), cseg=num(ch["c"]),
-           ctx=num(s.c_tx), crx=num(s.c_rx),
+           ctx=num(s.c_pad_tx), crx=num(s.c_pad_rx),
            mutual=("\n  parameter real cmseg = %s;               // to the next line"
                    "\n  parameter real lmseg = %s;" % (num(ch["cm"]), num(ch["lm"])) if coupled else ""),
-           rterm=num(s.r_term if s.r_term > 0 else 1.0), vterm=num(s.v_term),
+           rterm=num(s.r_end if s.r_end > 0 else 1.0), vterm=num(s.v_end),
+           both=("\n  // The line carries both directions: each pad has a driver and a receiver on it,"
+                 "\n  // and what ends the line at b is the driver there, at rest at mid-swing.  This"
+                 "\n  // model is of one direction with the other quiet." if s.bidir else ""),
            body="\n".join(body), ends="\n".join(ends))
 
     out[n + "_tb.vams"] = _testbench(design, own_drv)

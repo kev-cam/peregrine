@@ -41,6 +41,22 @@ def xtalk_text(r):
             % (eng(x["v_worst"], "V"), x["q_quiet"]))
 
 
+def echo_text(r):
+    """What it costs to have both directions on the line."""
+    e = r["echo"]
+    text = "this end's own symbols are %s at its pad beside %s of the other end's; " % (
+        eng(e["own"], "V"), eng(e["signal"], "V"))
+    if e["gain"] or e["skew"]:
+        text += ("a replica %g%% off in size and %g UI off in time leaves at most %s of them at a decision "
+                 "(%.1f sigma if it were exact" % (100.0 * e["gain"], e["skew"], eng(e["v_worst"], "V"),
+                                                   e["q_cancelled"]))
+    else:
+        text += "the replica is taken to be exact (%.1f sigma" % e["q_cancelled"]
+    if e["near"] is not None:
+        text += " and the neighbours' drivers at this end, %s at this pad, were quiet" % eng(e["near"], "V")
+    return text + ")"
+
+
 def rx_noise_text(design):
     """The receiver's own noise and what it takes of the margin."""
     s, x = design.spec, design.report["rx_noise"]
@@ -185,14 +201,17 @@ def report_text(design):
         "| Channel | %s, %s: %s, %s, %s per metre |" % (
             s.channel, eng(s.length, "m"), eng(s.r_per_m, "ohm"), eng(s.l_per_m, "H"),
             eng(s.c_per_m, "F")),
-        "| Pads | %s at the transmitter, %s at the receiver |" % (eng(s.c_tx, "F"), eng(s.c_rx, "F")),
+        "| Pads | %s at the transmitter, %s at the receiver%s |" % (
+            eng(s.c_tx, "F"), eng(s.c_rx, "F"), ", both at each end" if s.bidir else ""),
         "| Driver | %s swing, %s output resistance, %s edge |" % (
             eng(s.swing, "V"), eng(s.r_tx, "ohm"), eng(s.t_edge, "s")),
     ] + (["| Serializer | %s |" % (ser_text(s)[0].upper() + ser_text(s)[1:])] if s.ser == "tree" else []) + (
         ["| Deserializer | %s |" % (des_text(s)[0].upper() + des_text(s)[1:])] if s.des == "tree" else []) + (
         ["| Test pattern | %s |" % (pattern_text(s)[0].upper() + pattern_text(s)[1:])] if s.pattern else []) + [
-        "| Termination | %s |" % ("%s to %s" % (eng(s.r_term, "ohm"), eng(s.v_term, "V"))
+        "| Termination | %s |" % ("the other end's driver, %s to its level" % eng(s.r_tx, "ohm") if s.bidir
+                                  else "%s to %s" % (eng(s.r_term, "ohm"), eng(s.v_term, "V"))
                                   if s.r_term > 0 else "none"),
+    ] + (["| Both directions | on the one line at once: %s |" % echo_text(r)] if r.get("echo") else []) + [
         "| Channel, as UCIe grades one | %s |" % channel_text(r),
     ] + ([
         "| Neighbouring lanes | one each side, %s and %s per metre to each (%.1f%% of the line's "

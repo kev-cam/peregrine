@@ -480,15 +480,15 @@ def line(design, a, b, tag):
     the termination (what <name>_chan is)."""
     s, ch = design.spec, design.blocks["chan"]
     nodes = [a] + ["%sj%d" % (tag, i) for i in range(1, ch["n"])] + [b]
-    out = ["c%stx %s 0 %.6g" % (tag, a, s.c_tx), "c%srx %s 0 %.6g" % (tag, b, s.c_rx)]
+    out = ["c%stx %s 0 %.6g" % (tag, a, s.c_pad_tx), "c%srx %s 0 %.6g" % (tag, b, s.c_pad_rx)]
     for i in range(ch["n"]):
         p, q = nodes[i], nodes[i + 1]
         out += ["c%sa%d %s 0 %.6g" % (tag, i, p, ch["c"] / 2.0),
                 "r%ss%d %s %sm%d %.6g" % (tag, i, p, tag, i, ch["r"]),
                 "l%ss%d %sm%d %s %.6g" % (tag, i, tag, i, q, ch["l"]),
                 "c%sb%d %s 0 %.6g" % (tag, i, q, ch["c"] / 2.0)]
-    if s.r_term > 0:
-        out += ["r%sterm %s %svt %.6g" % (tag, b, tag, s.r_term), "v%sterm %svt 0 %.6g" % (tag, tag, s.v_term)]
+    if s.r_end > 0:
+        out += ["r%sterm %s %svt %.6g" % (tag, b, tag, s.r_end), "v%sterm %svt 0 %.6g" % (tag, tag, s.v_end)]
     return out
 
 
