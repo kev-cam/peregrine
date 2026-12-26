@@ -1519,7 +1519,9 @@ transceiver do not exist: of a lane pgrin has the serializer, the driver, the
 integrators, the comparators and the deserializer as layouts, and nothing of
 its clocks, its timing or its expected waveforms. So the macro's size is an
 allowance (300 x 200 um for the circuits unless told otherwise, and each
-inductor as given), the Liberty timing is assumed and not characterised
+inductor as given; higher where the pins of the parallel side need it, 4.2
+um apart on one edge: a word of 32 bits has 70 of them and makes the macro
+0.3 mm high), the Liberty timing is assumed and not characterised
 (1 ns of set-up and 0.5 ns of hold for the data sent, 2 ns from the recovered
 clock to the data received), the layout is a frame with no circuit and no
 coil in it, and the netlist has pins and no devices. Each file says so in its
@@ -1556,7 +1558,14 @@ frame uses (datatype 23), by reading.
 The model has the pins' behaviour and not the circuit's: both directions on
 the pair as a line of three states, a recovered clock that follows the other
 end's, lock after 2000 bits of training pattern and gone when the line stops
-changing. It says nothing of margins, of noise or of the echo of the macro's
+changing. Two wires that say "someone sends 0" and "someone sends 1" say
+less than a line does: an end whose bit changes at the very instant of this
+end's own, to the same level, looks like an end that sends nothing. So each
+end's bits leave its reference's edge a little late, by an amount of its own
+(`TX_LATE`, or one made from the instance's name, up to a quarter of a bit),
+as two real ends are never at the same instant; two dies on one clock then
+hear each other, and an end with nobody at the other does not hear itself
+(`tests/test_macro.py`). It says nothing of margins, of noise or of the echo of the macro's
 own transmitter: those are the engine's (see "Both directions on one line"),
 for a link generated with `--bidir`, whose macro then has the one pair
 without being told.
@@ -1572,6 +1581,16 @@ without being told.
   simulation, synthesis on SG13G2 and a die placed and routed round two
   macro frames. Its README says what is checked and what is not. It has its
   own `make` and tests, which the generator's tests do not run.
+- **`contrib/axi-link`**: AXI4 between two dies on one pair, beside an open
+  link that does the same job, PULP's serial link (eight data wires and a
+  clock each way). PULP's own AXI and link layers, fetched when it is
+  built, run on a 4 Gb/s pair in place of their physical layer; both are
+  synthesised and placed on SG13G2 the same way and carry the same traffic,
+  checked by PULP's checker, and PULP's own test bench passes on both. At
+  one system clock the pair carries 2.6 Gb/s of AXI on 2 wires where PULP's
+  link carries 0.69 Gb/s on 18, in logic of the same size; the macro is
+  what that costs, and it is not built. Its README has the table and what
+  the pair's side of it stands on.
 
 ## How it has been checked
 
@@ -2260,9 +2279,12 @@ which `pgrin twin` puts in the `twins` directory).
 - Expected waveforms set at run time from a down-sampled capture: here they
   are fixed when the IP is generated.
 - Channel detail: the line is a lumped ladder with constant R, L and C. There
-  is no skin effect or dielectric loss, and no S-parameter input. Crosstalk
-  comes from the lane on each side only, coupled along the line; bumps, vias
-  and lanes further away are not modelled.
+  is no skin effect or dielectric loss, and no S-parameter input (`pgrin
+  touchstone` writes the channel out; nothing reads one in). The ladder has
+  40 sections at most, which is coarse for the 25 mm preset: its eye at the
+  pad is a tenth lower than a distributed line's (see "The channel beside
+  other tools"). Crosstalk comes from the lane on each side only, coupled
+  along the line; bumps, vias and lanes further away are not modelled.
 - A module's timing in circuits. `--lanes` shares the alignment loops, and
   without a trim the timing generator, among the lanes as blocks; how the
   ticks and template phases reach 16 or 64 lanes, and the delay cell of a
