@@ -58,7 +58,7 @@ import numpy as np
 from ..engine import K_B, receiver_noise
 from ..pdk import sg13g2
 from ..spec import eng
-from . import bench, cells, ngspice, row_layout, rows, twin_paths
+from . import bench, cells, ngspice, pdk_lvs, row_layout, rows, twin_paths
 from .. import license_lines
 
 PROCESS = "sg13g2"
@@ -357,6 +357,24 @@ def layout_bank(name, size):
     return cell, ends, plates
 
 
+def lvs_passives(size):
+    """The resistors and capacitors as the PDK's LVS is to find them
+    (pdk_lvs.reference()): every piece of polysilicon, a unit's pieces one
+    after another from the lower rail to its node, the piece at each end of
+    the bank with one end on the rail and the other on nothing, and the two
+    capacitors."""
+    r = passives(size)
+    piece = lambda a, b: dict(kind="rppd", a=a, b=b, w=RES_W, l=RES_L)
+    out = [piece("0", "end_1"), piece("0", "end_2")]
+    for u in range(r["units"] * (1 + RATIO)):
+        node = "s" if u < r["units"] else "b"
+        chain = ["0"] + ["%s_%d_%d" % (node, u + 1, k) for k in range(1, r["pieces"])] + [node]
+        out += [piece(chain[k], chain[k + 1]) for k in range(r["pieces"])]
+    for node, key in (("b", "cb"), ("out", "cint")):
+        out.append(dict(kind="cap_cmim", top=node, bottom="0", w=1e-9 * r[key][0], l=1e-9 * r[key][1]))
+    return out
+
+
 def layout_cap(name, size):
     """The integration capacitor as a cell of a standard cells' row: its
     lower plate on the lower rail, its upper plate a pin on Metal4.
@@ -470,7 +488,7 @@ def layout(twins_dir, sub, size, pdk_root=None, log=print):
     record = row_layout.build(
         twins_dir, sub, list(cells_.values()), plan, nets, ports,
         netlist(sub, dict(size, wiring=None), dialect="ngspice"), pdk_root, log, title="The difference integrator",
-        resistors=resistors, capacitors=capacitors, supplies={"og": "vss"},
+        resistors=resistors, capacitors=capacitors, supplies={"og": "vss"}, lvs_passives=lvs_passives(size),
         straps=(2e-3 * core[0], 0.4),
         head=["vdd vdd 0 %.4g" % sg13g2.VDD, "vgnd vss 0 0"] + ["i%s %s 0 dc %.6g" % (n, n, i) for n, i in BIAS],
         circuit_ports=["inp", "tpl", "en", "rst", "out"], picture=(2400, 1100))
@@ -1149,6 +1167,7 @@ def summary(record, design):
         lines.append("                    %s the twin's; %d pieces of resistor and 2 capacitors, %s the twin's; %s"
                      % ("the same as" if x["matches"] else "NOT the same as", x.get("poly_resistors", 0),
                         "as" if x.get("passives_match") else "NOT as", clean[lay["stream"]["drc_clean"]]))
+        lines.append("  the PDK's LVS     %s" % pdk_lvs.text(lay["stream"]))
         if lay.get("measured"):
             lines.append("  from the layout")
             lines += _report(lay["measured"], design, laid=True)

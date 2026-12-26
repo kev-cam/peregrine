@@ -319,6 +319,19 @@ def cmd_twin(args):
     return 0
 
 
+def cmd_lvs(args):
+    from .twin import lvs
+    found = lvs(args.dir, pdk_root=args.pdk_root, log=print)
+    if not found:
+        print("No twin of %s has a layout: pgrin twin DIR BLOCK --layout makes one." % args.dir)
+        return 1
+    run = [r for r in found if r["lvs_clean"] is not None]
+    print("The PDK's LVS: %d of %d layouts are their twins' netlists%s." % (
+        sum(1 for r in run if r["lvs_clean"]), len(found),
+        "" if len(run) == len(found) else "; %d not run" % (len(found) - len(run))))
+    return 0 if run and all(r["lvs_clean"] for r in run) and len(run) == len(found) else 1
+
+
 def cmd_macro(args):
     from . import macro
     record = macro.write(args.dir, name=args.name, bidir=args.bidir or None, inductors=args.inductor or (),
@@ -400,6 +413,12 @@ def main(argv=None):
                         "nothing; `pgrin twin DIR BLOCK` then makes the runs, here or where the directory is "
                         "copied to ($PGRIN_JOBS of them at once)")
     p.set_defaults(func=cmd_twin)
+
+    p = sub.add_parser("lvs", help="run the PDK's own layout-versus-schematic check on the layouts an IP's "
+                                   "twins have")
+    p.add_argument("dir", help="a generated IP whose twins were laid out (`pgrin twin DIR BLOCK --layout`)")
+    p.add_argument("--pdk-root", help="where the PDK is (default: $PDK_ROOT)")
+    p.set_defaults(func=cmd_lvs)
 
     p = sub.add_parser("macro", help="write a generated IP's link as a hard macro: LEF, Liberty, black box, "
                                      "model, GDS and CDL of one end of it")

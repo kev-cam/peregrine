@@ -81,3 +81,45 @@ def build(ip_dir, block, pdk_root=None, log=print, layout=False, run=True):
             raise ValueError("--layout and --no-run are for the twins that have a layout: %s" % ", ".join(LAID_OUT))
         return reg[block][process].build(ip_dir, name, design, pdk_root=pdk_root, log=log, layout=layout, run=run)
     return reg[block][process].build(ip_dir, name, design, pdk_root=pdk_root, log=log)
+
+
+def layouts(record):
+    """The layout records in a twin's record: [(key, record)], key None for
+    a twin with one layout (the comparators have three)."""
+    lay = record.get("layout")
+    if not isinstance(lay, dict):
+        return []
+    if "stream" in lay and "dir" in lay:
+        return [(None, lay)]
+    return [(k, v) for k, v in sorted(lay.items()) if isinstance(v, dict) and "stream" in v and "dir" in v]
+
+
+def lvs(ip_dir, pdk_root=None, log=print):
+    """Run the PDK's own LVS (pdk_lvs.py) on every layout the IP's twins have,
+    as they are in ip_dir/twins, and write what it finds into their records.
+
+    Returns [dict(block, layout, lvs_clean, lvs_note)]: one for each layout.
+    """
+    import glob
+    import json
+    from . import pdk_lvs
+    twins = os.path.join(ip_dir, "twins")
+    reg = _registry()
+    out = []
+    for path in sorted(glob.glob(os.path.join(twins, "*.json"))):
+        with open(path) as f:
+            record = json.load(f)
+        found = layouts(record) if isinstance(record, dict) else []
+        if not found:
+            continue
+        gen = reg.get(record.get("block"), {}).get(record.get("process"))
+        passives = gen.lvs_passives(record["size"]) if hasattr(gen, "lvs_passives") else ()
+        for key, lay in found:
+            sub = lay["dir"][:-len("_layout")]
+            res = pdk_lvs.check(os.path.join(twins, lay["dir"]), sub, pdk_root, passives)
+            lay["stream"].update(res)
+            log("  %-28s the PDK's LVS: %s" % (sub, pdk_lvs.text(res)))
+            out.append(dict(block=record.get("block"), layout=sub, **res))
+        with open(path, "w") as f:
+            json.dump(record, f, indent=1)
+    return out

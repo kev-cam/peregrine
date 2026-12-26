@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
+#
+# klayout as the PDK's LVS asks for it, from the container this directory's Containerfile makes,
+# with this machine's files where they are: the home directory, /tmp, the PDK, the directory it
+# is started in, and whatever PGRIN_BOX_DIRS names (separated by spaces).  Put this directory in
+# PGRIN_LVS_KLAYOUT.
+image=${PGRIN_KLAYOUT_BOX:-localhost/klayout-box:0.30.14}
+mounts=
+for d in "$HOME" /tmp "${PDK_ROOT:-/usr/local/src/IHP-Open-PDK}" "$PWD" $PGRIN_BOX_DIRS; do
+    [ -d "$d" ] && mounts="$mounts -v $d:$d"
+done
+exec podman run --rm $mounts -w "$PWD" "$image" klayout "$@"

@@ -109,7 +109,11 @@ ngspice and need it. The serializer's tree, the deserializer's and the pattern g
 are standard cells and need only ngspice. A layout of any of the five
 (`--layout`) needs OpenROAD on `PATH`, a layout extractor of ours (layopt,
 wherever `PGRIN_LAYOPT` says) and, for the GDS and the design rules,
-KLayout. Where the layout tools and the processors are not on one machine,
+KLayout. The PDK's own LVS of a layout asks for KLayout 0.30.2 or later:
+where the one on `PATH` is older, `PGRIN_LVS_KLAYOUT` names the directory of
+a newer one (`tools/klayout-box` makes one in a container, without touching
+the machine's), and without one a layout's record says that check was not
+run. Where the layout tools and the processors are not on one machine,
 `--layout --no-run` makes the layout and `pgrin twin DIR BLOCK` then
 measures it where the directory is copied to (not the line driver, which is
 sized on its layout by running it). The
@@ -513,6 +517,24 @@ the PDK's cells and each other.
   is checked against the twin (the comparison of transistors does not see
   them).
 
+- **The PDK's own LVS.** The extractor is ours, and so is what it is told
+  about resistors and capacitors. The GDS is therefore also given to IHP's
+  KLayout LVS deck (`peregrine/twin/pdk_lvs.py`), which finds the devices by
+  the PDK's own rules and compares them with the twin: every transistor,
+  every piece of resistor and each capacitor by kind and size, every
+  connection, and the block's pins by name. The reference it is given is the
+  twin's transistors and its resistors and capacitors as the twin says they
+  are drawn (the piece of polysilicon at each end of a bank too: one end on
+  the rail, the other on nothing), with the DEF's pins and the two supplies.
+  The deck is run flat, where a standard cell's own pin names (A, X, CLK)
+  would be read as pins of the block: it is given the GDS with the texts
+  inside the cells taken out, the supplies' names left, and no shape
+  changed. A layout that is not its twin is found: a transistor or a
+  resistor of another size, a unit of load too few, a capacitor on another
+  net, two pins under each other's names (`tests/test_lvs.py`). A pin the
+  twin names and nothing is on is not. `pgrin lvs DIR` runs the check on
+  the layouts an IP already has and writes the result into their records.
+
 What a layout's circuit leaves out is the same too: capacitance between
 neighbouring wires (every wire's is to the substrate), and the resistance of
 the supply rails.
@@ -527,6 +549,7 @@ What a twin and its layout leave in `DIR/twins/`, for a block `B` of the IP
 | `S_layout.sp` | the circuit extracted from the layout: the subckt `S_layout`, with the twin's ports, to simulate with the PDK's library |
 | `S_layout/S.def`, `S.gds`, `S.png` | the layout placed and wired, the same as one GDS with the cells in it, and a picture |
 | `S_layout/S_drc/` | the PDK's design-rule run on that GDS |
+| `S_layout/S_lvs.cdl`, `S_lvs.gds`, `S_lvs/`, `S_lvs.log` | the PDK's LVS: the twin as it is given to it, the GDS without the texts inside its cells, the run, and what the runner said |
 | `S_layout/S_ref.cir` | the twin's transistors, which the extracted ones are compared with |
 | `S_layout/S_cells.gds`, `S_cells.lef`, `S_placed.def` | for the line driver, the comparators and the integrator: the cells drawn for them, and where pgrin put them before the router wired them |
 | `S_layout/S_wire.tcl`, `S_wire.log` | what OpenROAD was given and what it said (`S_pnr.tcl`, `S_pnr.log` and `S.v` for a twin of standard cells, which it also places) |
@@ -638,7 +661,7 @@ library and with the comparators' 12.2 fF on its output:
 | measured | the twin, sized on its layout | from the layout |
 |---|---|---|
 | what it is | 18 transistors, loads of 2 pieces of polysilicon resistor a unit (1.87 kohm), capacitors of 58.1 fF and 2.2 fF; alone, its devices cover 240 um2 (transistors 136, resistors 45, capacitors 60) | 39.8 x 11.3 um of cells (452 um2): three rows; 18 transistors of 97 fingers, 18 pieces of resistor, 2 capacitors; 0.32 mm of wire from the router |
-| checks |  | wired with no violations; clean on the PDK's KLayout design rules (density left out); the transistors extracted are the twin's, net for net, and the resistors and capacitors are on the twin's nets |
+| checks |  | wired with no violations; clean on the PDK's KLayout design rules (density left out); the transistors extracted are the twin's, net for net, and the resistors and capacitors are on the twin's nets; by the PDK's own LVS the layout is the twin's netlist, resistors and capacitors too |
 | wiring | what the layout has, as a capacitor on each net | 4.0 fF on the small devices' load and 13.8 fF on the large ones'; 4.3 fF on the output; 76 fF in all |
 | gain, differences up to half the swing | 0.82 of the block's | 0.81 of the block's |
 | gain at the full swing | 0.64 | 0.64 |
@@ -769,7 +792,7 @@ corner unless a row says otherwise:
 | measured | the twin, with the layout's wiring | from the layout |
 |---|---|---|
 | what it is | switches of 102 um to the swing and 32 um to ground (a finger of 2 um is 948 ohm up there and 333 ohm at ground), 16.2 ohm of resistor in 13 pieces | 71.5 x 3.8 um of cells (270 um2): one row; 16 transistors of 114 fingers, 107 um of wire |
-| checks | | wired with no violations; clean on the PDK's KLayout design rules (density left out); the transistors extracted are the twin's, net for net |
+| checks | | wired with no violations; clean on the PDK's KLayout design rules (density left out); the transistors extracted are the twin's, net for net; by the PDK's own LVS the layout is the twin's netlist, its resistor too |
 | output resistance, data low and high | 39.8 ohm and 40.3 ohm (the block: 40 ohm) | 39.8 ohm and 40.2 ohm |
 | to the middle of the swing | 42.2 ohm from low and 37.9 ohm from high | 42.2 ohm and 37.0 ohm |
 | the receiver's pad against the block's, a pseudo-random sequence | 8.8 mV rms (2.2% of the swing), 52 mV at most, once the block's is taken 195 ps later | 9.1 mV rms (2.3%), 53 mV at most, 197 ps later |
@@ -997,7 +1020,7 @@ corner unless a row says otherwise:
 | measured | the twin | from the layout |
 |---|---|---|
 | what it is | 12 comparators of 35 or 37 transistors, 6 keepers, 48 bits of memory of 6 transistors each and 21 standard cells; alone, their devices cover 1405 um2 (the transistors 1057, the standard cells 348) | 110.4 x 22.7 um of cells (2504 um2): six rows; 932 transistors of 1228 fingers; 4.0 mm of wire from the router, the rest drawn in the comparators' cells; a comparator is 33.1 x 3.8 um, or 34.1 with the second pair, and a bit of memory 2.9 um |
-| checks |  | wired with no violations; clean on the PDK's KLayout design rules (density left out); the transistors extracted are the twin's, net for net |
+| checks |  | wired with no violations; clean on the PDK's KLayout design rules (density left out); the transistors extracted are the twin's, net for net; by the PDK's own LVS the layout is the twin's netlist, and so is each comparator's alone |
 | wiring on a comparator's nodes, one side and the other | none | a first-stage output 1.659 fF and 1.659 fF, the node under the second stage's output, which has the trim, 2.209 fF and 2.221 fF, that output 4.077 fF and 4.077 fF; with the second pair 1.968 fF and 1.968 fF on the first stage's |
 | a comparator alone: least difference decided right after either verdict | 2.5 mV | 5 mV |
 | its verdict for 100 mV | on its wires 195 ps after its clock; the first stage hands over after 32 ps, with a gain of 1.7 | 246 ps; 43 ps, gain 1.6 |
@@ -1261,6 +1284,10 @@ from the layout:
 - **Stream out**: KLayout writes the GDS and a picture, and runs the PDK's
   design-rule deck on it (without the density rules, which a block this
   small cannot meet alone).
+- **The PDK's own LVS**: IHP's KLayout deck on that GDS against the
+  netlist's transistors, as for the twins drawn in rows (see Layouts of the
+  transistor twins): a second opinion on what layopt found, from a tool
+  that is not ours.
 
 For 8-bit words at 4 Gb/s (`pgrin gen --rate 4G --process sg13g2 --word 8
 --ser tree`):
@@ -1270,7 +1297,7 @@ For 8-bit words at 4 Gb/s (`pgrin gen --rate 4G --process sg13g2 --word 8
 | | as cells | from the layout |
 |---|---|---|
 | what it is | 40 cells: 17 flip-flops, 7 latches, 7 multiplexers, 6 buffers, 2 inverters and a tie cell, which cover 1261 um2 | the same cells placed and routed: 43.7 x 43.7 um (1910 um2), its rows 86% cells, 1123 um of wire |
-| checks | | routed with no violations; clean on the PDK's KLayout design rules (density left out); the 800 transistors extracted are the netlist's, net for net; 376 fF of wiring |
+| checks | | routed with no violations; clean on the PDK's KLayout design rules (density left out); the 800 transistors extracted are the netlist's, net for net, and by the PDK's own LVS too; 376 fF of wiring |
 | at 4 Gb/s | serializes; the eye is 193 ps of the 250 ps wide and 1.20 V high | serializes; the eye is 184 ps of the 250 ps wide and 1.19 V high |
 | supply at 1.2 V | 1.26 mW, 0.31 pJ a bit | 1.49 mW, 0.37 pJ a bit |
 | faster | serializes at 6 Gb/s (eye 104 ps of 167 ps), the fastest tried | serializes at 5 Gb/s (eye 132 ps of 200 ps), not at 5.5 |
@@ -1354,7 +1381,7 @@ The deserializer's tree, 1:8:
 | | as cells | from the layout |
 |---|---|---|
 | what it is | 31 cells: 17 flip-flops, 7 latches, 3 buffers, 3 inverters and a tie cell, which cover 1121 um2 | the same cells placed and routed: 41.4 x 41.4 um (1717 um2), its rows 89% cells, 919 um of wire |
-| checks | | routed with no violations; clean on the PDK's KLayout design rules (density left out); the 692 transistors extracted are the netlist's, net for net; 326 fF of wiring |
+| checks | | routed with no violations; clean on the PDK's KLayout design rules (density left out); the 692 transistors extracted are the netlist's, net for net, and by the PDK's own LVS too; 326 fF of wiring |
 | at 4 Gb/s | deserializes: 24 words read, each where the one before left off | deserializes: 24 words read, each where the one before left off |
 | supply at 1.2 V | 1.09 mW, 0.27 pJ a bit | 1.31 mW, 0.33 pJ a bit |
 | the clock's edge may be | anywhere from 0.125 to 0.875 of a bit after the bit begins: over 188 ps of the 250 ps | anywhere from 0.125 to 0.75 of a bit after the bit begins: over 156 ps of the 250 ps |
@@ -1367,7 +1394,7 @@ The pattern generator (the sequence of 2^7 - 1 bits) with its 8:1 tree:
 | | as cells | from the layout |
 |---|---|---|
 | what it is | 57 cells: 25 flip-flops, 7 latches, 7 multiplexers, 8 exclusive-NOR gates, 6 buffers, 3 inverters and a tie cell, which cover 1776 um2 | the same cells placed and routed: 51.1 x 51.1 um (2613 um2), its rows 92% cells, 1498 um of wire |
-| checks | | routed with no violations; clean on the PDK's KLayout design rules (density left out); the 1138 transistors extracted are the netlist's, net for net; 522 fF of wiring |
+| checks | | routed with no violations; clean on the PDK's KLayout design rules (density left out); the 1138 transistors extracted are the netlist's, net for net, and by the PDK's own LVS too; 522 fF of wiring |
 | at 4 Gb/s | sends its pattern; the eye is 193 ps of the 250 ps wide and 1.20 V high | sends its pattern; the eye is 186 ps of the 250 ps wide and 1.19 V high |
 | supply at 1.2 V | 1.47 mW, 0.37 pJ a bit | 1.77 mW, 0.44 pJ a bit |
 | faster | sends its pattern at 6 Gb/s (eye 104 ps of 167 ps), the fastest tried | sends its pattern at 5 Gb/s (eye 133 ps of 200 ps), not at 5.5 |
@@ -1605,7 +1632,11 @@ the PDK's KLayout design rules with the density rules left out, and gives
 back, extracted, the transistors of the twin's netlist net for net, and the
 integrator's resistors and capacitors on the twin's nets; the comparison
 does not look at names, so it would not tell a circuit from its mirror
-image. The circuit extracted from each layout is run on the bench its twin
+image. That is our extractor's word. The PDK's own LVS, IHP's KLayout deck,
+says the same of all six, and of each comparator laid out alone: devices by
+kind and size, the resistors piece by piece, the capacitors, every
+connection, and the pins by name, which the mirror image would not have.
+The circuit extracted from each layout is run on the bench its twin
 is run on. Four do what their twins do: the two trees, the pattern generator
 and the line driver. The integrator's wiring costs it gain, 0.81 of the
 block's from the layout where the twin before any layout had 0.96; its twin
@@ -1628,8 +1659,9 @@ for such a module.
 
 Run the tests with `python3 -m unittest discover -s tests`. The end-to-end
 tests are skipped when vamos is not found, the twin tests when `PDK_ROOT` is
-not set, the comparisons with ngspice when ngspice is not installed, and
-the layouts when OpenROAD, layopt or KLayout is missing.
+not set, the comparisons with ngspice when ngspice is not installed, the
+layouts when OpenROAD, layopt or KLayout is missing, and the PDK's LVS where
+no KLayout is new enough for it (`PGRIN_LVS_KLAYOUT`).
 
 ## Many lanes: a UCIe module
 

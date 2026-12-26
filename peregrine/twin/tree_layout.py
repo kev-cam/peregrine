@@ -23,6 +23,8 @@ the deserializer's, the pattern generator), and the circuit extracted from it.
                     the substrate.
   stream out        KLayout: the DEF with the cells' GDS as one GDS and a
                     picture, and the PDK's design-rule check on it.
+  the PDK's LVS     that GDS against the twin's netlist by IHP's own deck
+                    (pdk_lvs.py): a second opinion on what layopt found.
 
 Capacitance is to the substrate only: layopt's figures for the metals (the
 LEF's), and for polysilicon over field the PDK's Magic extraction file's.
@@ -38,6 +40,7 @@ import subprocess
 import sys
 
 from ..pdk import sg13g2
+from . import pdk_lvs
 from . import stdcell_sg13g2 as cells
 
 # % of the core the cells are given to fill: the first that places.  The rows
@@ -461,5 +464,8 @@ def build(twins_dir, sub, text, period, pdk_root=None, log=print, title="The ser
     out = stream_out(work, sub, pdk_root)
     if out["drc_clean"] is not None:
         log("  design rules (the PDK's KLayout deck, density left out): %s" % ("clean" if out["drc_clean"] else "VIOLATIONS"))
+    if out["gds"]:
+        out.update(pdk_lvs.check(work, sub, pdk_root))
+        log("  the PDK's LVS: %s" % pdk_lvs.text(out))
     return dict(dir=os.path.basename(work), file=sub + "_layout.sp", subckt=sub + "_layout", utilization_target=target,
                 place_and_route=pnr, extracted=found, stream=out)

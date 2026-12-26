@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 
+from . import pdk_lvs
 from . import rows
 from . import stdcell_sg13g2 as cells
 from . import tree_layout
@@ -253,7 +254,7 @@ def reference(text, pdk_root=None, ground="0"):
 
 def build(twins_dir, sub, own, plan, nets, ports, text, pdk_root=None, log=print, title="", straps=None,
           labels=None, resistors=(), head=(), circuit_ports=None, ground="0", picture=(1500, 1500), capacitors=(),
-          supplies=None):
+          supplies=None, lvs_passives=()):
     """Lay a twin out in twins_dir/<sub>_layout/ and write the circuit
     extracted from it as twins_dir/<sub>_layout.sp.
 
@@ -262,7 +263,8 @@ def build(twins_dir, sub, own, plan, nets, ports, text, pdk_root=None, log=print
     extracted transistors are compared with.  labels, resistors, head: as
     tree_layout.circuit() takes them, with places in nm from the die's
     corner; capacitors and supplies: the same, as tree_layout.circuit()
-    takes them.
+    takes them.  lvs_passives: the twin's resistors and capacitors as the
+    PDK's LVS is to find them (pdk_lvs.reference()).
     Returns the layout's record.
     """
     work = os.path.abspath(os.path.join(twins_dir, sub + "_layout"))
@@ -290,6 +292,9 @@ def build(twins_dir, sub, own, plan, nets, ports, text, pdk_root=None, log=print
     out = tree_layout.stream_out(work, sub, pdk_root, picture=picture, **extra)
     if out["drc_clean"] is not None:
         log("  design rules (the PDK's KLayout deck, density left out): %s" % ("clean" if out["drc_clean"] else "VIOLATIONS"))
+    if out["gds"]:
+        out.update(pdk_lvs.check(work, sub, pdk_root, lvs_passives, ground))
+        log("  the PDK's LVS: %s" % pdk_lvs.text(out))
     return dict(dir=os.path.basename(work), file=sub + "_layout.sp", subckt=sub + "_layout",
                 die=routed["die"], core=[1e-9 * core[0], 1e-9 * core[1]], wire_length=routed["wire_length"],
                 violations=routed["violations"], extracted=found, stream=out)

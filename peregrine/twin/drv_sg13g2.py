@@ -45,7 +45,7 @@ import numpy as np
 
 from ..pdk import sg13g2
 from ..spec import eng
-from . import cells, ngspice, row_layout, rows, twin_paths
+from . import cells, ngspice, pdk_lvs, row_layout, rows, twin_paths
 from .. import license_lines
 
 PROCESS = "sg13g2"
@@ -197,6 +197,13 @@ def resistor(rs):
                 r=(RPPD_SHEET * l / (R_WIDTH + RPPD_DW) + 2.0 * RPPD_END / R_WIDTH) / pieces)
 
 
+def lvs_passives(size):
+    """The resistor as the PDK's LVS is to find it (pdk_lvs.reference()):
+    its pieces side by side between the switches' node and the pad."""
+    res = resistor(size["rs"])
+    return [dict(kind="rppd", a="x", b="pad", w=res["w"], l=res["l"]) for _ in range(res["pieces"])]
+
+
 def output_cell(name, n_up, n_dn, res):
     """The output stage as one cell of the standard cells' rows: the two
     switches as one array of NMOS fingers FINGER long, and the resistor's
@@ -337,7 +344,7 @@ def layout(twins_dir, sub, size, swing, pdk_root=None, log=print):
         resistors=[dict(a=(at[0] + e["a"][0], at[1] + e["a"][1]), b=(at[0] + e["b"][0], at[1] + e["b"][1]),
                         w=1e6 * res["w"], l=1e6 * res["l"]) for e in ends.values()],
         head=["vdd vdd 0 %.4g" % sg13g2.VDD, "vsw vsw 0 %.6g" % swing, "vgnd vss 0 0"],
-        circuit_ports=["d", "pad"], picture=(3000, 600))
+        circuit_ports=["d", "pad"], picture=(3000, 600), lvs_passives=lvs_passives(size))
     record["resistor"] = res
     return record
 
@@ -837,7 +844,8 @@ def summary(record, design):
             "                    %s the twin's; design rules %s" % (
                 "the same as" if x["matches"] else "NOT the same as",
                 {True: "clean", False: "VIOLATED", None: "not checked"}[lay["stream"]["drc_clean"]]),
-            "                    its wiring is in the twin: %s and %s beside the switches, %s on the pad" % (
+            "  the PDK's LVS     %s" % pdk_lvs.text(lay["stream"]),
+            "  its wiring        is in the twin: %s and %s beside the switches, %s on the pad" % (
                 eng(wires.get("r_dn", 0.0), "ohm"), eng(wires.get("r_up", 0.0), "ohm"),
                 eng(wires.get("c", {}).get("pad", 0.0), "F"))]
         g = lay.get("measured")

@@ -22,7 +22,7 @@ import numpy as np
 
 from ..pdk import sg13g2
 from ..spec import eng
-from . import ngspice, twin_paths
+from . import ngspice, pdk_lvs, twin_paths
 
 PROCESS = "sg13g2"
 LIBRARY = "sg13g2_stdcell"
@@ -388,6 +388,7 @@ def summary(kind, record, design):
                                         else "not checked" if o["drc_clean"] is None else "VIOLATIONS by the PDK's KLayout deck"),
             "  extracted         %d transistors, %s the twin's netlist; %s of wiring to the substrate" % (
                 x["transistors"], "the same as" if x["matches"] else "NOT THE SAME AS", eng(x["wiring"], "F")),
+            "  the PDK's LVS     %s" % pdk_lvs.text(o),
         ]
         if lay.get("measured"):
             lines += _measured(kind, lay["measured"], s, "from the layout")

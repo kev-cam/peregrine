@@ -18,7 +18,7 @@ from peregrine.spec import LinkSpec
 from peregrine.twin import cmp_sg13g2 as cmp
 from peregrine.twin import dint_sg13g2 as dint
 from peregrine.twin import drv_sg13g2 as drv
-from peregrine.twin import ngspice, row_layout, rows, tree_layout
+from peregrine.twin import ngspice, pdk_lvs, row_layout, rows, tree_layout
 
 HAVE_PDK = bool(os.environ.get("PDK_ROOT")) and os.path.isdir(
     os.path.join(os.environ["PDK_ROOT"], "ihp-sg13g2"))
@@ -830,6 +830,10 @@ class TestIntegratorLayout(unittest.TestCase):
     def test_the_design_rules_are_kept(self):
         self.assertTrue(self.record["stream"]["drc_clean"])
 
+    @unittest.skipIf(pdk_lvs.available(), "the PDK's LVS cannot be run here: %s" % pdk_lvs.available())
+    def test_the_pdks_own_lvs_finds_the_twin_resistors_and_capacitors_too(self):
+        self.assertIs(self.record["stream"]["lvs_clean"], True, self.record["stream"]["lvs_note"])
+
     @unittest.skipUnless(ngspice.available(), "ngspice or openvaf-r not found")
     def test_it_integrates_as_the_twin_with_its_wiring_does(self):
         size = dict(DINT, wiring={n: self.record["extracted"]["wiring_of"][n] for n in dint.WIRED})
@@ -895,6 +899,10 @@ class TestDriverLayout(unittest.TestCase):
     def test_the_design_rules_are_kept(self):
         self.assertTrue(self.record["stream"]["drc_clean"])
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, self.record["dir"], self.record["stream"]["picture"])))
+
+    @unittest.skipIf(pdk_lvs.available(), "the PDK's LVS cannot be run here: %s" % pdk_lvs.available())
+    def test_the_pdks_own_lvs_finds_the_twin_and_its_resistor(self):
+        self.assertIs(self.record["stream"]["lvs_clean"], True, self.record["stream"]["lvs_note"])
 
     @unittest.skipUnless(ngspice.available(), "ngspice or openvaf-r not found")
     def test_its_wiring_adds_to_the_output_resistance(self):
@@ -989,6 +997,11 @@ class TestComparatorLayout(unittest.TestCase):
     def test_the_design_rules_are_kept(self):
         for key in ("decision", "c", "q"):
             self.assertTrue(self.record[key]["stream"]["drc_clean"], key)
+
+    @unittest.skipIf(pdk_lvs.available(), "the PDK's LVS cannot be run here: %s" % pdk_lvs.available())
+    def test_the_pdks_own_lvs_finds_the_twin(self):
+        for key in ("decision", "c", "q"):
+            self.assertIs(self.record[key]["stream"]["lvs_clean"], True, (key, self.record[key]["stream"]["lvs_note"]))
 
     @unittest.skipUnless(ngspice.available(), "ngspice or openvaf-r not found")
     def test_a_laid_out_comparator_decides(self):

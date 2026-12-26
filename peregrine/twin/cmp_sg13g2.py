@@ -109,7 +109,7 @@ import numpy as np
 from ..engine import K_B, timing_class
 from ..pdk import sg13g2
 from ..spec import eng
-from . import cells, dint_sg13g2, drv_sg13g2, ngspice, row_layout, rows, twin_paths
+from . import cells, dint_sg13g2, drv_sg13g2, ngspice, pdk_lvs, row_layout, rows, twin_paths
 from . import stdcell_sg13g2 as sc
 from .. import license_lines
 
@@ -2253,6 +2253,9 @@ def summary(record, design):
             "                    %s the twin's; design rules %s; a comparator alone %.1f x %.1f um" % (
                 "the same as" if x["matches"] else "NOT the same as", clean[d["stream"]["drc_clean"]],
                 1e6 * lay["q"]["core"][0], 1e6 * lay["q"]["core"][1])]
+        said = [pdk_lvs.text(lay[k]["stream"]) for k in ("decision", "c", "q")]
+        lines.append("  the PDK's LVS     %s" % (said[0] if len(set(said)) == 1 else
+                                                 "%s; a comparator alone: %s; an offset one: %s" % tuple(said)))
         if lay.get("measured"):
             lines.append("  from the layout")
             lines += _report(lay["measured"], record, design, laid=True)

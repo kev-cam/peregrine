@@ -31,7 +31,7 @@ from peregrine.pdk import sg13g2
 from peregrine.spec import LinkSpec
 from peregrine import twin
 from peregrine import pattern
-from peregrine.twin import (bench, cmp_sg13g2, dint_sg13g2, drv_sg13g2, dtree_sg13g2, ngspice, pat_sg13g2, rows,
+from peregrine.twin import (bench, cmp_sg13g2, dint_sg13g2, drv_sg13g2, dtree_sg13g2, ngspice, pat_sg13g2, pdk_lvs, rows,
                             stdcell_sg13g2, tree_layout, tree_sg13g2)
 
 HAVE_PDK = bool(os.environ.get("PDK_ROOT")) and os.path.isdir(
@@ -953,6 +953,11 @@ class TestTreeLayout(unittest.TestCase):
         self.assertTrue(os.path.getsize(os.path.join(work, o["picture"])) > 10000)
         self.assertIs(o["drc_clean"], True)
 
+    @unittest.skipIf(pdk_lvs.available(), "the PDK's LVS cannot be run here: %s" % pdk_lvs.available())
+    def test_the_pdks_own_lvs_finds_the_twin(self):
+        o = self.record["layout"]["stream"]
+        self.assertIs(o["lvs_clean"], True, o["lvs_note"])
+
     def test_summary_and_a_later_build_keep_the_layout(self):
         text = tree_sg13g2.summary(self.record, self.design)
         self.assertIn("  layout            ", text)
@@ -1612,6 +1617,12 @@ class TestDtreeAndPatLayout(unittest.TestCase):
     def test_the_layouts_meet_the_design_rules(self):
         for block, record in self.records.items():
             self.assertIs(record["layout"]["stream"]["drc_clean"], True, block)
+
+    @unittest.skipIf(pdk_lvs.available(), "the PDK's LVS cannot be run here: %s" % pdk_lvs.available())
+    def test_the_pdks_own_lvs_finds_the_twins(self):
+        for block, record in self.records.items():
+            o = record["layout"]["stream"]
+            self.assertIs(o["lvs_clean"], True, (block, o["lvs_note"]))
 
     def test_summaries(self):
         text = dtree_sg13g2.summary(self.records["dtree"], self.design)
