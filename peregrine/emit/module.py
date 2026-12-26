@@ -972,7 +972,8 @@ endmodule
            outs=", ".join(p for p in ports if p.startswith("low")),
            vdd=num(s.vdd), ch=num(rp["c_h"]), gs=num(rp["g_s"]), vlin=num(rp["v_lin"]),
            mdecl=", ".join("m%d" % c for c in cs),
-           meqs="\n".join("    m%d = sqrt(pow(V(p%d) - V(n%d), 2) + v_min * v_min);" % (c, c, c) for c in cs),
+           meqs="\n".join("    m%d = sqrt((V(p%d) - V(n%d)) * (V(p%d) - V(n%d)) + v_min * v_min);" % (c, c, c, c, c)
+                          for c in cs),
            takes="\n".join("              + g_s * `PGRIN_S(t%d) * (V(h) - m%d)" % (c, c) for c in cs),
            lows="\n".join("    V(low%d) <+ 0.5 * vdd * (1.0 + tanh((V(h) - m%d) / v_lin));" % (c, c) for c in cs))
 

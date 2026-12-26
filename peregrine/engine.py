@@ -679,6 +679,10 @@ def design_link(spec):
         notes.append("a tick is %s, shorter than a gate delay on %s: the timing the blocks assume "
                      "(control edges a tick apart) cannot be built at this rate; %s or slower fits"
                      % (eng(tick, "s"), s.process, eng(1.0 / (s.ticks * limit["min_tick"]), "b/s")))
+    if channel.sections_wanted(s) > n_seg:
+        notes.append("the line is %d pi sections, the most a line is given, where a fifth of the "
+                     "driver's edge to a section asks for %d: the model is coarser than its rule, and "
+                     "the figures are of that model" % (n_seg, channel.sections_wanted(s)))
     d.report = dict(
         notes=notes,
         ui=ui, tick=tick, t_ctl=t_ctl, tau=d.tau, n_post=d.n_post,

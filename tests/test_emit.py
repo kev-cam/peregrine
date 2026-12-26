@@ -188,6 +188,51 @@ class TestEmit(unittest.TestCase):
     def test_digital_and_structural_modules_elaborate(self):
         elaborate(self, self.tmp, self.texts, "kite_tb")
 
+    def test_no_model_squares_with_pow(self):
+        """A line of many sections is at a denormal number for a moment, as
+        the forerunner of a first edge reaches its far pad.  pow() of the
+        difference between that and a template that is exactly zero gave
+        OpenVAF's model of the integrator a derivative that is not a number,
+        and the simulation never got past the moment."""
+        for design in (self.design, engine.design_link(LinkSpec(name="harrier", lanes=2, repair=16))):
+            for fname, text in emit_blocks(design).items():
+                self.assertNotIn("pow(", re.sub(r"//.*", "", text), fname)
+
+    @unittest.skipUnless(shutil.which("openvaf-r") and shutil.which("vacask"), "openvaf-r and vacask not on PATH")
+    def test_the_integrator_takes_a_denormal_input(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        run = subprocess.run(["openvaf-r", os.path.join(self.tmp, "vams", "kite_dint.vams"), "-o",
+                              os.path.join(tmp, "dint.osdi")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             universal_newlines=True)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        vdd = self.design.spec.vdd
+        for inp, tpl in (("tiny*tiny", "0"), ("-tiny*tiny", "0"), ("tiny*tiny", "3*tiny*tiny"), ("0", "0"), ("0.1", "0")):
+            with open(os.path.join(tmp, "op.sim"), "w") as fh:
+                fh.write("""the integrator with its input at %s and its template at %s
+ground 0
+load "dint.osdi"
+load "resistor.osdi"
+model r resistor
+model vsrc vsource
+model kite_dint kite_dint
+parameters tiny=1e-160
+v1 (inp 0) vsrc dc=%s
+v2 (tpl 0) vsrc dc=%s
+v3 (en 0) vsrc dc=%r
+v4 (rst 0) vsrc dc=0
+r1 (out 0) r r=1k
+x1 (inp tpl en rst out) kite_dint
+control
+  abort always
+  analysis op1 op
+endc
+""" % (inp, tpl, inp, tpl, vdd))
+            run = subprocess.run(["vacask", "op.sim"], cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 universal_newlines=True)
+            self.assertEqual(run.returncode, 0, "input %s, template %s:\n%s" % (inp, tpl, run.stdout))
+            self.assertNotIn("not finite", run.stdout, (inp, tpl))
+
 
 def compile_analog(case, tmp, texts):
     for f in analog_files(texts):

@@ -167,6 +167,64 @@ class TestChannel(unittest.TestCase):
         h0 = channel.transfer(s, np.array([0.0]))[0]
         self.assertAlmostEqual(abs(h0), 1.0, places=9)
 
+    def test_a_section_is_a_fifth_of_the_drivers_edge_at_most(self):
+        # 2 mm, 10 mm and 25 mm at 16 Gb/s, 25 mm at 32, and a line shorter than four fifths of an edge
+        for kw, n in ((dict(), 12), (dict(channel="organic"), 48), (dict(channel="ucie-s"), 120),
+                      (dict(channel="ucie-s", rate=32e9), 240), (dict(rate=200e6), 4)):
+            s = LinkSpec(**kw).resolved()
+            self.assertEqual(channel.n_segments(s), n, kw)
+            self.assertEqual(channel.sections_wanted(s), n, kw)
+            flight = s.length * math.sqrt(s.l_per_m * s.c_per_m)
+            self.assertLessEqual(flight / n, s.t_edge / 5.0 * (1.0 + 1e-12), kw)
+        self.assertEqual(engine.design_link(LinkSpec(channel="ucie-s")).report["notes"], [])
+
+    def test_a_line_that_wants_more_sections_than_it_is_given_says_so(self):
+        s = LinkSpec(channel="ucie-s", length=100e-3).resolved()
+        self.assertEqual(channel.sections_wanted(s), 480)
+        self.assertEqual(channel.n_segments(s), channel.SECTIONS_MAX)
+        self.assertEqual(channel.segment_values(s)[0], 400)
+        notes = engine.design_link(s).report["notes"]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("the line is 400 pi sections", notes[0])
+        self.assertIn("asks for 480", notes[0])
+
+    def test_a_long_ladder_stays_inside_a_doubles_range(self):
+        """Above its own cut-off a ladder's cascade grows by a factor a section,
+        and 240 sections' leaves a double's range at the engine's highest
+        frequencies.  The same from the far pad back, a section at a time, the
+        admittance of what is left of the line and the share of the voltage a
+        section passes on: neither grows."""
+        s = LinkSpec(channel="ucie-s", rate=32e9).resolved()
+        n, r, l, c = channel.segment_values(s)
+        self.assertEqual(n, 240)
+        f = np.linspace(0.0, 64.0 * s.rate, 1025)            # as far up as the engine goes
+        w = 2j * np.pi * f
+        y = w * s.c_pad_rx + 1.0 / s.r_end
+        log_gain = np.zeros(len(f), dtype=complex)
+        for _ in range(n):
+            y_far = w * c / 2 + y
+            passed = 1.0 + (r + w * l) * y_far              # V(near node) / V(far node)
+            log_gain -= np.log(passed)
+            y = w * c / 2 + y_far / passed
+        want_near = 1.0 / (1.0 + s.r_tx * (y + w * s.c_pad_tx))
+        log_want = log_gain + np.log(want_near)
+        thru, near = channel.responses(s, f)[0], channel.responses(s, f, near=True)[0]
+        self.assertTrue(np.isfinite(thru).all() and np.isfinite(near).all())
+        np.testing.assert_allclose(near, want_near, rtol=1e-9, atol=1e-12)
+        inside = log_want.real > -600.0                       # 1e-260 and more
+        np.testing.assert_allclose(thru[inside], np.exp(log_want[inside]), rtol=1e-7, atol=0.0)
+        self.assertLess(np.abs(thru[~inside]).max(), 1e-250)
+        # both sides of where the cascade itself would have left the range are there
+        self.assertGreater((log_want.real < -720.0).sum(), 100)
+        self.assertGreater((inside & (log_want.real < -250.0)).sum(), 20)
+        # and the file of the same line has a number everywhere
+        sp = channel.sparameters(s, f)
+        self.assertTrue(np.isfinite(sp).all())
+        np.testing.assert_allclose(sp[:, 0, 1], sp[:, 1, 0])
+        self.assertTrue(np.all(np.abs(sp[:, 0, 0]) ** 2 + np.abs(sp[:, 1, 0]) ** 2 <= 1.0 + 1e-9))
+        # the 32 Gb/s link of this line, which had no lock point while the range was left
+        self.assertTrue(engine.design_link(s).report["meets_ber"])
+
 
 def nodal(spec, f, lane=None):
     """V(a line's far pad) for a volt on each line's driver in turn: the
@@ -402,7 +460,7 @@ class TestDesignWithNeighbours(unittest.TestCase):
                 self.assertGreater(ber(0, 1.0 + sign * (pc + 1) / 100.0), s.ber, key)
 
     def test_a_link_that_misses_its_target_may_be_off_by_nothing(self):
-        r = engine.design_link(LinkSpec(channel="ucie-s", rate=40e9)).report
+        r = engine.design_link(LinkSpec(channel="ucie-s", rate=48e9)).report
         self.assertFalse(r["meets_ber"])
         self.assertEqual(r["timing_tolerance"], dict(early=0.0, late=0.0))
         self.assertEqual(r["gain_tolerance"], dict(low=0.0, high=0.0))

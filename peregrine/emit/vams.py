@@ -454,7 +454,11 @@ module {n}_dint (inp, tpl, en, rst, out);
   parameter real g_lk  = 1.0e-9 from (0:inf); // leak: defines the output at DC
   analog begin
     I(out) <+ ddt(c * V(out)) + g_lk * V(out);
-    I(out) <+ -gm2 * `PGRIN_S(en) * pow(V(inp) - V(tpl), 2);
+    // The square is written as a product: a line of many sections is at a
+    // denormal number for a moment as a first edge's forerunner reaches its
+    // far pad, and pow() of one, against a template that is exactly zero,
+    // gave OpenVAF's model a derivative that is not a number.
+    I(out) <+ -gm2 * `PGRIN_S(en) * (V(inp) - V(tpl)) * (V(inp) - V(tpl));
     I(out) <+ g_rst * `PGRIN_S(rst) * V(out);
   end
 endmodule

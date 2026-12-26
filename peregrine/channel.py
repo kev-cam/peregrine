@@ -13,10 +13,19 @@ import math
 import numpy as np
 
 
-def n_segments(spec):
-    """Number of pi sections: each at most a fifth of the driver edge long."""
+SECTIONS_MAX = 400      # pi sections a line is given at most: the emitted model has them all
+
+
+def sections_wanted(spec):
+    """Pi sections by the rule: each at most a fifth of the driver edge long,
+    and four at least."""
     t_flight = spec.length * math.sqrt(spec.l_per_m * spec.c_per_m)
-    return int(min(40, max(4, math.ceil(5.0 * t_flight / spec.t_edge))))
+    return int(max(4, math.ceil(5.0 * t_flight / spec.t_edge)))
+
+
+def n_segments(spec):
+    """Number of pi sections: what the rule wants, SECTIONS_MAX at most."""
+    return min(SECTIONS_MAX, sections_wanted(spec))
 
 
 def segment_values(spec):
@@ -58,14 +67,18 @@ def aggressors(spec, lane):
 
 
 def _abcd(spec, s, n, r, l, c, y_far):
-    """(A, B, C, D) of one line from the pad a symbol is sent from to the pad
-    it is received at: that pad's capacitance, n pi sections of r, l, c, and
-    the admittance y_far across the far pad."""
+    """(A, B, C, D, g) of one line from the pad a symbol is sent from to the
+    pad it is received at: that pad's capacitance, n pi sections of r, l, c,
+    and the admittance y_far across the far pad.  The four are the cascade's
+    divided by exp(g), g real: above the ladder's own cut-off they grow by a
+    factor a section, and past a hundred sections or so that leaves a
+    double's range.  g is 0 wherever they stayed inside it."""
     # ABCD of the cascade, kept as four arrays.
     a = np.ones_like(s)
     b = np.zeros_like(s)
     cc = np.zeros_like(s)
     d = np.ones_like(s)
+    g = np.zeros(s.shape)
 
     def series(z):
         nonlocal a, b, cc, d
@@ -80,8 +93,14 @@ def _abcd(spec, s, n, r, l, c, y_far):
         shunt(s * c / 2)
         series(r + s * l)
         shunt(s * c / 2)
+        # Wherever the four have passed 1e100 they are brought back to 1.
+        size = np.maximum(np.maximum(np.abs(a), np.abs(b)), np.maximum(np.abs(cc), np.abs(d)))
+        if size.max() > 1e100:
+            scale = np.where(size > 1e100, size, 1.0)
+            a, b, cc, d = a / scale, b / scale, cc / scale, d / scale
+            g += np.log(scale)
     shunt(y_far)
-    return a, b, cc, d
+    return a, b, cc, d, g
 
 
 def _chain(spec, s, n, r, l, c, near=False):
@@ -91,12 +110,12 @@ def _chain(spec, s, n, r, l, c, near=False):
     y_load = s * spec.c_pad_rx
     if spec.r_end > 0:
         y_load = y_load + 1.0 / spec.r_end
-    a, _, cc, _ = _abcd(spec, s, n, r, l, c, y_load)
+    a, _, cc, _, g = _abcd(spec, s, n, r, l, c, y_load)
     # From the driver's pad on, with the far pad open: V_pad = A V_far and
     # I_pad = C V_far.  The driver's resistance before it makes
     # V_level = (A + r_tx C) V_far.
     total = a + spec.r_tx * cc
-    return a / total if near else 1.0 / total
+    return a / total if near else np.exp(-g) / total
 
 
 def responses(spec, f, lane=None, near=False):
@@ -153,12 +172,13 @@ def sparameters(spec, f, z0=50.0):
     n, r, l, c = segment_values(spec)
 
     def two_port(l_k, c_k):
-        a, b, cc, d = _abcd(spec, s, n, r, l_k, c_k, s * spec.c_pad_rx)
+        a, b, cc, d, g = _abcd(spec, s, n, r, l_k, c_k, s * spec.c_pad_rx)
         den = a + b / z0 + cc * z0 + d
         # A D - B C is 1 for resistors, capacitors and inductors, and S12 is S21: worked out
         # from the four it would be lost in their size above the ladder's own cut-off.
-        return (((a + b / z0 - cc * z0 - d) / den, 2.0 / den),
-                (2.0 / den, (-a + b / z0 - cc * z0 + d) / den))
+        through = 2.0 * np.exp(-g) / den
+        return (((a + b / z0 - cc * z0 - d) / den, through),
+                (through, (-a + b / z0 - cc * z0 + d) / den))
 
     m = lines(spec)
     out = np.zeros((len(f), 2 * m, 2 * m), dtype=complex)

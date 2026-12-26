@@ -288,7 +288,7 @@ belongs with the matchers' offsets (`--mm-offset`).
   and current, is 3.2 times the noise.
 - At 20 fF it is a small part of the noise on these links. It would take a
   capacitor near 0.1 fF for it to bring the 16 Gb/s advanced-package lane to
-  1e-15 (0.8 fF for the standard package at 32 Gb/s), far below what
+  1e-15 (0.3 fF for the standard package at 32 Gb/s), far below what
   offsets, mismatch and the circuit's own capacitance (11 fF in the twin)
   allow. The thermal noise is not what sets a matcher's size.
 - A reading that is held is noisier than one that is compared: the hold's
@@ -364,17 +364,17 @@ scenario"):
 |---|---|---|---|---|
 | advanced package, 16 Gb/s | 52 mV, 0.51 fJ | 52 mV, x1.02 | 48 mV, x0.85 | 39 mV, x0.55 |
 | advanced package, 32 Gb/s | 59 mV, 0.66 fJ | 59 mV, x1.02 | 55 mV, x0.85 | 48 mV, x0.66 |
-| standard package, 16 Gb/s | 100 mV, 9.1 fJ | 100 mV, x1.02 | 88 mV, x0.78 | 71 mV, x0.51 |
-| standard package, 32 Gb/s | 161 mV, 17.9 fJ | 119 mV, x0.55 | 104 mV, x0.43 | 88 mV, x0.30 |
+| standard package, 16 Gb/s | 96 mV, 8.3 fJ | 96 mV, x1.02 | 84 mV, x0.78 | 71 mV, x0.55 |
+| standard package, 32 Gb/s | 100 mV, 6.9 fJ | 92 mV, x0.85 | 81 mV, x0.66 | 68 mV, x0.47 |
 
 (Swings in steps of 4.4%; the energies count the parity bit, which is the
 2% where the repair buys nothing.) At 16 Gb/s the supply noise is most of
 the noise at such a swing, so the answer turns on how much of it a block
-shares: nothing saved if all of it, about half the line's energy if none.
+shares: nothing saved if all of it, nearly half the line's energy if none.
 At 32 Gb/s on the standard package jitter and the line's own noise count
-for more, and the repair is worth 45% of the energy even at the cautious
+for more, and the repair is worth 15% of the energy even at the cautious
 end. With none of the slow noise shared the line there has a wrong bit in
-5e9 where the data has one in 1e15.
+3e9 where the data has one in 1e15.
 
 These are the line's energy only, and the swing is taken down with nothing
 else changed. They are with the alignment where it locks (see below), and
@@ -1703,14 +1703,14 @@ line matters most.
 
 | | 200 Mb/s, 2 mm of interposer, open at the far pad | 4 Gb/s, the same line | 16 Gb/s, 25 mm (`ucie-s`), 30 ohm into 50 ohm |
 |---|---|---|---|
-| the engine: a symbol's peak at the pad; the worst-case eye its pulse leaves there | 200 mV; 400.0 mV, 1.000 UI | 200 mV; 399.9 mV, 1.000 UI | 124.2 mV; 216.0 mV, 0.938 UI |
+| the engine: a symbol's peak at the pad; the worst-case eye its pulse leaves there | 200 mV; 400.0 mV, 1.000 UI | 200 mV; 399.9 mV, 1.000 UI | 123.0 mV; 224.8 mV, 0.984 UI |
 | transfer function: scikit-rf loading the file, against the engine's | within 6e-8 | within 6e-8 | within 3e-8 |
-| transfer function: the ladder built again from scikit-rf's own elements | within 6e-8 | within 6e-8 | within 4e-9 |
-| a symbol's response: the ladder's differential equations solved in time (scipy), against the engine's | within 0.03% of the peak | within 1e-9 of it | within 1e-9 of it |
+| transfer function: the ladder built again from scikit-rf's own elements | within 6e-8 | within 6e-8 | within 2e-8 |
+| a symbol's response: the ladder's differential equations solved in time (scipy), against the engine's | within 0.03% of the peak | within 1e-9 of it | within 3e-8 of it |
 | PyBERT given the file as it is: its gain at rest (the circuit's) | 0.878 (1.000) | 0.878 (1.000) | 0.616 (0.614) |
-| PyBERT given the loaded response: its pulse against the engine's, as it stands and moved half a sample | 3.5% and 0.29% of the peak | 2.4% and 0.10% | 1.2% and 0.12% |
-| the worst-case eye PyBERT's pulse leaves | 400.2 mV | 399.7 mV | 217.5 mV, 0.938 UI |
-| the eye its 12 000 bits of PRBS-11 leave | 400.2 mV | 399.7 mV | 225.4 mV, 0.953 UI |
+| PyBERT given the loaded response: its pulse against the engine's, as it stands and moved half a sample | 3.5% and 0.29% of the peak | 2.4% and 0.10% | 1.4% and 0.10% |
+| the worst-case eye PyBERT's pulse leaves | 400.2 mV | 399.7 mV | 225.8 mV, 0.992 UI |
+| the eye its 12 000 bits of PRBS-11 leave | 400.2 mV | 399.7 mV | 230.7 mV, 0.992 UI |
 
 What agrees. The engine's transfer function is the circuit's: scikit-rf,
 loading the file with the driver's resistance and the line's end, and
@@ -1725,9 +1725,9 @@ little to pass; with 1024 samples to a symbol the two agree to 1e-9.
 PyBERT's pulse is the engine's to 0.1 to 0.3% of the peak once it is moved
 half a sample (it sums its impulse response into a step, which puts the
 step half a sample late), and the worst-case eye its pulse leaves is within
-0.7% of the engine's. Its random pattern leaves 4% more on the long line:
+0.5% of the engine's. Its random pattern leaves 2% more on the long line:
 a symbol's response there is 160 symbols long, what lies beyond eleven of
-them takes 18 mV of the worst case, and PRBS-11 need not line that up.
+them takes 8 mV of the worst case, and PRBS-11 need not line that up.
 
 What does not, and why. PyBERT cannot be given the line and left to load
 it: of a Touchstone file it reads S21 and the reference impedance and takes
@@ -1745,31 +1745,35 @@ dielectric loss as well:
 
 | the line | 200 Mb/s: eye at the pad; the engine's margin, sigma | 4 Gb/s | 16 Gb/s, 25 mm |
 |---|---|---|---|
-| the engine's ladder | 400.0 mV; 99.92 mV, 41.26 | 399.9 mV; 101.4 mV, 41.88 | 216.0 mV; 345.8 mV, 26.89 |
+| the engine's ladder | 400.0 mV; 99.92 mV, 41.26 | 399.9 mV; 101.4 mV, 41.88 | 224.8 mV; 355.6 mV, 28.23 |
 | distributed, the same R, L and C | 400.0 mV; 99.92 mV, 41.26 | 399.9 mV; 101.4 mV, 41.87 | 237.0 mV; 353.5 mV, 27.93 |
 | with the skin effect | 400.0 mV; 99.92 mV, 41.26 | 399.4 mV; 101.4 mV, 41.88 | 220.4 mV; 347.7 mV, 29.99 |
 | and a loss tangent of 0.02 | 399.8 mV; 99.90 mV, 41.25 | 398.0 mV; 101.5 mV, 42.05 | 202.7 mV; 338.4 mV, 28.89 |
 
 On 2 mm of interposer nothing of this matters: half a percent of the eye
 at 4 Gb/s with both losses, and a tenth of a percent of the margin. On 25
-mm at 16 Gb/s two things do. The ladder is coarse: its sections are kept to
-40, where a fifth of the driver's edge to a section, the rule for shorter
-lines, would make 120, and a symbol's response is 9.5% of its peak away
-from the distributed line's, the eye at the pad 216 mV for 237 mV (with 400
-sections the ladder gives 236.6 mV). The emitted model has the same 40
-sections, so the engine is right about the circuit that is simulated and
-low, at the pad, about a real line. And the losses take what the ladder's
-coarseness hides: 1.4 dB at Nyquist and 14% of the distributed line's eye,
-6% below the engine's figure. In the engine's own terms the margin moves by
-2% either way, and the sigma is higher with any of the three lines than
-with the ladder (26.9 against 27.9 to 30.0); why has not been looked into,
-and it is not the jitter, without which it is the same. The losses are
-assumptions, not a package's data: copper of 1.7e-8
-ohm m in the conductor the preset names (20 um by 15 um; 2 um by 1 um on the
-interposer), a skin resistance that is the root of the squares of the
-conductor's own and of a shell one skin depth thick, inductance and
-capacitance unchanged, the return path free, and a loss tangent of 0.02 at
-every frequency.
+mm at 16 Gb/s two things do. The ladder is lumped: a section is a fifth of
+the driver's edge long at most, 120 sections here, and a symbol's response
+is still 2.8% of its peak away from the distributed line's. The worst-case
+eye at the pad is 224.8 mV for 237.0 mV, 5% low: it adds up what 160
+symbols leave, and a ladder rings a little after every edge where a line
+does not (240 sections give 231.7 mV, 480 give 236.5). What the receiver
+decides on moves far less: the margin at the integrators is within 0.6% of
+the distributed line's and the sigma within 1.1%. The emitted model has the
+same sections, so the engine is right about the circuit that is simulated.
+(Until 0.19.0 a line had 40 sections at most: this one's eye was then 216.0
+mV, 9% low, and its sigma 26.9.) And the losses take more than the lumping
+does: 1.4 dB at Nyquist and 14% of the distributed line's eye, 10% below
+the engine's figure. In the engine's own terms the margin is 2% lower with
+the skin effect and 5% with both losses, and the sigma is higher (30.0 and
+28.9 for 28.2): the losses damp the reflections that arrive after the
+symbols a template knows, which the engine counts as noise, 1.5 mV rms of
+them where the lossless lines leave 4 mV. The losses are assumptions, not a
+package's data: copper of 1.7e-8 ohm m in the conductor the preset names
+(20 um by 15 um; 2 um by 1 um on the interposer), a skin resistance that is
+the root of the squares of the conductor's own and of a shell one skin
+depth thick, inductance and capacitance unchanged, the return path free,
+and a loss tangent of 0.02 at every frequency.
 
 What this does not cover: the receiver. PyBERT's samples the line once a
 symbol; pgrin's integrates over the symbol and matches, and nothing here
@@ -1849,7 +1853,7 @@ What the runs below take from it:
 
 Worst margin in sigma: blocks without offsets or mismatch, their thermal
 noise as modelled above (it is 4% to 18% of the noise on the advanced
-package, 1% to 7% on the standard one). A BER of 1e-15 needs 7.9 and 1e-27
+package, 2% to 7% on the standard one). A BER of 1e-15 needs 7.9 and 1e-27
 needs 10.9.
 
 Advanced package, 2 mm:
@@ -1871,22 +1875,26 @@ Standard package, 25 mm, receiver terminated:
 | rate | transfer at Nyquist | lane alone | crosstalk at the limit | and the lane skew | off the margin for crosstalk |
 |---|---|---|---|---|---|
 | 4 Gb/s | -4.3 dB | 21.5 | 17.0 | 14.9 | 18% |
-| 8 Gb/s | -4.1 dB | 20.9 | 15.5 | 14.0 | 22% |
-| 12 Gb/s | -4.9 dB | 30.2 | 25.8 | 21.1 | 17% |
-| 16 Gb/s | -4.2 dB | 29.8 | 27.1 | 23.3 | 16% |
-| 24 Gb/s, 125 fF pads | -4.9 dB | 27.6 | 25.2 | 18.5 | 16% |
-| 32 Gb/s, 125 fF pads | -5.7 dB | 11.3 | 10.4 | 8.7 | 18% |
+| 8 Gb/s | -4.1 dB | 21.0 | 15.2 | 13.3 | 23% |
+| 12 Gb/s | -4.9 dB | 31.2 | 25.5 | 21.0 | 17% |
+| 16 Gb/s | -4.2 dB | 31.6 | 28.7 | 24.3 | 15% |
+| 24 Gb/s, 125 fF pads | -4.8 dB | 34.6 | 33.3 | 23.1 | 14% |
+| 32 Gb/s, 125 fF pads | -5.7 dB | 17.4 | 15.3 | 12.4 | 15% |
 
 On the long line crosstalk has nulls in frequency, and one falls at the
 Nyquist frequency of 8 Gb/s: no coupling gives the limit there, so that row
 uses the coupling of the 4 Gb/s row. With 200 fF pads 24 Gb/s still keeps
-14.0 sigma, and 32 Gb/s misses the target (5.0): the pads reflect, and
+17.4 sigma, and 32 Gb/s misses the target (6.7): the pads reflect, and
 reflections that arrive more than nine symbols late are counted as noise.
+The line of these rows has a section to every fifth of the driver's edge,
+60 sections at 8 Gb/s and 240 at 32. Until 0.19.0 it had 40 at most, which
+cost the fast rows margin they have: 27.6 sigma alone at 24 Gb/s and 11.3
+at 32, for 34.6 and 17.4.
 
 Beside its neighbours, a lane may be 25% to 35% of a symbol from its timing
-lock before the estimate reaches the target on the advanced package, and 16%
-to 28% on the standard package (the least at 32 Gb/s). Its swing may be off
-by 47% or more on the advanced package and by 16% (at 32 Gb/s) to 50% on the
+lock before the estimate reaches the target on the advanced package, and 19%
+to 30% on the standard package (the least at 8 Gb/s). Its swing may be off
+by 47% or more on the advanced package and by 32% (at 8 Gb/s) to 50% on the
 standard one.
 
 At the low rates the crosstalk limit takes more coupling than lines have: 40%
@@ -1909,7 +1917,7 @@ So the crosstalk the engine takes off the margin is the crosstalk on the
 simulated line. With the neighbours driven the timing loop settles where it
 does without them, and wanders more (0.3% of a symbol in place of 0.1%).
 
-Two things the runs showed about the tool itself:
+Three things the runs showed about the tool itself:
 
 - The simulation has no noise, so it cannot show the tolerance figures. With
   its loops held, the 16 Gb/s lane still reads every bit 45% of a symbol
@@ -1917,9 +1925,23 @@ Two things the runs showed about the tool itself:
   none.
 - The longer the line, the further the simulated waveform is from the
   engine's, with or without neighbours: 1.1 mV rms at 2 mm, 2.2 mV at 10 mm,
-  3.4 to 4.8 mV at 25 mm. A simulator time step four times smaller and three
-  times as many line sections leave it there. The cause has not been found,
-  so the standard-package figures rest on a less well checked line.
+  3.6 to 5.0 mV at 25 mm. A simulator time step four times smaller leaves it
+  there, and so did three times as many line sections (40 on 25 mm until
+  0.19.0, 120 since, at 16 Gb/s). The cause has not been found, so the
+  standard-package figures rest on a less well checked line. It shows in
+  the gain loop: a lane alone on 25 mm at 32 Gb/s (125 fF pads) reads every
+  bit and settles its gain 2.1% under the engine's, where `pgrin check`
+  allows 2% and so reports the link as failed (0.8% under with the 40
+  sections of 0.18.0). Beside its neighbours, the row above, it is 1.0%
+  under.
+- A line of many sections found a fault in the model. As the forerunner of
+  a first edge reaches the far pad, the pad is for a moment at a number too
+  small for a double to hold whole (1e-320). The integrator squared its
+  input with `pow()`, and of such a number, against a template that is
+  exactly zero, OpenVAF's model has a derivative that is not a number: the
+  simulator halved its step without end before that moment. The 32 Gb/s
+  lanes on 25 mm stopped there with 220 sections or more; the square is a
+  product now.
 
 ### A module on one alignment, and matchers with errors
 
@@ -2032,7 +2054,7 @@ and the module has no timing loop.
 - **What it does not suffer.** A matcher's offset is in the late reading and
   in the early one, so the lanes' timing does not move with the offsets. In
   the runs below the errors move it by 0.2% to 0.6% of a symbol rms whatever
-  the offset (that is the swing and gain differences), against 0.6% to 8%
+  the offset (that is the swing and gain differences), against 0.6% to 9%
   for a module on one alignment.
 - **What it costs.** The window is never still: a code late and a code early
   in turn, about a code that itself moves over three or four (five to seven
@@ -2048,7 +2070,10 @@ and the module has no timing loop.
   codes), what the coarse tick leaves (up to 2) and the wander in every
   module drawn below, with little over: a receiver clock that is itself off
   needs more (`--trim-steps 16` reaches 23% of a symbol). A lane that needs
-  more than it has stays at its last code.
+  more than it has stays at its last code. On the standard package at
+  32 Gb/s there is nothing over: the coarse tick leaves the middle two codes
+  to one side, and 5% to 7% of the lanes are on their last code, still
+  inside the target.
 - **What it follows.** At most a code in 128 symbols: 7.6 fs a symbol at
   16 Gb/s, 120 parts in a million between the two clocks. Simulated at 3 fs
   a symbol (`pgrin check --drift 3f`), the lanes followed the clock by 4 to
@@ -2082,11 +2107,11 @@ of the first kind (two matchers compared) to each lane.
 
 | matcher offset, rms | share of range | 16 Gb/s: one alignment | trimmed | own timing | a loop each | 32 Gb/s: one alignment | trimmed | own timing | a loop each |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 mV | 0.2% | 100% | 100% | 100% | 99.7% | 40.0% | 99.5% | 99.3% | 100% |
-| 2 mV | 0.4% | 100% | 100% | 100% | 55.5% | 37.8% | 99.5% | 99.3% | 100% |
-| 5 mV | 1.0% | 99.8% | 100% | 100% | 1.0% | 29.5% | 99.0% | 98.5% | 81.3% |
-| 10 mV | 2.1% | 93.2% | 94.9% | 100% | 0% | 10.3% | 95.6% | 96.0% | 2.6% |
-| 20 mV | 4.2% | 71.1% | 78.8% | 100% | 0% | 0.2% | 57.3% | 66.3% | 0% |
+| 1 mV | 0.2% | 100% | 100% | 100% | 99.5% | 99.5% | 100% | 100% | 100% |
+| 2 mV | 0.4% | 100% | 100% | 100% | 49.0% | 99.6% | 100% | 100% | 73.6% |
+| 5 mV | 1.0% | 99.8% | 100% | 100% | 0.4% | 95.0% | 100% | 100% | 1.1% |
+| 10 mV | 2.1% | 92.4% | 94.4% | 100% | 0% | 75.0% | 97.0% | 100% | 0% |
+| 20 mV | 4.2% | 68.2% | 77.3% | 100% | 0% | 33.7% | 71.3% | 99.9% | 0% |
 
 The worst lane's margin in the median module, in sigma:
 
@@ -2094,8 +2119,8 @@ The worst lane's margin in the median module, in sigma:
 |---|---|---|---|---|---|---|
 | advanced, 16 Gb/s | 35.7 | 42.1 | 37.4 | 28.5 | 34.9 | 32.7 |
 | advanced, 32 Gb/s | 18.4 | 28.0 | 23.7 | 10.9 | 19.8 | 19.4 |
-| standard, 16 Gb/s | 20.8 | 23.4 | 20.6 | 12.9 | 16.8 | 18.2 |
-| standard, 32 Gb/s | 7.1 | 9.0 | 8.4 | 5.2 | 7.6 | 7.3 |
+| standard, 16 Gb/s | 20.9 | 23.7 | 21.7 | 12.0 | 15.5 | 19.1 |
+| standard, 32 Gb/s | 10.2 | 13.0 | 12.2 | 5.9 | 9.4 | 10.9 |
 
 All of these have the receiver's thermal noise in them, in the decisions and
 in the trim detectors' readings.
@@ -2110,23 +2135,24 @@ What the tables show:
   the lock by 1.5% of a symbol rms. The module takes about ten times the
   matcher offset.
 - **One alignment alone leaves the lane skew in**, and where the margin is
-  thin that costs more than the offsets do. On 25 mm at 32 Gb/s a lane at
-  0.12 UI of skew is nearly at the target already (8.7 sigma in the table
-  further up), and with the swing differences less than half the modules
-  pass at any offset.
+  thinner that costs with the offsets. On 25 mm at 32 Gb/s a lane at 0.12 UI
+  of skew keeps 12.4 sigma of the 15.3 it has beside its neighbours (the
+  table further up); with the swing differences and 5 mV of offset one
+  module in twenty then fails, and at 10 mV one in four.
 - **The trim gives both.** On 25 mm at 32 Gb/s it takes the modules that
-  pass from under a half to nearly all, up to 10 mV. Where the margin was
-  there already it gives the skew's share of it back.
+  pass at 10 mV from three in four to 97%, and at 5 mV to all of them.
+  Where the margin was there already it gives the skew's share of it back.
 - **A lane that keeps its own timing needs no shared timing loop.** As many
   modules pass as with the trim (to within the draw) wherever both pass
   nearly all, and more where offsets are large: they still move the one
   alignment of a trimmed module, and do not move these lanes. On 25 mm at
-  16 Gb/s and 20 mV every module passes, for four in five trimmed. What is
-  left at 32 Gb/s on 25 mm is the offsets in the decision itself, which no
-  timing takes out.
+  20 mV every module passes at 16 Gb/s and all but one in a thousand at 32,
+  for three in four and seven in ten trimmed.
 - **It pays for that with a moving window**: against the trim, 4 to 5 sigma
   of the worst lane's margin on the advanced package at 5 mV (a ninth to a
-  sixth of it) and 0.6 to 2.8 on the standard one; at 20 mV 2 sigma or less.
+  sixth of it) and 0.8 to 2.0 on the standard one. At 20 mV it is 2 sigma or
+  less on the advanced package, and on the standard one these lanes keep 1.5
+  to 3.6 sigma more than trimmed ones, whose alignment the offsets move.
 - **The cost in circuits** of a trim is a tick generator, a trim delay, a
   trainer and its detector in every lane, and 2048 symbols of training.
   Trimmed, what stays shared is the part that mismatch hurts: the timing
@@ -2141,7 +2167,7 @@ wrong or dubious:
 | advanced 16 Gb/s, 3 lanes | 3 mV, 2% gain, skew 0.07 UI | +16.2% of a symbol | +0.3% of a symbol; gain +0.3% |
 | advanced 16 Gb/s, 4 lanes | 5 mV, 2% gain, 3% swing, skew 0.07 UI | +2.5% | +0.3%; gain -0.4% |
 | advanced 32 Gb/s, 4 lanes | 5 mV, 2% gain, 3% swing, skew 0.12 UI | +2.9% | -0.7%; gain -0.1% |
-| standard 16 Gb/s, 3 lanes | 5 mV, 2% gain, 3% swing, skew 0.07 UI | +0.2% | +2.6%; gain +0.3% |
+| standard 16 Gb/s, 3 lanes | 5 mV, 2% gain, 3% swing, skew 0.07 UI | -0.8% | +1.1%; gain +0.5% |
 | advanced 16 Gb/s, 1 lane, own loops | 1.5 mV | +6.2% | inside 1.5% |
 | advanced 16 Gb/s, 3 lanes, each training its trim (a step a verdict) | 3 mV, 2% gain, skew 0.12 UI at both ends | codes +8 +8 -7 | codes +9 +7 -8; lock -0.1% of a symbol from where those put it; gain +0.5% |
 
@@ -2172,7 +2198,7 @@ a third of a code, 0.5% of a symbol, earlier than the engine has them; the
 cause has not been looked for. No run had a wrong or a dubious bit. On
 the short lines every lane's simulated waveform is within 1.3 mV rms of the
 engine's, with 9 mV rms of the other lanes' crosstalk in it; on 25 mm it is
-4.3 mV away (see above).
+4.0 mV away (see above).
 
 Not in this:
 
@@ -2202,7 +2228,7 @@ Not in this:
 - **The decision has room.** At UCIe's conditions the least-mismatch decision
   keeps 40% to 70% of the integrators' range as margin after crosstalk and
   skew. Crosstalk at UCIe's limit takes about a tenth of the margin on the
-  advanced package and up to a fifth on the standard one.
+  advanced package and 14% to 23% on the standard one.
 - **Lanes should not be aligned one by one by comparing two matchers.** The
   skew UCIe allows between the lanes of a module is a fraction of what a
   lane tolerates, and that detector, which the transistor twin showed to be
@@ -2227,7 +2253,7 @@ Not in this:
   thousand million where the data has one in 1e15. How much swing that saves
   depends on how much of the noise a whole block shares: at UCIe's 16 Gb/s
   conditions nothing if the supply noise is the same for a whole block of
-  65 bits, 15% to 22% of the line's energy if half of it is, and half if
+  65 bits, 15% to 22% of the line's energy if half of it is, and 45% if
   none is. The alignment loops would have to be slower than they are here
   to stay put at such a swing.
 - **Power and area** of the receiver in a process UCIe is built in are not
@@ -2280,11 +2306,13 @@ which `pgrin twin` puts in the `twins` directory).
   are fixed when the IP is generated.
 - Channel detail: the line is a lumped ladder with constant R, L and C. There
   is no skin effect or dielectric loss, and no S-parameter input (`pgrin
-  touchstone` writes the channel out; nothing reads one in). The ladder has
-  40 sections at most, which is coarse for the 25 mm preset: its eye at the
-  pad is a tenth lower than a distributed line's (see "The channel beside
-  other tools"). Crosstalk comes from the lane on each side only, coupled
-  along the line; bumps, vias and lanes further away are not modelled.
+  touchstone` writes the channel out; nothing reads one in). A section of
+  the ladder is a fifth of the driver's edge long at most (and a line has 400
+  of them at most: one that wants more says so in its report). On the 25 mm
+  preset at 16 Gb/s that leaves the margin within 1% of a distributed
+  line's and the worst-case eye at the pad 5% under it (see "The channel
+  beside other tools"). Crosstalk comes from the lane on each side only,
+  coupled along the line; bumps, vias and lanes further away are not modelled.
 - A module's timing in circuits. `--lanes` shares the alignment loops, and
   without a trim the timing generator, among the lanes as blocks; how the
   ticks and template phases reach 16 or 64 lanes, and the delay cell of a
