@@ -225,6 +225,25 @@ def cmd_rate(args):
     return 0
 
 
+def cmd_touchstone(args):
+    from . import channel
+    spec = _spec(args).resolved()
+    f = channel.touchstone_frequencies(spec, parse_si(args.fmax, "Hz") if args.fmax else None, args.points)
+    z0 = parse_si(args.z0, "ohm")
+    m = channel.lines(spec)
+    path = args.output or "%s.s%dp" % (spec.name, 2 * m)
+    with open(path, "w") as fh:
+        fh.write(channel.touchstone(spec, f, z0))
+    print("wrote %s: %d line%s between %s pads, %d frequencies from 0 to %s, referred to %s" % (
+        path, m, "" if m == 1 else "s", "its" if m == 1 else "their", len(f), eng(f[-1], "Hz"), eng(z0, "ohm")))
+    print("  inside the ports   the pads' capacitances (%s where a symbol is sent, %s where it is received) and "
+          "the line" % (eng(spec.c_pad_tx, "F"), eng(spec.c_pad_rx, "F")))
+    print("  not in the file    the driver (%s in series, its edge) and what ends the line (%s)" % (
+        eng(spec.r_tx, "ohm"),
+        "%s to %s" % (eng(spec.r_end, "ohm"), eng(spec.v_end, "V")) if spec.r_end > 0 else "nothing: the far pad is open"))
+    return 0
+
+
 def cmd_swing(args):
     from .engine import least_swing
     spec = _spec(args)
@@ -361,6 +380,15 @@ def main(argv=None):
                                      "the repair (--repair) and without")
     _link_arguments(p)
     p.set_defaults(func=cmd_swing)
+
+    p = sub.add_parser("touchstone", help="write the channel the engine works on as S-parameters (a Touchstone "
+                                          "file), for other tools to read: the line between its pads")
+    _link_arguments(p)
+    p.add_argument("--output", "-o", help="the file (default: the IP name with .s2p, or .s<2m>p for m lines)")
+    p.add_argument("--z0", default="50", help="reference impedance of every port (default 50 ohm)")
+    p.add_argument("--fmax", help="highest frequency (default: 64 times the bit rate, the engine's own)")
+    p.add_argument("--points", type=int, help="frequencies, evenly from 0 (default: a 64th of the bit rate apart)")
+    p.set_defaults(func=cmd_touchstone)
 
     p = sub.add_parser("check", help="simulate a generated IP on vamos and compare it with its design")
     p.add_argument("dir", help="directory written by `pgrin gen`")

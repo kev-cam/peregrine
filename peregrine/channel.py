@@ -57,10 +57,10 @@ def aggressors(spec, lane):
     return out
 
 
-def _chain(spec, s, n, r, l, c, near=False):
-    """V(far pad) / V(driver level) of one line: n pi sections of r, l, c
-    between the driver's resistance and pad and the far pad and what ends the
-    line there.  near: V(the driver's own pad) / V(driver level) instead."""
+def _abcd(spec, s, n, r, l, c, y_far):
+    """(A, B, C, D) of one line from the pad a symbol is sent from to the pad
+    it is received at: that pad's capacitance, n pi sections of r, l, c, and
+    the admittance y_far across the far pad."""
     # ABCD of the cascade, kept as four arrays.
     a = np.ones_like(s)
     b = np.zeros_like(s)
@@ -80,10 +80,18 @@ def _chain(spec, s, n, r, l, c, near=False):
         shunt(s * c / 2)
         series(r + s * l)
         shunt(s * c / 2)
+    shunt(y_far)
+    return a, b, cc, d
+
+
+def _chain(spec, s, n, r, l, c, near=False):
+    """V(far pad) / V(driver level) of one line: n pi sections of r, l, c
+    between the driver's resistance and pad and the far pad and what ends the
+    line there.  near: V(the driver's own pad) / V(driver level) instead."""
     y_load = s * spec.c_pad_rx
     if spec.r_end > 0:
         y_load = y_load + 1.0 / spec.r_end
-    shunt(y_load)
+    a, _, cc, _ = _abcd(spec, s, n, r, l, c, y_load)
     # From the driver's pad on, with the far pad open: V_pad = A V_far and
     # I_pad = C V_far.  The driver's resistance before it makes
     # V_level = (A + r_tx C) V_far.
@@ -124,6 +132,106 @@ def responses(spec, f, lane=None, near=False):
     chains = [_chain(spec, s, n, r, l + lam_k * lm, c - lam_k * cm, near) for lam_k in lam]
     mix = lambda j: sum(w * ch for w, ch in zip(share(lane) * share(j), chains))
     return mix(lane), [mix(j) for j in aggressors(spec, lane)]
+
+
+def sparameters(spec, f, z0=50.0):
+    """The lines between their pads as S-parameters: an array (len(f), 2m,
+    2m) for the m lines of lines(spec), at the frequencies f (Hz), every
+    port referred to z0 ohm.
+
+    Port i + 1 is the pad line i sends its symbols from, port m + i + 1 the
+    pad it is received at (0-based: i and m + i).  Inside the ports: each
+    pad's capacitance (c_pad_tx, c_pad_rx) and the line, the ladder of pi
+    sections the engine and the emitted model have, with its coupling to
+    the lines beside it.  Outside them, for whoever uses the file to supply:
+    the driver (its level and edge, and its output resistance r_tx in
+    series) and what ends the line at the receiver (r_end from the far pad
+    to v_end; nothing where r_end is 0).
+    """
+    f = np.asarray(f, dtype=float)
+    s = 2j * np.pi * f
+    n, r, l, c = segment_values(spec)
+
+    def two_port(l_k, c_k):
+        a, b, cc, d = _abcd(spec, s, n, r, l_k, c_k, s * spec.c_pad_rx)
+        den = a + b / z0 + cc * z0 + d
+        # A D - B C is 1 for resistors, capacitors and inductors, and S12 is S21: worked out
+        # from the four it would be lost in their size above the ladder's own cut-off.
+        return (((a + b / z0 - cc * z0 - d) / den, 2.0 / den),
+                (2.0 / den, (-a + b / z0 - cc * z0 + d) / den))
+
+    m = lines(spec)
+    out = np.zeros((len(f), 2 * m, 2 * m), dtype=complex)
+    if not coupled(spec):
+        modes, shares = [two_port(l, c)], np.ones((1, 1))
+    else:
+        # The modes of responses(): each a line on its own, and line i has
+        # shares[i][k] of mode k at both of its ends.
+        cm, lm = spec.xtalk_c * spec.length / n, spec.xtalk_l * spec.length / n
+        k = np.arange(1, m + 1)
+        lam = 2.0 * np.cos(k * np.pi / (m + 1))
+        modes = [two_port(l + lam_k * lm, c - lam_k * cm) for lam_k in lam]
+        shares = np.array([math.sqrt(2.0 / (m + 1)) * np.sin((i + 1) * k * np.pi / (m + 1)) for i in range(m)])
+    for i in range(m):
+        for j in range(m):
+            for mode, w in zip(modes, shares[i] * shares[j]):
+                for p in (0, 1):
+                    for q in (0, 1):
+                        out[:, p * m + i, q * m + j] += w * mode[p][q]
+    return out
+
+
+def touchstone_frequencies(spec, f_max=None, points=None):
+    """The frequencies a Touchstone file of the channel has when none are
+    asked for: from 0 to the engine's own highest (64 times the bit rate, half
+    its sampling rate), a 64th of the bit rate apart."""
+    f_max = 64.0 * spec.rate if f_max is None else f_max
+    points = int(round(f_max / (spec.rate / 64.0))) + 1 if points is None else points
+    return np.linspace(0.0, f_max, points)
+
+
+def touchstone(spec, f=None, z0=50.0):
+    """The text of a Touchstone file (version 1; real and imaginary parts, Hz)
+    of sparameters(spec, f, z0): a .s2p for a line on its own, .s<2m>p for
+    m lines."""
+    f = touchstone_frequencies(spec) if f is None else np.asarray(f, dtype=float)
+    sp = sparameters(spec, f, z0)
+    ports = sp.shape[1]
+    m = ports // 2
+    out = ["! %s: the channel as pgrin's engine has it, between the pads." % spec.name,
+           "! %s of line: %s, %s and %s a metre, as %d pi sections." % (
+               _eng(spec.length, "m"), _eng(spec.r_per_m, "ohm"), _eng(spec.l_per_m, "H"), _eng(spec.c_per_m, "F"),
+               n_segments(spec))]
+    if coupled(spec):
+        out.append("! %d lines side by side, each coupled to the next by %s and %s a metre." % (
+            m, _eng(spec.xtalk_c, "F"), _eng(spec.xtalk_l, "H")))
+    each = " each" if m > 1 else ""
+    out += ["! Port%s %s: the pad%s the symbols are sent from, of %s%s; port%s %s: the pad%s they are" % (
+                "s" if m > 1 else "", "1 to %d" % m if m > 1 else "1", "s" if m > 1 else "", _eng(spec.c_pad_tx, "F"), each,
+                "s" if m > 1 else "", "%d to %d" % (m + 1, 2 * m) if m > 1 else "2", "s" if m > 1 else ""),
+            "! received at, of %s%s.  The pads' capacitances are inside the ports." % (_eng(spec.c_pad_rx, "F"), each),
+            "! Not in the file: the driver (%s in series at the sending pad, its edge a first-order lag of %s)" % (
+                _eng(spec.r_tx, "ohm"), _eng(spec.t_edge, "s")),
+            "! and what ends the line at the receiving pad (%s)." % (
+                "%s to %s" % (_eng(spec.r_end, "ohm"), _eng(spec.v_end, "V")) if spec.r_end > 0 else "nothing: it is open"),
+            "# Hz S RI R %.9g" % z0]
+    num = lambda v: "%.12e %.12e" % (v.real, v.imag)
+    for k, fk in enumerate(f):
+        if ports == 2:
+            # a two-port's file has S21 before S12
+            out.append("%.12e %s %s %s %s" % (fk, num(sp[k, 0, 0]), num(sp[k, 1, 0]), num(sp[k, 0, 1]), num(sp[k, 1, 1])))
+            continue
+        for i in range(ports):
+            row = [num(sp[k, i, j]) for j in range(ports)]
+            for at in range(0, ports, 4):
+                head = "%.12e" % fk if (i == 0 and at == 0) else " " * 18
+                out.append("%s %s" % (head, " ".join(row[at:at + 4])))
+    return "\n".join(out) + "\n"
+
+
+def _eng(value, unit):
+    from .spec import eng
+    return eng(value, unit)
 
 
 def transfer(spec, f):

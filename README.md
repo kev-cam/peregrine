@@ -1663,6 +1663,104 @@ not set, the comparisons with ngspice when ngspice is not installed, the
 layouts when OpenROAD, layopt or KLayout is missing, and the PDK's LVS where
 no KLayout is new enough for it (`PGRIN_LVS_KLAYOUT`).
 
+### The channel beside other tools
+
+The line, the pulse a symbol makes of it and the eye that pulse leaves are
+the engine's own arithmetic, and the model the link check runs has the same
+ladder in it. `pgrin touchstone` writes the channel the engine works on as
+S-parameters, for tools that are not ours to read:
+
+    pgrin touchstone --process sg13g2 --rate 4G --name saker        # saker.s2p
+
+The file is the line between its pads: each pad's capacitance and the
+ladder are inside the ports (port 1 where the symbols are sent, port 2
+where they are received; `.s<2m>p` for m coupled lines, the sending pads
+first). The driver, with its output resistance and its edge, and what ends
+the line at the receiver are not in it: whoever reads the file supplies
+them. `tools/linkcheck/compare.py` does, with scikit-rf, scipy and PyBERT,
+for three links: the die-to-die link of `contrib/ethercat`, the 4 Gb/s
+link the twins are built for, and the longest preset as the case where a
+line matters most.
+
+| | 200 Mb/s, 2 mm of interposer, open at the far pad | 4 Gb/s, the same line | 16 Gb/s, 25 mm (`ucie-s`), 30 ohm into 50 ohm |
+|---|---|---|---|
+| the engine: a symbol's peak at the pad; the worst-case eye its pulse leaves there | 200 mV; 400.0 mV, 1.000 UI | 200 mV; 399.9 mV, 1.000 UI | 124.2 mV; 216.0 mV, 0.938 UI |
+| transfer function: scikit-rf loading the file, against the engine's | within 6e-8 | within 6e-8 | within 3e-8 |
+| transfer function: the ladder built again from scikit-rf's own elements | within 6e-8 | within 6e-8 | within 4e-9 |
+| a symbol's response: the ladder's differential equations solved in time (scipy), against the engine's | within 0.03% of the peak | within 1e-9 of it | within 1e-9 of it |
+| PyBERT given the file as it is: its gain at rest (the circuit's) | 0.878 (1.000) | 0.878 (1.000) | 0.616 (0.614) |
+| PyBERT given the loaded response: its pulse against the engine's, as it stands and moved half a sample | 3.5% and 0.29% of the peak | 2.4% and 0.10% | 1.2% and 0.12% |
+| the worst-case eye PyBERT's pulse leaves | 400.2 mV | 399.7 mV | 217.5 mV, 0.938 UI |
+| the eye its 12 000 bits of PRBS-11 leave | 400.2 mV | 399.7 mV | 225.4 mV, 0.953 UI |
+
+What agrees. The engine's transfer function is the circuit's: scikit-rf,
+loading the file with the driver's resistance and the line's end, and
+building the ladder again from its own capacitors, resistors and inductors,
+has the same to eight digits (the last of them is the 1 Gohm that stands
+for an open pad). The symbol's response the templates are built from is the
+solution of the ladder's differential equations, which uses no transform.
+At 200 Mb/s it is 0.03% of the peak off: the engine has 128 samples to a
+symbol, so its transform ends at 64 times the bit rate, 12.8 GHz there,
+where 2 mm of line still passes 0.88 and only the driver's slow edge leaves
+little to pass; with 1024 samples to a symbol the two agree to 1e-9.
+PyBERT's pulse is the engine's to 0.1 to 0.3% of the peak once it is moved
+half a sample (it sums its impulse response into a step, which puts the
+step half a sample late), and the worst-case eye its pulse leaves is within
+0.7% of the engine's. Its random pattern leaves 4% more on the long line:
+a symbol's response there is 160 symbols long, what lies beyond eleven of
+them takes 18 mV of the worst case, and PRBS-11 need not line that up.
+
+What does not, and why. PyBERT cannot be given the line and left to load
+it: of a Touchstone file it reads S21 and the reference impedance and takes
+them for a matched line's, which the 25 mm line nearly is and 2 mm of
+resistive line with an open end is not (0.878 at rest for 1). So it was
+given the loaded response, worked out by scikit-rf from the file, with the
+driver's edge in it, since PyBERT's transmitter has none. What PyBERT
+checks is therefore the step from a transfer function to a pulse and to an
+eye, with its own transform, interpolation and bit-by-bit simulation; the
+loading is scikit-rf's check.
+
+What the line of constant R, L and C leaves out, with scikit-rf's
+distributed line in the engine's place, then the skin effect, then
+dielectric loss as well:
+
+| the line | 200 Mb/s: eye at the pad; the engine's margin, sigma | 4 Gb/s | 16 Gb/s, 25 mm |
+|---|---|---|---|
+| the engine's ladder | 400.0 mV; 99.92 mV, 41.26 | 399.9 mV; 101.4 mV, 41.88 | 216.0 mV; 345.8 mV, 26.89 |
+| distributed, the same R, L and C | 400.0 mV; 99.92 mV, 41.26 | 399.9 mV; 101.4 mV, 41.87 | 237.0 mV; 353.5 mV, 27.93 |
+| with the skin effect | 400.0 mV; 99.92 mV, 41.26 | 399.4 mV; 101.4 mV, 41.88 | 220.4 mV; 347.7 mV, 29.99 |
+| and a loss tangent of 0.02 | 399.8 mV; 99.90 mV, 41.25 | 398.0 mV; 101.5 mV, 42.05 | 202.7 mV; 338.4 mV, 28.89 |
+
+On 2 mm of interposer nothing of this matters: half a percent of the eye
+at 4 Gb/s with both losses, and a tenth of a percent of the margin. On 25
+mm at 16 Gb/s two things do. The ladder is coarse: its sections are kept to
+40, where a fifth of the driver's edge to a section, the rule for shorter
+lines, would make 120, and a symbol's response is 9.5% of its peak away
+from the distributed line's, the eye at the pad 216 mV for 237 mV (with 400
+sections the ladder gives 236.6 mV). The emitted model has the same 40
+sections, so the engine is right about the circuit that is simulated and
+low, at the pad, about a real line. And the losses take what the ladder's
+coarseness hides: 1.4 dB at Nyquist and 14% of the distributed line's eye,
+6% below the engine's figure. In the engine's own terms the margin moves by
+2% either way, and the sigma is higher with any of the three lines than
+with the ladder (26.9 against 27.9 to 30.0); why has not been looked into,
+and it is not the jitter, without which it is the same. The losses are
+assumptions, not a package's data: copper of 1.7e-8
+ohm m in the conductor the preset names (20 um by 15 um; 2 um by 1 um on the
+interposer), a skin resistance that is the root of the squares of the
+conductor's own and of a shell one skin depth thick, inductance and
+capacitance unchanged, the return path free, and a loss tangent of 0.02 at
+every frequency.
+
+What this does not cover: the receiver. PyBERT's samples the line once a
+symbol; pgrin's integrates over the symbol and matches, and nothing here
+says anything of that detector, of its noise or of the BER estimate.
+Crosstalk is in the file (the tests load the coupled lines' matrix and get
+the engine's crosstalk back) but was not put to PyBERT. Both directions on
+a line, and a channel measured or extracted rather than given as R, L and
+C a metre, are not in it either: the engine still reads no S-parameters.
+`tools/linkcheck/README.md` says how to run the comparison again.
+
 ## Many lanes: a UCIe module
 
 A lane in a module is not alone. Its neighbours couple into it, and the lanes
