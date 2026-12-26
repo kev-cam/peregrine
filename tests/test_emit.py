@@ -66,7 +66,9 @@ class TestEmit(unittest.TestCase):
         self.assertNotIn("no default terms", terms)
         missing = []
         for d, _, files in os.walk(root):
-            if ".git" in d.split(os.sep) or "__pycache__" in d:
+            # not what .gitignore leaves out: what is built is not the repository's, and a
+            # project under contrib/ may fetch other people's sources into its build directory
+            if {".git", "__pycache__", "build", "dist"} & set(d.split(os.sep)):
                 continue
             for name in files:
                 if name.endswith(".py") or name in ("pgrin", "pyproject.toml"):

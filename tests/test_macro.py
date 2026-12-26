@@ -201,6 +201,112 @@ class TestMacroViews(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout)
             self.assertNotIn("%Error", r.stdout)
 
+    TALK = r"""`timescale 1ns/1fs
+// two macros on one pair: the training pattern from both for 400 words, then a word of its own from each
+module tb;
+  real t2 = 40.0, skew = 0.0;
+  logic c1 = 0, c2 = 0, rst_n = 0, train = 1;
+  logic [7:0] d1 = 8'h33, d2 = 8'h33;
+  wire [7:0] r1, r2;
+  wire rc1, rc2, l1, l2, b1, b2, pp, pn;
+  int n = 0, bad = 0, seen = 0;
+  d2d_serdes a (.ref_clk(c1), .rst_n, .tx_data(d1), .rx_data(r1), .rx_clk(rc1), .lock(l1), .train_req(train),
+                .train_busy(b1), .pad_p(pp), .pad_n(pn));
+  d2d_serdes b (.ref_clk(c2), .rst_n, .tx_data(d2), .rx_data(r2), .rx_clk(rc2), .lock(l2), .train_req(train),
+                .train_busy(b2), .pad_p(pp), .pad_n(pn));
+  function automatic bit turned(input logic [7:0] got, input logic [7:0] sent);
+    for (int k = 0; k < 8; k++) if (got == ((sent >> k) | (sent << (8 - k)))) return 1;
+    return 0;
+  endfunction
+  initial begin
+    void'($value$plusargs("T2=%f", t2)); void'($value$plusargs("SKEW=%f", skew));
+    #7 rst_n = 1;
+  end
+  always #20.0 c1 = ~c1;
+  initial begin #(skew); forever #(t2 / 2.0) c2 = ~c2; end
+  always @(posedge c1) begin
+    n <= n + 1;
+    if (n == 400) begin
+      if (!(l1 && l2)) begin $display("FAIL no lock: %b %b", l1, l2); $finish; end
+      train <= 0; d1 <= 8'h59; d2 <= 8'hA6;
+    end
+    if (n > 420 && n <= 520) begin
+      seen <= seen + 1;
+      if (!l1 || !l2 || !turned(r1, 8'hA6) || !turned(r2, 8'h59)) bad <= bad + 1;
+    end
+    if (n == 525) begin
+      if (bad == 0 && seen == 100) $display("OK"); else $display("FAIL %0d of %0d words", bad, seen);
+      $finish;
+    end
+  end
+endmodule
+"""
+
+    @unittest.skipUnless(VERILATOR, "verilator is not installed")
+    def test_two_of_the_model_talk_on_one_pair_whatever_their_clocks_have_to_do_with_each_other(self):
+        """Also two dies on one clock, whose bits change at the same instant: the
+        pair then has both ends' changes at once, and each end still has to see
+        the other's."""
+        work = os.path.join(self.tmp, "talk")
+        os.makedirs(work)
+        put(self.TALK, work, "tb.sv")
+        r = subprocess.run([VERILATOR, "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "--top-module", "tb",
+                            "--Mdir", "obj", "-o", "talk", "tb.sv", os.path.join(self.dir, "d2d_serdes.sv")], cwd=work,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+        for args in ([], ["+SKEW=1.25"], ["+SKEW=13.7"], ["+T2=40.012"], ["+T2=39.98"], ["+T2=40.04", "+SKEW=3"]):
+            out = subprocess.run([os.path.join(work, "obj", "talk")] + args, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, universal_newlines=True, timeout=300).stdout
+            self.assertIn("\nOK\n", "\n" + out, (args, out[-300:]))
+
+    ALONE = r"""`timescale 1ns/1fs
+// one macro and nobody at the other end of the pair: it sends, and must not take itself for another
+module tb;
+  logic c = 0, rst_n = 0;
+  wire [7:0] r; wire rc, l, b, pp, pn;
+  int n = 0, locked = 0;
+  d2d_serdes a (.ref_clk(c), .rst_n, .tx_data(n < 600 ? 8'h33 : 8'h59), .rx_data(r), .rx_clk(rc), .lock(l),
+                .train_req(1'b1), .train_busy(b), .pad_p(pp), .pad_n(pn));
+  initial #7 rst_n = 1;
+  always #20.0 c = ~c;
+  always @(posedge c) begin
+    n <= n + 1;
+    if (l) locked <= locked + 1;
+    if (n == 900) begin
+      if (locked == 0) $display("OK"); else $display("FAIL locked for %0d words", locked);
+      $finish;
+    end
+  end
+endmodule
+"""
+
+    @unittest.skipUnless(VERILATOR, "verilator is not installed")
+    def test_an_end_with_nobody_at_the_other_does_not_hear_itself(self):
+        work = os.path.join(self.tmp, "alone")
+        os.makedirs(work)
+        put(self.ALONE, work, "tb.sv")
+        r = subprocess.run([VERILATOR, "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "--top-module", "tb",
+                            "--Mdir", "obj", "-o", "alone", "tb.sv", os.path.join(self.dir, "d2d_serdes.sv")], cwd=work,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+        out = subprocess.run([os.path.join(work, "obj", "alone")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             universal_newlines=True, timeout=300).stdout
+        self.assertIn("\nOK\n", "\n" + out, out[-300:])
+
+    def test_a_wide_word_makes_the_macro_as_high_as_its_pins_need(self):
+        plan = macro.Plan("d2d_serdes", word=32, bidir=True, inductors=[180.0])
+        pins = [p for p in plan.pins if p[3] == "Metal3"]
+        self.assertEqual(len(pins), 6 + 2 * 32)
+        self.assertEqual(plan.h, 298000)                    # 69 gaps of 4.2 um and 4 um at each end
+        self.assertGreaterEqual(min(p[4][1] for p in pins), 2000)
+        self.assertLessEqual(max(p[4][3] for p in pins), plan.h - 2000)
+        # the inductor's zone is still whole and in the middle of the height
+        self.assertEqual(plan.zones, [(300000, 19000, 560000, 279000)])
+        # a word of eight is as it was
+        self.assertEqual(macro.Plan("d2d_serdes", word=8, bidir=True, inductors=[180.0]).h, 260000)
+        with self.assertRaises(ValueError):
+            macro.Plan("d2d_serdes", word=8, bidir=True, core=(100.0, 200.0))
+
     @unittest.skipUnless(shutil.which("sta") and os.path.isdir(LIB), "OpenSTA or the PDK is not there")
     def test_opensta_times_both_ways_through_it(self):
         work = os.path.join(self.tmp, "sta")

@@ -78,14 +78,20 @@ MISSING = ("the clock multiplier from the reference to the bit clock and its tic
 
 class Plan:
     """Where things are in the macro, nm.  The circuits have a rectangle at the
-    left; each inductor has a square to its right, the coil with its margin."""
+    left; each inductor has a square to its right, the coil with its margin.
+    The macro is as high as the circuits' rectangle is given, or as an
+    inductor with its margin, or as the pins of its parallel side need at
+    their pitch (a word of 32 bits has 70 of them: 0.3 mm), whichever is most."""
+
+    PIN_PITCH, PIN_EDGE = 4200, 4000        # between the parallel side's pins; from the first and last to a corner
 
     def __init__(self, name, word=8, bidir=True, core=(300.0, 200.0), inductors=(), keepout=40.0):
         self.name, self.word, self.bidir = name, int(word), bool(bidir)
         self.keepout = int(round(keepout * NM))
         cw, ch = (int(round(v * NM)) for v in core)
         sizes = [int(round(d * NM)) for d in inductors]
-        self.h = max([ch] + [d + 2 * self.keepout for d in sizes])
+        pins = self.PIN_PITCH * (len(self._signals()) - 1) + 2 * self.PIN_EDGE
+        self.h = max([ch, -(-pins // 1000) * 1000] + [d + 2 * self.keepout for d in sizes])
         self.core = (0, 0, cw, self.h)
         self.coils, self.zones = [], []
         x = cw
@@ -100,15 +106,17 @@ class Plan:
         # strip above and below is left to the circuits' allowance and is closed on the lower layers only
         self.pins = self._pins()
 
+    def _signals(self):
+        return ["ref_clk", "rst_n"] + ["tx_data[%d]" % i for i in range(self.word)] + \
+               ["rx_data[%d]" % i for i in range(self.word)] + ["rx_clk", "lock", "train_req", "train_busy"]
+
     def _pins(self):
         """[(name, direction, use, layer, (x0, y0, x1, y1))], in the order of the port list."""
         pins = []
-        sig = ["ref_clk", "rst_n"] + ["tx_data[%d]" % i for i in range(self.word)] + \
-              ["rx_data[%d]" % i for i in range(self.word)] + ["rx_clk", "lock", "train_req", "train_busy"]
+        sig = self._signals()
         outs = {"rx_clk", "lock", "train_busy"}
-        pitch, depth, wide = 4200, 1000, 420
+        pitch, depth, wide = self.PIN_PITCH, 1000, 420
         y0 = (self.h - pitch * (len(sig) - 1)) // 2
-        assert y0 > 2000, "the macro is too low for its pins"
         for i, n in enumerate(sig):
             y = y0 + i * pitch
             out = n in outs or n.startswith("rx_data")
@@ -118,7 +126,9 @@ class Plan:
         side, gap = 30000, 20000
         cw = self.core[2]
         x0 = (cw - len(pads) * side - (len(pads) - 1) * gap) // 2
-        assert x0 > 20000, "the circuits' part is too narrow for the pads"
+        if x0 <= 20000:
+            raise ValueError("the circuits' part is too narrow for the pads: %.0f um at least" % (
+                (len(pads) * side + (len(pads) - 1) * gap + 2 * 20000) / float(NM) + 1))
         for i, n in enumerate(pads):
             x = x0 + i * (side + gap)
             pins.append((n, "INOUT", "ANALOG", "TopMetal2", (x, 0, x + side, side)))
@@ -304,7 +314,9 @@ module %(name)s #(
     parameter int  LOSE_BITS  = 24,     // bit times without a change of level that lose lock
     parameter int  EXIT_WORDS = 2,      // words train_busy stays after train_req
     parameter real KP = 0.15,
-    parameter real KI = 0.004
+    parameter real KI = 0.004,
+    parameter real TX_LATE = -1.0       // ns from the reference's edge to a word's first bit; less than 0: this
+                                        // end's own, made from its instance's name
 ) (
     input  wire       ref_clk,
     input  wire       rst_n,
@@ -321,15 +333,29 @@ module %(name)s #(
 
     // ------------------------------------------------------------ transmit
     logic    txb, drv;
-    realtime t_ref, t_word, t_own;
+    realtime t_ref, t_word, t_own, t_late;
     logic [W-1:0] txw;
-    initial begin txb = 0; drv = 0; t_ref = 0; t_word = W * T_BIT; t_own = -1; end
+    // The bits leave the reference's edge a little late, each end by an amount of its own (up
+    // to a quarter of a bit): TX_LATE, or one made from the instance's name.  Two real ends are
+    // never at the very same instant, and here they must not be: on two wires that only say
+    // "someone sends 0" and "someone sends 1", an end whose bit changes with this end's own, to
+    // the same level, cannot be told from an end that sends nothing.
+    initial begin
+        string me;
+        int unsigned h;
+        txb = 0; drv = 0; t_ref = 0; t_word = W * T_BIT; t_own = -1;
+        me = $sformatf("%%m");
+        h = 0;
+        for (int i = 0; i < me.len(); i++) h = (h * 31 + me[i]) %% 4093;
+        t_late = (TX_LATE >= 0.0) ? TX_LATE : (1 + h) * T_BIT / 16384.0;
+    end
     always @(posedge ref_clk) begin
         if (t_ref > 0 && ($realtime - t_ref) > 0.5 * W * T_BIT && ($realtime - t_ref) < 2.0 * W * T_BIT)
             t_word = $realtime - t_ref;
         t_ref = $realtime;
         drv = rst_n;
         txw = tx_data;
+        #(t_late);
         for (int i = 0; i < W; i++) begin
             if (txb != txw[i]) begin t_own = $realtime; txb = txw[i]; end
             if (i < W - 1) #(t_word / W);
@@ -351,7 +377,9 @@ module %(name)s #(
         sr = 0; bit_lock = 0; trained = 0; rx_clk = 0; rx_data = 0; lock = 0; train_busy = 0; e = 0; e_got = 0;
     end
 
-    // a change of level that is not this end's own
+    // A change of level that is not this end's own.  When this end's bit changes, it and the
+    // two wires settle one after the other within the instant, and `far` follows a hundredth
+    // of a picosecond later: what comes exactly then is this end's own doing.
     always @(far) if (%(not_own)s && rst_n) begin
         e = $realtime - t_nom;
         while (e > tb / 2.0) e = e - tb;
@@ -404,9 +432,7 @@ endmodule
 '''
 
 LINE_BIDIR = r'''    // Both directions are on the one pair.  Here it has three states: p is low
-    // while either end sends 0, n while either sends 1.  When this end's bit
-    // changes the three settle one after the other within the same instant:
-    // `far` is the settled value, a hundredth of a picosecond on.
+    // while either end sends 0, n while either sends 1.
     assign pad_p = (drv && !txb) ? 1'b0 : 1'bz;
     assign pad_n = (drv &&  txb) ? 1'b0 : 1'bz;
     pullup (pad_p);
@@ -426,9 +452,11 @@ def model(plan, ref_mhz):
     return MODEL % dict(
         name=plan.name, version=__version__, word=plan.word, msb=plan.word - 1, pads=pads,
         t_bit=1e3 / (ref_mhz * plan.word), line=LINE_BIDIR if bidir else LINE_TWO,
-        not_own="($realtime - t_own) > 0.0001" if bidir else "1",
+        not_own="(($realtime - t_own) > 0.000012 || ($realtime - t_own) < 0.000008)" if bidir else "1",
         pair_says=("pad_p, pad_n: both directions at once.  An end that knows what it sends\n"
-                   "//               itself knows from the pair what the other sends." if bidir else
+                   "//               itself knows from the pair what the other sends.  The two wires say\n"
+                   "//               less than a line does (see TX_LATE): each end's bits leave a little\n"
+                   "//               after its reference's edge, by an amount of its own." if bidir else
                    "tx_p, tx_n out and rx_p, rx_n in."))
 
 
