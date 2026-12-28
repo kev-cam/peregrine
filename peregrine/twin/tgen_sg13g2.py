@@ -59,7 +59,8 @@ the code the loop would settle on is found by its own rule, a run a step.
 
 The outputs (rst, en, smp and the three sets of template phases) are each
 one tap's rising edge to a later one's of the same pulse: an AND of a tap
-and the inverse of the later one.  The two edges have to be of one pulse:
+and the inverse of the later one, made so that its two edges take as long
+from their taps (a phase has to end as the next begins).  The two edges have to be of one pulse:
 by the line's end a pulse is so much longer than at its input that a tap
 there is still high when an early tap's next pulse has gone, and a gate of
 those two makes a second pulse of its own.  So a window that runs past the
@@ -123,6 +124,9 @@ LONG = TICKS // 2             # ticks: a window longer than this is made as what
 TICK = (220e-12, 400e-12)
 TAP = "sg13g2_buf_1"          # what takes a tap off the line
 OUT = "sg13g2_buf_2"          # what drives an output
+OUT_INV = "sg13g2_inv_2"      # and one that is high except in its window
+OUT_NOT = "sg13g2_inv_1"      # on the first tap of an output's window
+OUT_BUF = "sg13g2_buf_1"      # on its second
 OUT_LOAD = 10e-15             # F on each output in the bench
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tgen_ctl_sg13g2.json")
 CTL = "pgrin_tgen_ctl"
@@ -456,21 +460,32 @@ def cells(c, s, coarse):
     # The outputs: from one tap's rising edge to a later one's of the same pulse, a tap and not
     # the later one (gates()).  A window longer than PIECE ticks is several, each begun before
     # the one before it ends, and an OR of them; one longer than half the symbol is high except
-    # where what it leaves of the symbol is: a tap's inverse or the later tap, and an AND of those.
+    # where what it leaves of the symbol is.
+    # Each piece has an inverter of its own on its first tap and a buffer of its own on its
+    # second, into a NOR: its rising edge then comes through an inverter and the NOR's slow
+    # way, its falling edge through a buffer and the NOR's fast way, and the two take the same
+    # (within 10 ps at the three corners on ngspice, where a gate with one input inverted
+    # inside it has its rising edge 70 ps the later, and a template phase then ends that long
+    # before the next begins).  They are on the taps' buffers, not on the stages' own outputs:
+    # the outputs' gates are not the same number on every tap, and on the stages they made the
+    # ticks less even than the line's own paths do (227 ps against 186 at the typical corner).
     for name, a, b in windows(s):
         whole, ps = gates(a + coarse, b + coarse)
         if len(ps) > 4:
             raise ValueError("the tick generator's twin cannot make %s: %d ticks" % (name, (b - a) % TICKS))
         for k, (x, y) in enumerate(ps):
-            if whole:
-                c.add("w%d_%s" % (k, name), "sg13g2_nor2b_1", A="q%d" % y, B_N="q%d" % x, Y="w%d_%s" % (k, name))
-            else:
-                c.add("w%d_%s" % (k, name), "sg13g2_nand2b_1", A_N="q%d" % y, B="q%d" % x, Y="w%d_%s" % (k, name))
-        if len(ps) == 1:
+            c.add("i%d_%s" % (k, name), OUT_NOT, A="q%d" % x, Y="i%d_%s" % (k, name))
+            c.add("b%d_%s" % (k, name), OUT_BUF, A="q%d" % y, X="b%d_%s" % (k, name))
+            c.add("w%d_%s" % (k, name), "sg13g2_nor2_1", A="i%d_%s" % (k, name), B="b%d_%s" % (k, name),
+                  Y="w%d_%s" % (k, name))
+        if whole and len(ps) == 1:
             c.add("o_" + name, OUT, A="w0_" + name, X=name)
+        elif len(ps) == 1:
+            c.add("o_" + name, OUT_INV, A="w0_" + name, Y=name)
         else:
-            c.add("u_" + name, "sg13g2_%s%d_1" % ("or" if whole else "and", len(ps)), X="u_" + name,
-                  **{pin: "w%d_%s" % (k, name) for k, pin in enumerate("ABCD"[:len(ps)])})
+            c.add("u_" + name, "sg13g2_%s%d_1" % ("or" if whole else "nor", len(ps)), **dict(
+                {pin: "w%d_%s" % (k, name) for k, pin in enumerate("ABCD"[:len(ps)])},
+                **({"X": "u_" + name} if whole else {"Y": "u_" + name})))
             c.add("o_" + name, OUT, A="u_" + name, X=name)
 
 

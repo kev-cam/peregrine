@@ -474,11 +474,16 @@ class TestTgenNetlist(unittest.TestCase):
         cls.pins = stdcell_sg13g2.cell_pins()
         cls.s = LinkSpec(name="tk", process="sg13g2", rate=200e6).resolved()
 
-    def gates(self, coarse):
-        text, count = tgen.netlist("tk_tgen_sg13g2", self.s, self.pins, coarse)
+    def gates(self, coarse, spec=None):
+        """{piece of an output: (the tap its inverter is on, the tap its buffer is on)}, as the netlist has them."""
+        text, count = tgen.netlist("tk_tgen_sg13g2", spec or self.s, self.pins, coarse)
+        first = dict(re.findall(r"^xi(\d_\S+) i\1 q(\d+) vdd vss sg13g2_inv_1$", text, re.M))
+        second = dict(re.findall(r"^xb(\d_\S+) b\1 q(\d+) vdd vss sg13g2_buf_1$", text, re.M))
         made = {}
-        for inst, nets, cell in re.findall(r"^xw(\d_\S+) \S+ (q\d+ q\d+) vdd vss sg13g2_(nor2b|nand2b)_1$", text, re.M):
-            made[inst] = (nets, cell)
+        for piece in re.findall(r"^xw(\d_\S+) w\1 i\1 b\1 vdd vss sg13g2_nor2_1$", text, re.M):
+            made[piece] = (int(first[piece]), int(second[piece]))
+        self.assertEqual(sorted(made), sorted(first))
+        self.assertEqual(sorted(made), sorted(second))
         return text, count, made
 
     def test_ports(self):
@@ -493,13 +498,38 @@ class TestTgenNetlist(unittest.TestCase):
             _, _, g = self.gates(coarse)
             for name, a, b in tgen.windows(self.s):
                 whole, ps = tgen.gates(a + coarse, b + coarse)
-                # nor2b: high while its second input is and its first is not; nand2b: low then
-                self.assertEqual([g["%d_%s" % (k, name)] for k in range(len(ps))],
-                                 [("q%d q%d" % (y, x), "nor2b" if whole else "nand2b") for x, y in ps], (coarse, name))
+                self.assertEqual([g["%d_%s" % (k, name)] for k in range(len(ps))], ps, (coarse, name))
                 for x, y in ps:
                     # the two taps are of one pulse: the first on the line, the second after it
                     self.assertTrue(0 <= x < tgen.TICKS and x < y <= x + tgen.PIECE, (coarse, name, ps))
                     self.assertLessEqual(y, tgen.STAGES + tgen.EXTRA)
+
+    def test_an_output_s_two_edges_take_as_long(self):
+        # The fault the link's run found: a gate with one input inverted inside it has its
+        # rising edge an inverter later than its falling one, and a template phase then ends
+        # 70 ps before the next begins.  Each piece has an inverter of its own on its first
+        # tap and a buffer of its own on its second, into a NOR.  They are on the taps' buffers:
+        # on the stages' own outputs they load the line unevenly.
+        text, count, g = self.gates(10)
+        self.assertEqual(len(g), len(tgen.outputs(self.s)))
+        self.assertNotIn("sg13g2_nor2b_1 ", "".join(l for l in text.splitlines() if re.match(r"xw\d_", l)))
+        for line in text.splitlines():
+            if re.match(r"x[ibw]\d_", line):
+                self.assertNotRegex(line, r" t\d+ ")               # not the stages' own outputs
+        # every stage's output has what every other has on it: what drives it, the next stage's
+        # four gates (or the four that stand for them after the last) and a tap
+        on = {}
+        for line in text.splitlines():
+            if line.startswith("x"):
+                for net in line.split()[1:-3]:
+                    if re.fullmatch(r"t\d+", net):
+                        on[net] = on.get(net, 0) + 1
+        self.assertEqual(on, {"t%d" % i: 6 for i in range(tgen.STAGES + tgen.EXTRA + 1)})
+        # the same cells and the same loads for every output but the one that is high outside its window
+        for name in tgen.outputs(self.s):
+            driver = "sg13g2_inv_2" if name == "en" else "sg13g2_buf_2"
+            pin = "en w0_en" if name == "en" else "%s w0_%s" % (name, name)
+            self.assertIn("xo_%s %s vdd vss %s" % (name, pin, driver), text)
 
     def test_no_window_is_cut_across_the_symbol_s_end(self):
         # the fault ngspice found: a tap near the line's end and an early tap of the next pulse.
@@ -507,9 +537,8 @@ class TestTgenNetlist(unittest.TestCase):
         # one has fallen again, and the gate makes a second pulse.
         for coarse in range(16):
             _, _, g = self.gates(coarse)
-            for nets, _ in g.values():
-                y, x = (int(n[1:]) for n in nets.split())
-                self.assertGreater(y, x, (coarse, nets))
+            for x, y in g.values():
+                self.assertGreater(y, x, coarse)
 
     def test_a_long_window_is_made_of_short_ones(self):
         for a, b in ((2, 10), (2, 8), (3, 10), (9, 17), (14, 2), (13, 20), (0, 2), (15, 16), (7, 12), (15, 19)):
@@ -535,15 +564,17 @@ class TestTgenNetlist(unittest.TestCase):
         self.assertEqual(tgen.gates(2, 14), (False, [(14, 18)]))
         self.assertEqual(tgen.gates(2, 10), (True, [(2, 6), (5, 9), (8, 10)]))
         self.assertEqual(tgen.gates(4, 14), (False, [(14, 18), (0, 4)]))
-        text, _, _ = self.gates(0)
-        self.assertIn("xw0_en w0_en q18 q14 vdd vss sg13g2_nand2b_1", text)
-        self.assertIn("xo_en en w0_en vdd vss sg13g2_buf_2", text)
-        self.assertIn("xw0_rst w0_rst q2 q0 vdd vss sg13g2_nor2b_1", text)
+        text, _, g = self.gates(0)
+        self.assertEqual(g["0_en"], (14, 18))
+        self.assertIn("xo_en en w0_en vdd vss sg13g2_inv_2", text)          # high while its piece is not
+        self.assertEqual(g["0_rst"], (0, 2))
         self.assertIn("xo_rst rst w0_rst vdd vss sg13g2_buf_2", text)
         # with a longer hold it leaves six ticks: two pieces, and it is high while neither is
         s = LinkSpec(name="tk", process="sg13g2", rate=200e6, hold_ticks=4).resolved()
-        text, _ = tgen.netlist("tk_tgen_sg13g2", s, self.pins, 0)
-        self.assertIn("xu_en u_en w0_en w1_en vdd vss sg13g2_and2_1", text)
+        text, _, g = self.gates(0, s)
+        self.assertEqual((g["0_en"], g["1_en"]), ((12, 16), (15, 18)))
+        self.assertIn("xu_en u_en w0_en w1_en vdd vss sg13g2_nor2_1", text)
+        self.assertIn("xo_en en u_en vdd vss sg13g2_buf_2", text)
 
     def test_the_line(self):
         text, _, _ = self.gates(0)

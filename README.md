@@ -1575,7 +1575,11 @@ is high from end to end, so that such a line empties itself.
 **The outputs**, `rst`, `en`, `smp` and the three sets of eight template
 phases, are each one tap's rising edge to a later one's of the same pulse:
 a gate that is high while one tap is and the later one is not. Only rising
-edges place an output's edges. The first tap has to be high still when the
+edges place an output's edges, and the gate is made so that its two edges
+take as long from their taps: an inverter of the output's own on the first
+tap and a buffer of its own on the second, into a NOR, so that a template
+phase ends as the next one, cut from the same tap, begins (within 10 ps at
+the three corners). The first tap has to be high still when the
 second rises, so a window is four ticks at most; a longer one is several,
 each begun before the last ends, and an OR of them; and one of more than
 half the symbol, the integration's twelve ticks, is made as the four it
@@ -1596,27 +1600,31 @@ line a symbol and a third long reads as short again. **For test** the loop
 can be put aside (`ovr`) and the line held at a code given on pins (`ovc`,
 `ovf`), with the detector's verdict on a pin (`early`).
 
-As cells it is 704 of them, 9155 um2, 375 of them the controller, and it
-is run on ngspice at the three corners (5672 transistors). A run of the
-loop from its reset is some four hours of ngspice, so the twin is measured
-with the line held: the setting the loop would rest on is found by the
-loop's own rule, a run of twelve symbols a step, and the outputs are read
-there. Two runs from reset say the same to the picosecond.
+As cells it is 758 of them, 9447 um2, 375 of them the controller, and it
+is run on ngspice at the three corners (5778 transistors). A run of the
+loop from its reset is four to six hours of ngspice, so the twin is
+measured with the line held: the setting the loop would rest on is found by
+the loop's own rule, a run of twelve symbols a step, and the outputs are
+read there. The runs from reset were made on the version before this one,
+which has the same line, loop and controller and other gates on its
+outputs: there the two ways of measuring agree to the picosecond.
 
 | 200 Mb/s, a tick of 312 ps | typical | slow (ss, 1.08 V, 125 C) | fast (ff, 1.32 V, -40 C) |
 |---|---|---|---|
-| the loop rests on coarse code (0 to 48) | 22, between fine settings 3 and 4 | 11, between 2 and 3 | 35, between 4 and 5 |
+| the loop rests on coarse code (0 to 48) | 22, between fine settings 4 and 5 | 11, between 2 and 3 | 35, between 4 and 5 |
 | every output has one pulse a symbol | yes | yes | yes |
-| its edges from their places, the delay all share taken out | within 186 ps (0.60 tick), 77 ps rms | within 256 ps (0.82 tick), 132 ps rms | within 98 ps (0.31 tick), 45 ps rms |
-| the loop from its reset | locks in 595 ns; over the 89 symbols after, edges within 186 ps, moving 0.06 ps rms from symbol to symbol | locks in 515 ns; over the 85 after, within 256 ps, moving 0.09 ps rms | not finished when this was written |
-| supply, the loop at work | 1.08 mW | 0.78 mW | 1.64 mW with the line held |
-| the clock high for 30% and for 70% of the symbol | the same code, edges within 186 ps | | |
+| its edges from their places, the delay all share taken out | within 154 ps (0.49 tick), 70 ps rms | within 259 ps (0.83 tick), 125 ps rms | within 84 ps (0.27 tick), 39 ps rms |
+| a phase's end from the next one's beginning, both cut from one tap | under 6 ps | under 6 ps | under 6 ps |
+| the line's end from the next pulse's beginning | 103 ps after it (0.33 tick) | 288 ps (0.92 tick) | 28 ps (0.09 tick) |
+| supply, the line held | 1.30 mW | 0.96 mW | 1.76 mW |
+| the clock high for 30% and for 70% of the symbol | the same code, edges within 154 ps | | |
+| the loop from its reset (the version before) | locks in 595 ns; over the 89 symbols after, every output has its pulse and its edges move 0.06 ps rms from symbol to symbol; 1.08 mW | locks in 515 ns; 85 symbols, 0.09 ps rms; 0.78 mW | locks in 824 ns; 103 symbols, 0.04 ps rms; 1.48 mW |
 
-![The timing generator placed and routed on SG13G2: twenty-seven rows of standard cells, 111 um square](docs/tgen_layout_sg13g2.png)
+![The timing generator placed and routed on SG13G2: twenty-eight rows of standard cells, 113 um square](docs/tgen_layout_sg13g2.png)
 
-The layout is 111.0 x 111.0 um, 12317 um2, with 12.9 mm of wire, no
+The layout is 112.7 x 112.7 um, 12695 um2, with 13.4 mm of wire, no
 routing violation, clean by the PDK's design rules, and the PDK's LVS finds
-the twin's netlist in it; the circuit extracted from it has 3.0 pF of
+the twin's netlist in it; the circuit extracted from it has 3.1 pF of
 wiring. Its runs were still being made when this was written: the figures
 above are the cells'.
 
@@ -1629,37 +1637,49 @@ What all the edges are late by together is left out, since a receiver takes
 that up where it finds its window.
 
 With the edges of the twin's cells no bit is wrong and none is tagged, at
-any of the three corners, but the link's check does not pass as it stands:
-the timing loop rests 18% of a symbol from where the design has it at the
-typical corner and at the end of its range, 20% off, at the slow one, where
-the amplitude loop is 14% off too; at the fast corner it passes, the timing
-loop 7% off. One thing does that, and the same run with the falling edges
-moved shows it.
+any of the three corners. At the typical corner the link passes with its
+timing loop 7.4% of a symbol from where the design has it and its amplitude
+loop 5.8% off; at the fast corner with 2.2% and 1.1%. At the slow corner
+the loops are 13.5% and 15.6% off, which is more than the check allows.
 
-- **Gaps between the phases.** An output's rising edge comes through its
-  gate and buffer some 70 ps later than a falling edge from the same tap
-  (an inverter more, and the slower way through the gate), so each template
-  phase ends 0.2 tick before the next begins. The block that makes an
-  expected waveform is a sum of levels, each times its phase: in a gap it
-  gives no level at all. With each phase made to end where the next begins,
-  the link passes at the three corners: the timing loop 1.0% of a symbol
-  off at the typical corner, 3.0% at the slow one and 1.7% at the fast one,
-  the amplitude within 0.2%. The outputs' gates have to be made with equal
-  edges, which they are not yet; a generator of expected waveforms that
-  takes its level when a phase rises and holds it until the next would not
-  mind the gaps, and is not built either.
-- **Uneven ticks cost the 1 to 3% that is left.** At the slow corner a
-  stage is 205 or 390 ps, a third less or a quarter more than a tick,
-  eleven of the sixteen are the longer where the loop rests, and the fine
-  stage rests a step and a half under its middle, which leaves the line
-  half a tick longer than the symbol: a template's level lasts anything
-  from 0.7 to 2.6 ticks where it should last two, and still no bit is
-  wrong. A model of the line (its stages' delays, the order they are
-  lengthened in, the gap) put through the same run gives 17.6% and 7.6%
-  where the twin's edges give 17.9% and 7.4% with the gaps in; without
-  them it is more pessimistic than the twin's edges, 5% and 8% for this
-  line, and by it eight paths a fifth to a quarter apart in place of these
-  four would leave 1.5% at most. That has not been built.
+- **What is left is at the symbol's end.** The line is not exactly a symbol
+  long. The loop holds its end, through the fine stage, on the next pulse's
+  beginning through the other fine stage, as a flip-flop sees the two: so
+  the line is longer than the symbol by that flip-flop's set-up time, and
+  by what the fine stage is under its middle where it rests. That is 103 ps
+  at the typical corner, 288 ps at the slow one and 28 ps at the fast one
+  (the table). A window that ends on the line's last taps and the next,
+  which begins on the next pulse's first, then overlap by that much once a
+  symbol, in each set of phases; and the block that makes an expected
+  waveform, a sum of levels each times its phase, gives two levels at once
+  there. With every phase made to end where the next begins, the same run
+  passes at the three corners, the timing loop 1.0%, 2.9% and 1.3% of a
+  symbol off and the amplitude within 0.2%.
+- **What was there before.** The outputs' gates had their rising edge 70 ps
+  later than their falling one (an inverter more, and the slower way
+  through the gate), which left a gap between every two phases: the timing
+  loop was 18% off at the typical corner, at the end of its range at the
+  slow one and 7% off at the fast one. Made as they are now, a phase ends
+  within 6 ps of the next one's beginning wherever both are cut from the
+  same tap.
+- **Uneven ticks cost the 1 to 3%.** At the slow corner a stage is 205 or
+  390 ps, a third less or a quarter more than a tick, and eleven of the
+  sixteen are the longer where the loop rests: within a pulse a template's
+  level lasts anything from 1.6 to 2.6 ticks where it should last two, and
+  still no bit is wrong. A model of the line (its stages' delays, the order they are
+  lengthened in, a gap) put through the same run agrees with the twin's
+  edges where the gaps were in (17.6% and 7.6% against 17.9% and 7.4%); by
+  it, eight paths a fifth to a quarter apart in place of these four would
+  leave 1.5% at most. That has not been built.
+
+What would close the rest is not built either: the fine stage inside the
+line's last stage, so that the line itself is trimmed to the symbol, with
+the flip-flop's set-up time made up on the way to it; or a window whose
+beginning is the pulse's, so that the overlap falls where the integrators
+are being emptied (which asks the clock, and not the taps, to be turned
+round); or generators of the expected waveforms that take a level when a
+phase rises and hold it, which would not see an overlap of two phases as a
+sum.
 
 The same run with edges made up says how much of each the link takes. With
 every tap put up to four tenths of a tick from its place, and each window's
@@ -1705,6 +1725,14 @@ the outputs themselves, counted:
   that of the line's first five stages, and the order that lengthens the
   line from its input makes four of those five long where the loop locks at
   the slow corner. The order now runs from the line's end.
+- **An output's two edges have to take as long**, and the link's run, not
+  the bench, showed it: every output had its pulse and its edges were
+  within a tick, and the gaps of 70 ps between the phases still moved the
+  link's timing loop a fifth of a symbol.
+- **The outputs' gates belong on the taps' buffers.** On the stages' own
+  outputs, where they were tried first, they are not the same number on
+  every stage, and the ticks were less even for it: edges within 227 ps at
+  the typical corner where the line's own paths give 154.
 
 What this is not:
 
@@ -1719,7 +1747,8 @@ What this is not:
   lengths, and the line as a whole is off by what the fine stage is from
   its middle. The table says how far the edges are from their places, and
   the link's run what that costs: 1 to 3% of a symbol in where the timing
-  loop rests, once the phases hand over without a gap.
+  loop rests, and more for the line's end not being where the next pulse
+  begins.
 - **Moving the window.** `coarse` is the generator's value. A receiver that
   has to find its window, or follow a transmitter whose clock is not its
   own, has to turn the taps round; that is not built, and neither is the
@@ -1880,7 +1909,7 @@ in it, one and both.
 | Difference integrators, four | transistors; slowed for this rate, no layout at it | in the link; 0.36 mW each; 0.91 of the block's gain, 1.6 mV rms of its own noise |
 | Comparators and selection | transistors; laid out for 4 Gb/s | as twins, in a lane with the driver's and the integrators': every bit and tag right over 830 ps of strobe; 0.16 mW; the selection right at the three corners |
 | Deserializer's tree | cells; laid out for 4 Gb/s | as cells 56 uW; both corners; its clock's edge anywhere in three quarters of a bit |
-| Timing generator | cells, a delay-locked loop; laid out for this rate | as cells makes the ticks at the three corners, edges within 0.6, 0.8 and 0.3 of a tick; locks from reset; 1.1 mW; with its edges in the link every bit is right, and the timing loop is off until its phases hand over without a gap |
+| Timing generator | cells, a delay-locked loop; laid out for this rate | as cells makes the ticks at the three corners, edges within 0.5, 0.8 and 0.3 of a tick; locks from reset; 1.3 mW; with its edges in the link every bit is right at the three corners, and the link passes at the typical and fast ones |
 | Expected-waveform generators, four | none | |
 | The delay and the alignment loops | none | |
 | Replica of the end's own drive | none | the engine's bound: 2% and 0.02 UI off |
@@ -2661,16 +2690,16 @@ which `pgrin twin` puts in the `twins` directory).
   driver's own drive and its subtraction as circuits, the Verilog-AMS model
   with both ends sending, and modules, trims and repair with it.
 - The timing generator beyond its twin. With its edges every bit of the
-  link is right, but its template phases have gaps of 70 ps between them,
-  which the link's timing loop answers by resting a fifth of a symbol from
-  its place: the outputs' gates need equal edges (or the generators of the
-  expected waveforms have to hold a level between phases). It makes the
-  ticks of a window whose place in the symbol is fixed when the IP is
-  generated: the taps are not turned round, so a receiver cannot find its
-  window with it or follow a clock that is not its own, and nothing takes
-  its outputs yet. The circuit from its layout had not been run when this
-  was written, nor the loop from its reset at the fast corner. It takes a
-  milliwatt as standard cells.
+  link is right, and the link passes at the typical and fast corners; at
+  the slow one its loops rest further off than the check allows, because
+  the line there is most of a tick longer than the symbol (its section
+  says what would close that). It makes the ticks of a window whose place
+  in the symbol is fixed when the IP is generated: the taps are not turned
+  round, so a receiver cannot find its window with it or follow a clock
+  that is not its own, and nothing takes its outputs yet. The circuit from
+  its layout had not been run when this was written, and the loop from its
+  reset was run on the version before the outputs' gates were changed. It
+  takes 1.3 mW as standard cells.
 - Twins of the other blocks (the generators of the expected waveforms,
   the delay, the alignment loops), corners and mismatch
   for the integrator's, and supply pins on the blocks. The integrator's
