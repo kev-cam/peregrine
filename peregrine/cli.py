@@ -436,9 +436,10 @@ def main(argv=None):
                    help="send the IP's own test pattern (an IP generated with --pattern) in place of the "
                         "testbench's words, and check the bits as that")
     p.add_argument("--twin", action="append", metavar="BLOCK",
-                   help="simulate a block as its twin: a short name (dint, drv) for the twin "
+                   help="simulate a block as its twin: a short name (dint, drv, pred) for the twin "
                         "`pgrin twin` wrote, or MODULE=FILE:SUBCKT for any SPICE subckt (may repeat).  "
                         "With the driver's twin the receiver's clock is moved by the delay measured for it.  "
+                        "pred: the one twin of all the expected-waveform generators, in their place.  "
                         "tgen: the timing generator's block with each edge of its outputs where a run of its "
                         "twin had it (the twin itself is not put in the link)")
     p.add_argument("--levels", choices=("sum", "mean"), default="sum",
@@ -450,9 +451,10 @@ def main(argv=None):
 
     p = sub.add_parser("twin", help="build the transistor twin of a block of a generated IP")
     p.add_argument("dir", help="directory written by `pgrin gen --process ...`")
-    p.add_argument("block", choices=["dint", "drv", "cmp", "tree", "dtree", "pat", "tgen"],
+    p.add_argument("block", choices=["dint", "drv", "cmp", "pred", "tree", "dtree", "pat", "tgen"],
                    help="the block: dint = difference integrator, drv = line driver, cmp = the comparators of a "
-                        "lane and the selection among them; and, as the process's standard cells: "
+                        "lane and the selection among them, pred = the expected-waveform generators, all of a "
+                        "link's as one circuit; and, as the process's standard cells: "
                         "tree = the serializer's multiplexer tree (--ser tree), dtree = the deserializer's "
                         "tree (--des tree), pat = the pattern generator with the serializer's tree it "
                         "sends through (--pattern, --ser tree), tgen = the timing generator, as a "

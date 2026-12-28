@@ -450,16 +450,18 @@ block's parameters, measured beside the block on the same inputs, and written
 to `DIR/twins/` with a record of what was measured. `pgrin check DIR --twin
 BLOCK` then runs the link with it.
 
-Seven exist so far. Three are transistors: the difference integrator and
-the line driver, which the link check takes in their blocks' places, and the
-comparators with the selection among them, which are clocked where the
-blocks are not and run on benches of their own, one of them a lane's whole
-decision path. Four are the process's standard cells, each on a bench of its own:
-the serializer's multiplexer tree, the deserializer's tree, the pattern
-generator and the timing generator, which is a delay-locked loop. All seven
+Eight exist so far. Four are transistors: the difference integrator, the
+line driver and the expected-waveform generators, which the link check
+takes in their blocks' places, and the comparators with the selection
+among them, which are clocked where the blocks are not and run on benches
+of their own, one of them a lane's whole decision path. Four are the
+process's standard cells, each on a bench of its own: the serializer's
+multiplexer tree, the deserializer's tree, the pattern generator and the
+timing generator, which is a delay-locked loop. All but the generators
 have a layout (`pgrin twin DIR BLOCK --layout`), and what is said of them
 below is measured on the circuit extracted from it, at 4 Gb/s unless it
-says otherwise; the timing generator's is at 200 Mb/s.
+says otherwise; the timing generator's and the generators' are at
+200 Mb/s.
 
 ### Layouts of the transistor twins
 
@@ -1727,8 +1729,10 @@ corners, the timing loop 1.1% of a symbol from its place at the typical
 corner, 2.9% at the slow one and 1.6% at the fast one, and the amplitude
 loop within 0.3%. With the edges of the layout's circuit, which the command
 takes once the layout has been run, it passes at the three corners too:
-0.4%, 1.8% and 0.4%, the amplitude within 0.2%. So the generators of the expected waveforms, which are
-not built, have to be of that kind, or the line has to be a symbol long: by
+0.4%, 1.8% and 0.4%, the amplitude within 0.2%. So the generators of the
+expected waveforms have to be of that kind, as their twin is (the next
+section, where the link is run with it), or the line has to be a symbol
+long: by
 the fine stage put inside its last stage, with the flip-flop's set-up time
 made up on the way to it, or by a window whose beginning is the pulse's, so
 that the overlap falls where the integrators are being emptied (which asks
@@ -1790,11 +1794,10 @@ the outputs themselves, counted:
 What this is not:
 
 - **In the link, as transistors.** It is run on a bench of its own: a clock,
-  a reset, 10 fF on each output. Nothing yet takes its outputs: the
-  generators of the expected waveforms are not circuits. What the link is
-  run with is the block with the twin's edges (above), which has what the
-  twin's run measured and nothing it did not: no edge that moves from
-  symbol to symbol, no start.
+  a reset, 10 fF on each output. What the link is run with, and the
+  generators' twin with it, is the block with the twin's edges (above),
+  which has what the twin's run measured and nothing it did not: no edge
+  that moves from symbol to symbol, no start.
 - **Even ticks, or good enough for the link at every corner.** A stage is
   on one of two paths some 120 to 190 ps apart, so a tick is one of two
   lengths, and the line as a whole is off by what the fine stage is from
@@ -1809,6 +1812,136 @@ What this is not:
 - **Cheap.** A delay line of standard cells burns what its gates burn at
   every edge. A line of cells drawn for the purpose, starved of current,
   would take a fraction of it.
+
+### The expected-waveform generators as two strings of resistors and switches
+
+`pgrin twin DIR pred` writes a link's expected-waveform generators, all of
+them, as one circuit. A generator's block gives a level for each of eight
+phases, the levels steps of 7.9 mV, all of them scaled by the gain control
+and, a symbol about, 4% up or 4% down (the dither the amplitude loop works
+by). The circuit is what the timing generator's twin asked for: switches
+on a string of resistors, which leave an output between two levels while
+two phases are high, where the block adds them.
+
+```sh
+./pgrin twin d2d pred
+./pgrin check d2d --twin pred                 # the link, the twin in the four blocks' place
+./pgrin check d2d --twin pred --twin tgen     # and the timing generator's edges where its twin's are
+```
+
+It is made for a tick of 220 ps or more and for levels that are steps
+(`--template-bits`). For another link `pgrin twin` says so.
+
+**A buffer** holds the top of the strings on the gain control, which is a
+capacitor of tens of femtofarads at about half the supply: an NMOS pair, a
+PMOS mirror, and a PMOS to the strings that is the mirror's device
+nineteen times over, as the strings' current is to half the pair's, so
+that its gate stands where the mirror's does and the pair is balanced. A
+capacitor of 0.5 pF from that gate to the strings' top keeps the loop
+steady, and 1 pF from the top to ground takes what the switches put there.
+
+**Two strings**, of 73 and of 79 units of 165 ohm (a piece of the PDK's
+polysilicon resistor 2 um wide and 1 um long), go from that top to ground.
+A level's tap is as many units up as its code: this link's are 15, 19, 31
+and 36. A tap of the shorter string is 1.082 of the same tap of the
+longer, which is the dither's two halves, and each level has a line that
+one switch puts on its tap of the one string and another on its tap of
+the other. Nothing that settles slowly takes part in the dither, which
+has to be over in the two ticks for which the integrators are held empty:
+both strings carry their current all the time. The units being whole, the
+levels are all 0.4% low; that, and what the buffer is off by, the link's
+amplitude loop takes up.
+
+**A generator** is eight switches, one for each phase, from that phase's
+level's line to the output: 32 for the four, 49 transistors in all with
+the buffer's and the dither's. They are 1 um wide and no wider. A gate's
+edge puts on a line a charge its width sets, and a line with its outputs
+is some tens of femtofarads: with switches of 2 and 4 um the lines were
+40 to 70 mV out after each change of the dither and not back when the
+integrators began.
+
+On ngspice, ten symbols with the phases as the block's and 20 fF on each
+output (a run is two seconds):
+
+| 200 Mb/s | typical | slow (ss, 1.08 V, 125 C) | fast (ff, 1.32 V, -40 C) |
+|---|---|---|---|
+| an output from the block's, a window's mean, as a share of the highest level | within 1.3% | within 1.6% | within 1.1% |
+| all the outputs together | 0.6% low | 0.7% low | 0.6% low |
+| the dither (the block's is 4% each way) | 3.6% | 3.4% | 3.6% |
+| the strings' top from the gain control | 0.5 mV | 1.0 mV | 0.2 mV |
+| supply | 115 uA: 138 uW | 124 uW | 153 uW |
+| with the phases where the timing generator's layout has them | within 1.3% | within 1.9% | within 1.3% |
+
+What an output is short of is a change of level that is not over. The
+taps share their strings, so the lines' capacitances add: a line comes to
+a new level with a time constant of some 330 ps. The generator of a
+rising edge goes from 31 steps to 36 after its first phase, inside the
+window. The dither changes 0.5 ns before the integrators begin, and a
+fifth of its step, 5 mV at the highest level, is still to come then; the
+switches' own charge pushes every line up some 4 mV at the change, so in
+the integrators' first tick a level is 1 mV from its place where the
+dither went up and 10 mV where it went down. Over a window that makes the
+dither 3.6% where the strings' is 4.0%. Strings of half the resistance
+leave about half of it (5 mV where it was 10, the dither 3.8%) for 253 uW
+in place of 138, and were not taken. The buffer follows the
+gain control within 1% from 0.36 V to 0.97 V; after a step of 30 mV the
+strings' top is within 3 mV of its place in 17 ns, and does not ring.
+
+**In the link** (`pgrin check d2d --twin pred`) the receiver is given the
+one block in the four's place. Every bit is right, and the link passes
+with the timing loop 0.8% of a symbol from where the design has it and the
+gain control 0.8% above, which is the levels' 0.6% taken up. With the
+timing generator's edges as well, from its layout's circuit, it passes at
+the three corners:
+
+| the link with the generators' twin and the timing generator's edges of its | typical corner | slow | fast |
+|---|---|---|---|
+| wrong or tagged bits of 450 | none | none | none |
+| the timing loop from the design's | 0.9% of a symbol | 2.7% | 0.6% |
+| the gain control from the design's | +0.7% | +0.6% | +0.8% |
+| with the driver's and the four integrators' twins in the link too: the timing loop | 0.9% | 0.8% | 0.9% |
+| and the gain control | +0.6% | +1.5% | +0.6% |
+
+(The corners are those of the timing generator's run. In the link the
+twins' own transistors are the typical corner's; the generators' corners
+are in the table before.) With the driver's, the integrators' and the
+generators' twins and the block's own ticks the timing loop is 0.3% from
+the design's and the gain control 1.1% above. That is the driver, the
+generators and the integrators as transistors and the ticks as a layout
+made them; the comparators, the delay and the alignment loops are still
+their blocks there.
+
+As the blocks are written the same edges left the loops 11 to 20% off at
+the typical and slow corners (above). In this link the phase that ends on
+the line's last taps and the one that begins on the next pulse's first
+are of one level in every generator, so the switches leave the output
+where it is while both are closed; where they are of two, it is between
+them, which is what `--levels mean` has the blocks do.
+
+A 200 Mb/s link that goes one way only has other levels: none at all for
+a 0 after a 0, which is ground itself and needs no line, and up to 50
+steps, with three changes of level in the generator of a rising edge. Its
+twin's outputs are within 1.6%, 2.1% and 1.3% at the three corners, and
+the link passes with it; with phases made to overlap by nine tenths of a
+tick across a change of level it passes too, the timing loop within 3% of
+a symbol of its place, where the blocks as written leave it more than
+twice as far off (`tests/test_pred.py`).
+
+What this is not:
+
+- **Laid out.** It is the netlist: 49 transistors, 152 units of resistor,
+  two capacitors. Its resistors and capacitors are ideal elements of the
+  values they would be drawn to, and its supply and the pair's bias
+  current are ideal sources inside it, as in the other twins.
+- **Run with mismatch.** A unit of resistor out by a hundredth moves a
+  level by less than a thousandth of itself, since a tap is tens of units
+  from either end; the pair's offset moves all the levels together, which
+  the amplitude loop takes up. Neither has been run.
+- **Levels that can be changed.** A phase's switch is wired to its level's
+  line when the IP is generated, as the block's levels are parameters.
+- **For a faster link.** A line and the outputs on it come to a new level
+  with a time constant of some 330 ps: enough for a tick of 312 ps and
+  levels that change once a symbol, not for a tick of 16 ps.
 
 ## Both directions on one line
 
@@ -1962,8 +2095,8 @@ in it, one and both.
 | Difference integrators, four | transistors; slowed for this rate, no layout at it | in the link; 0.36 mW each; 0.91 of the block's gain, 1.6 mV rms of its own noise |
 | Comparators and selection | transistors; laid out for 4 Gb/s | as twins, in a lane with the driver's and the integrators': every bit and tag right over 830 ps of strobe; 0.16 mW; the selection right at the three corners |
 | Deserializer's tree | cells; laid out for 4 Gb/s | as cells 56 uW; both corners; its clock's edge anywhere in three quarters of a bit |
-| Timing generator | cells, a delay-locked loop; laid out for this rate | from its layout makes the ticks at the three corners, edges within 0.6, 1.0 and 0.5 of a tick (0.5, 0.8 and 0.3 as cells); locks from reset as cells; 1.6 mW; with the layout's edges the link passes at the three corners if the generators below give one level between two where two phases overlap, and at the fast one only as the blocks are written |
-| Expected-waveform generators, four | none | |
+| Timing generator | cells, a delay-locked loop; laid out for this rate | from its layout makes the ticks at the three corners, edges within 0.6, 1.0 and 0.5 of a tick (0.5, 0.8 and 0.3 as cells); locks from reset as cells; 1.6 mW; with the layout's edges and the generators' twin below the link passes at the three corners (as the generators' blocks are written, at the fast one only) |
+| Expected-waveform generators, four | transistors, one circuit for the four: a buffer, two strings of resistors, switches; no layout | in the link in the four blocks' place, and with the timing generator's edges at the three corners; its outputs within 1.6% of the blocks' at the three corners; 0.14 mW |
 | The delay and the alignment loops | none | |
 | Replica of the end's own drive | none | the engine's bound: 2% and 0.02 UI off |
 | Clock from the 25 MHz reference | none | |
@@ -2743,22 +2876,19 @@ which `pgrin twin` puts in the `twins` directory).
   driver's own drive and its subtraction as circuits, the Verilog-AMS model
   with both ends sending, and modules, trims and repair with it.
 - The timing generator beyond its twin. With its edges every bit of the
-  link is right, and the link passes at the three corners if the
-  generators of the expected waveforms give a level between two where two
-  of their phases overlap, as a string of resistors and switches would
-  (`--levels mean`); as the blocks are written it passes at the typical
-  and fast corners with the cells' edges and at the fast one only with the
-  layout's, and elsewhere its loops rest further off than the check
-  allows, because the line is most of a tick, or more, longer than the
-  symbol. It makes the ticks of a window whose place in the symbol is
+  link is right, and the link passes at the three corners with the
+  generators' twin, which leaves an output between two levels where two
+  phases overlap; as the generators' blocks are written it passes at the
+  typical and fast corners with the cells' edges and at the fast one only
+  with the layout's. It makes the ticks of a window whose place in the symbol is
   fixed when the IP is generated: the taps are not turned round, so a
   receiver cannot find its window with it or follow a clock that is not
-  its own, and nothing takes its outputs yet. The loop from its reset was
+  its own. The loop from its reset was
   run on the version before the outputs' gates were changed, as cells; the
   layout's circuit has been run with the line held only. It takes 1.3 mW
   as standard cells and 1.6 mW from its layout.
-- Twins of the other blocks (the generators of the expected waveforms,
-  the delay, the alignment loops), corners and mismatch
+- Twins of the other blocks (the delay, the alignment loops), a layout
+  and a run with mismatch for the generators', corners and mismatch
   for the integrator's, and supply pins on the blocks. The integrator's
   layout has been run at the typical corner only, and its wiring leaves it
   less gain than the block has: the timing loop moves further about its

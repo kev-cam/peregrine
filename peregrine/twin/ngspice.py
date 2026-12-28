@@ -89,11 +89,15 @@ def at(t):
     return "%.12g" % (round(t * 1e15) * 1e-15)
 
 
-def _threads():
+def _threads(n=None):
     """A line that tells ngspice how many threads to evaluate devices with:
-    $PGRIN_NGSPICE_THREADS, or nothing (ngspice's own choice).  Several runs
-    at once ($PGRIN_JOBS) are better off with few threads each."""
-    n = os.environ.get("PGRIN_NGSPICE_THREADS", "")
+    `n`, or $PGRIN_NGSPICE_THREADS, or nothing (ngspice's own choice).
+    Several runs at once ($PGRIN_JOBS) are better off with few threads each,
+    and a circuit of a few dozen transistors with one: on a machine that is
+    busy, threads that wait for each other take many times longer."""
+    if n is None:
+        n = os.environ.get("PGRIN_NGSPICE_THREADS", "")
+    n = str(n)
     return "set num_threads=%d\n" % int(n) if n.isdigit() and int(n) > 0 else ""
 
 
@@ -150,7 +154,7 @@ def run(netlist, node, tstep, tstop, cache_dir, pdk_root=None, timeout=600.0):
 
 
 def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None, corner="mos_tt",
-          temp=None, large=False):
+          temp=None, large=False, threads=None):
     """Simulate `netlist` at a corner of the PDK's library and return
     (time, [the waveform of each of `signals`]); a signal is what ngspice
     calls it, v(node) or i(source).
@@ -159,7 +163,8 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None
     three hours (a circuit extracted from a layout, on one thread of a
     machine that is running a dozen others, takes the better part of one).
     large: a circuit of thousands of transistors, solved with KLU where
-    ngspice has it (as batch() does).
+    ngspice has it (as batch() does).  threads: how many ngspice evaluates
+    devices with, if not $PGRIN_NGSPICE_THREADS or its own choice.
     """
     if timeout is None:
         try:
@@ -181,7 +186,7 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None
                        ".options klu\n" if large and has_klu() else "", netlist, " ".join(signals)))
         with open(os.path.join(work, "run.sp"), "w") as f:
             f.write("* run\n.control\n%s%s\nsource deck.cir\ntran %.6g %.6g\nwrdata out.txt %s\nquit\n.endc\n.end\n"
-                    % (_threads(), "\n".join("osdi " + m for m in models), tstep, tstop, " ".join(signals)))
+                    % (_threads(threads), "\n".join("osdi " + m for m in models), tstep, tstop, " ".join(signals)))
         proc = subprocess.Popen(["ngspice", "-b", "run.sp"], cwd=work, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, universal_newlines=True, start_new_session=True)
         try:

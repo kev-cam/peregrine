@@ -149,6 +149,9 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         the size that makes errors in a short run moves them about, which
         the engine's figures do not have in them.
     twins: {block: (spice file, subckt)}: simulate a block as that subckt.
+        `<name>_pred` is the expected-waveform generators' twin, which stands
+        for all of the link's `_pred` blocks together: the receiver is given
+        that one block in their place.  A lane alone only.
     pattern: the words are the IP's own test pattern's (--pattern) and not
         the testbench's: a lane alone has that in its testbench.
     late: seconds the line comes later than the behavioral driver's would,
@@ -188,6 +191,11 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         raise ValueError("%s is a module: a driver's delay is taken up for a lane alone" % name)
     if ticks and module:
         raise ValueError("%s is a module: the timing generator's twin is tried in a lane alone" % name)
+    if (name + "_pred") in (twins or {}):
+        if module:
+            raise ValueError("%s is a module: the generators' twin is tried in a lane alone" % name)
+        if levels != "sum":
+            raise ValueError("levels is for the generators' blocks: their twin is in their place")
     track = bool(module and s.track)
     if track and hold:
         raise ValueError("%s's lanes keep their own timing: there is no shared alignment to hold" % name)
@@ -265,8 +273,20 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
             with open(block_file, "w") as f:
                 f.write(text)
         for block, (path, subckt) in (twins or {}).items():
-            _edit(ctl, r"^use_spice -cell %s:\w+;$" % re.escape(block),
-                  "use_spice -cell %s:%s;" % (block, subckt))
+            if block == name + "_pred":
+                # One twin stands for all the generators: the receiver gets the one block.
+                from .twin import pred_sg13g2
+                rx_file = os.path.join(work, "vams", "%s_rx.vams" % name)
+                with open(rx_file) as f:
+                    text, shell = pred_sg13g2.in_the_link(f.read(), name, design)
+                with open(rx_file, "w") as f:
+                    f.write(text)
+                with open(os.path.join(hdir, "shells.v"), "a") as f:
+                    f.write(shell)
+                _edit(ctl, r"^(choose [^\n]*;)$", "\\1\nuse_spice -cell %s:%s;" % (block, subckt))
+            else:
+                _edit(ctl, r"^use_spice -cell %s:\w+;$" % re.escape(block),
+                      "use_spice -cell %s:%s;" % (block, subckt))
             # After the title line, which SPICE does not parse.
             _edit(cells, r"\A([^\n]*\n)", '\\1.include "%s"\n' % os.path.abspath(path))
         cmd = [os.path.join(hdir, "run.sh"), "+define+PGRIN_NSYM=%d" % symbols,
@@ -396,7 +416,7 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
 
         # In a module the alignment controls are nets the lanes share, named
         # after one of the blocks on them.
-        vph_node, vgn_node = ("_vph", "_vgn") if module else ("sync_vph", "pred00_vgn")
+        vph_node, vgn_node = (("_vph",), ("_vgn",)) if module else (("sync_vph",), ("pred00_vgn", "pred_vgn", "sync_vgn"))
 
         ui = design.ui
         last = t > t[-1] - 100 * ui
@@ -411,7 +431,7 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         k_d = b["vcdl"]["k_d"]
         tol_t, tol_a = (0.10, 0.10) if (twins or ticks) else (0.03, 0.02)
         if not track:
-            vph_all = col(vph_node)
+            vph_all = col(*vph_node)
             vph = mean(vph_all)
             vph_want = b["sync"]["vph0"] - (0.0 if hold else skew / k_d)
             if module and not hold:
@@ -424,7 +444,7 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                     "vph %.4f V, design %.4f V (%+.2f%% of a symbol%s); it moves over %.2f%% of a symbol"
                     % (vph, vph_want, 100.0 * (vph - vph_want) * k_d / ui,
                        ", at the end of its range" if at_limit else "", 100.0 * wander))
-        vgn = mean(col(vgn_node))
+        vgn = mean(col(*vgn_node))
         vgn_want = b["sync"]["vgn0"] * (swing / s.swing if swing and not hold else 1.0)
         if module and not hold:
             vgn_want = b["sync"]["vgn_unit"] * gain_lock
