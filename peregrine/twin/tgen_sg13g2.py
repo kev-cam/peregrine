@@ -116,12 +116,16 @@ JUMP = 2                      # fine steps a coarse step is worth, about
 SHAPE = 5                     # the tap that ends the pulse sent down the line: it is so many stages long
 PIECE = SHAPE - 1             # ticks: the longest window made of one tap's rising edge and a later one's
 EXTRA = PIECE - 1             # stages past the line's end, copies of its first: taps for windows that run past it
-RESET = 4                     # stages for which the pulse's flip-flop is held reset once the pulse has been ended
+RESET = 2                     # stages for which the pulse's flip-flop is held reset once the pulse has been ended
 FULL = (9, 18)                # taps that are high with the line's input only if the line is high from end to end
 LONG = TICKS // 2             # ticks: a window longer than this is made as what it leaves of the symbol
 # s: the ticks a stage can be made at every corner.  On ngspice its shortest path is 210 ps at
-# the slow corner and its longest 412 ps at the fast one: a tick has to lie between the two.
-TICK = (220e-12, 400e-12)
+# the slow corner and its longest 412 ps at the fast one, as cells; with the layout's wires the
+# line held at its shortest at the slow corner, the fine stage at its middle, is still shorter
+# than a symbol of 250 Mb/s and no longer than one of 260 Mb/s (with the fine stage at its end
+# it is shorter than one of 284 Mb/s, which leaves the loop nothing to work with).  At its
+# longest at the fast corner the layout's line is longer than a symbol of 156 Mb/s.
+TICK = (250e-12, 400e-12)
 TAP = "sg13g2_buf_1"          # what takes a tap off the line
 OUT = "sg13g2_buf_2"          # what drives an output
 OUT_INV = "sg13g2_inv_2"      # and one that is high except in its window
@@ -511,7 +515,7 @@ def netlist(sub, s, pins, coarse=0, note=""):
 # pulse's start), and the detector's verdict in the last.
 HELD = 12
 LOOP = 320                    # symbols of a run of the loop from its reset
-RESET = 2.3                   # symbols into a run at which the reset is let go: the clock's first edge is at one
+RELEASE = 2.3                 # symbols into a run at which the reset is let go: the clock's first edge is at one
 
 
 def _deck(sub, text, s, rate, corner, high, symbols, pdk_root, held=None):
@@ -529,7 +533,7 @@ def _deck(sub, text, s, rate, corner, high, symbols, pdk_root, held=None):
         text,
         "vdd vdd 0 %g" % vdd,
         "vclk clk 0 pulse(0 %g %.6g %.6g %.6g %.6g %.6g)" % (vdd, t0, edge, edge, high * ui - edge, ui),
-        "vrst rstb 0 pwl(0 0 %.6g 0 %.6g %g)" % (RESET * ui, RESET * ui + 50e-12, vdd),
+        "vrst rstb 0 pwl(0 0 %.6g 0 %.6g %g)" % (RELEASE * ui, RELEASE * ui + 50e-12, vdd),
     ] + ["v%s %s 0 %g" % (n, n, vdd * b) for n, b in zip(TEST, bits)] + [
         "xdut clk rstb %s locked early %s vdd 0 %s" % (" ".join(TEST), " ".join(names), sub),
     ] + ["cl_%s %s 0 %g" % (n, n, OUT_LOAD) for n in names]
@@ -591,7 +595,7 @@ def simulate_loop(sub, text, s, rate, twins_dir, pdk_root=None, corner="typical"
     up = std.rises(t, locked, vdd / 2.0)
     if len(up) == 0 or locked[-1] < vdd / 2.0:
         return out
-    out.update(locked=True, lock_time=float(up[0] - RESET * ui))
+    out.update(locked=True, lock_time=float(up[0] - RELEASE * ui))
     # the symbols after the lock, less the first few and the last
     first = int(np.ceil((up[0] - t0) / ui)) + 8
     last = symbols - 2

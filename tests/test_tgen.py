@@ -80,10 +80,12 @@ class TestWindows(unittest.TestCase):
 
     def test_only_ticks_its_stages_can_be(self):
         # a stage is 210 ps at its shortest at the slow corner and 412 ps at its longest at the
-        # fast one: the twin is for links of some 160 to 280 Mb/s, and says so before it is run
-        for rate in (160e6, 200e6, 280e6):
+        # fast one, and the layout's wires add some 35 ps to the shortest: the twin is for links
+        # of 156 to 250 Mb/s, and says so before it is run
+        self.assertEqual(tgen.TICK, (250e-12, 400e-12))
+        for rate in (160e6, 200e6, 250e6):
             tgen.KIND.wanted(LinkSpec(process="sg13g2", rate=rate).resolved())
-        for rate in (100e6, 150e6, 300e6, 4e9):
+        for rate in (100e6, 150e6, 260e6, 300e6, 4e9):
             with self.assertRaises(ValueError) as e:
                 tgen.KIND.wanted(LinkSpec(process="sg13g2", rate=rate).resolved())
             self.assertIn("at every corner", str(e.exception))
@@ -136,6 +138,7 @@ TB = r"""`timescale 1ps/1ps
 module tb;
   parameter real K = 1.0;
   parameter integer SHAPE = %d;
+  parameter integer RESET = %d;           // stages for which the pulse's flip-flop is held reset
   parameter integer LAST = %d;            // the last tap: the line's sixteen and those past its end
   parameter integer SELD = 400;           // ps: from a stage's clock to its selects, at the typical corner
   parameter integer WIDER = 50;           // ps: what a stage takes longer for a falling edge
@@ -153,10 +156,10 @@ module tb;
   wire [7:0] fs;
   wire locked, pref, pfb;
   // what goes down the line: the clock's edge starts it and the line's fifth tap ends it, two
-  // gates later.  Its flip-flop is held reset from that tap's rise to that of the tap four on,
+  // gates later.  Its flip-flop is held reset from that tap's rise to that of the tap two on,
   // and takes a 0 if the line is high from end to end.
   reg p = 0;
-  wire held = q[SHAPE] & ~q[SHAPE + 4];
+  wire held = q[SHAPE] & ~q[SHAPE + RESET];
   always @(posedge clk) if (!held) p <= #(K * 340) ~(q[0] & q[9] & q[18]);   // (a flip-flop, a gate and a tap)
   always @(posedge q[SHAPE]) p <= #(K * 140) 1'b0;
   assign q[0] = p;
@@ -242,7 +245,7 @@ module tb;
     $finish;
   end
 endmodule
-""" % (tgen.SHAPE, tgen.STAGES + tgen.EXTRA)
+""" % (tgen.SHAPE, tgen.RESET, tgen.STAGES + tgen.EXTRA)
 
 
 def bench(coarse=10, **spec):
@@ -585,9 +588,10 @@ class TestTgenNetlist(unittest.TestCase):
             self.assertIn("xtap%d q%d t%d vdd vss sg13g2_buf_1" % (i, i, i), text)
         self.assertNotIn("xs%d_g0" % (tgen.STAGES + tgen.EXTRA + 1), text)
         # what goes down it: set by the clock, ended by the line's fifth tap through a gate; the
-        # flip-flop held reset from that tap's rise to the ninth's, and given a 0 where the line
+        # flip-flop held reset from that tap's rise to the seventh's, and given a 0 where the line
         # is high from end to end
-        self.assertIn("xshape in_rb q%d q%d vdd vss sg13g2_nand2b_1" % (tgen.SHAPE + tgen.RESET, tgen.SHAPE), text)
+        self.assertEqual((tgen.SHAPE, tgen.RESET), (5, 2))
+        self.assertIn("xshape in_rb q7 q5 vdd vss sg13g2_nand2b_1", text)
         self.assertIn("xfull in_d q0 q9 q18 vdd vss sg13g2_nand3_1", text)
         self.assertIn("xin in_q clk in_d in_rb vdd vss sg13g2_dfrbpq_1", text)
         self.assertIn("xin_g t0 in_q in_rb vdd vss sg13g2_and2_1", text)
