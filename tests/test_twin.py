@@ -1766,7 +1766,7 @@ class TestDrvTwinNetlist(unittest.TestCase):
         self.assertAlmostEqual(got["res_bcs"], 0.9)
 
     def test_the_link_check_takes_it_and_not_the_comparators(self):
-        self.assertEqual(twin.IN_THE_LINK, ("dint", "drv", "pred"))
+        self.assertEqual(twin.IN_THE_LINK, ("dint", "drv", "pred", "vcdl"))
         self.assertEqual(twin.ON_A_BENCH, ("tree", "dtree", "pat", "tgen", "cmp"))
 
 

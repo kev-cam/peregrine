@@ -126,7 +126,7 @@ def mean_levels(text):
 
 def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, keep=False,
           timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False, late=0.0, ticks=None,
-          levels="sum"):
+          levels="sum", early=0.0):
     """Run the link testbench of an IP and compare it with the design.
 
     symbols, settle: symbols to send, and how many of them pass before errors
@@ -158,6 +158,10 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         as a driver's twin makes it.  The receiver's clock is given the same
         delay, as finding the window would give it, and the line is compared
         with the engine's that much later.  A lane alone only.
+    early: seconds the receiver's delayed clock comes later than the delay
+        block's would for the same control, as the delay's twin makes it.
+        The receiver's clock is given that much earlier, as finding the
+        window would give it.  A lane alone only.
     ticks: {output of the timing generator: (its rising edge, its falling
         edge)}, each in ticks from its place: the block is run with its
         edges there (as a run of its twin has them: the twin itself is
@@ -189,6 +193,10 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                          "use the pattern generator" % name)
     if late and module:
         raise ValueError("%s is a module: a driver's delay is taken up for a lane alone" % name)
+    if early and module:
+        raise ValueError("%s is a module: a delay twin's own delay is taken up for a lane alone" % name)
+    if early >= 0.5 * design.ui:
+        raise ValueError("the receiver's clock cannot be given %s earlier: it starts half a symbol in" % eng(early, "s"))
     if ticks and module:
         raise ValueError("%s is a module: the timing generator's twin is tried in a lane alone" % name)
     if (name + "_pred") in (twins or {}):
@@ -291,7 +299,7 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
             _edit(cells, r"\A([^\n]*\n)", '\\1.include "%s"\n' % os.path.abspath(path))
         cmd = [os.path.join(hdir, "run.sh"), "+define+PGRIN_NSYM=%d" % symbols,
                "+define+PGRIN_SETTLE=%d" % settle,
-               "+define+PGRIN_SKEW_FS=%d" % int(round((skew + late) * 1e15))]
+               "+define+PGRIN_SKEW_FS=%d" % int(round((skew + late - early) * 1e15))]
         if design.xpulses and not module:
             cmd.append("+define+PGRIN_XSKEW_FS=%d" % int(round(xskew * 1e15)))
         if hold:

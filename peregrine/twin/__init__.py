@@ -14,9 +14,11 @@ compares all the time and is read at once.
 
 The expected-waveform generators' twin is one circuit for all of a link's
 generators, and the link check gives the receiver that one block in their
-place.
+place.  The delay's twin gives its edge later than the block does, by what
+its comparator takes, and the link check gives the receiver's clock that
+much earlier.
 
-All but that one can be laid out (LAID_OUT): the standard cells by a placer and a
+All but those two can be laid out (LAID_OUT): the standard cells by a placer and a
 router (tree_layout.py), the line driver, the comparators and the difference
 integrator as cells of their own in the standard cells' rows, placed here and
 wired by the router (rows.py, row_layout.py); what is inside a comparator's
@@ -33,14 +35,14 @@ from ..check import load
 # block suffix -> {process: module}
 def _registry():
     from . import (cmp_sg13g2, dint_sg13g2, drv_sg13g2, dtree_sg13g2, pat_sg13g2, pred_sg13g2, tgen_sg13g2,
-                   tree_sg13g2)
+                   tree_sg13g2, vcdl_sg13g2)
     return {"dint": {"sg13g2": dint_sg13g2}, "drv": {"sg13g2": drv_sg13g2}, "cmp": {"sg13g2": cmp_sg13g2},
             "tree": {"sg13g2": tree_sg13g2}, "dtree": {"sg13g2": dtree_sg13g2}, "pat": {"sg13g2": pat_sg13g2},
-            "tgen": {"sg13g2": tgen_sg13g2}, "pred": {"sg13g2": pred_sg13g2}}
+            "tgen": {"sg13g2": tgen_sg13g2}, "pred": {"sg13g2": pred_sg13g2}, "vcdl": {"sg13g2": vcdl_sg13g2}}
 
 
 # The twins the link check can take in a block's place (the generators' one in place of all of them).
-IN_THE_LINK = ("dint", "drv", "pred")
+IN_THE_LINK = ("dint", "drv", "pred", "vcdl")
 # The twins that are standard cells: they can be laid out, and written without being run.
 STANDARD_CELLS = ("tree", "dtree", "pat", "tgen")
 # The twins that can be laid out: the standard cells by a placer; the line

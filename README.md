@@ -450,18 +450,19 @@ block's parameters, measured beside the block on the same inputs, and written
 to `DIR/twins/` with a record of what was measured. `pgrin check DIR --twin
 BLOCK` then runs the link with it.
 
-Eight exist so far. Four are transistors: the difference integrator, the
-line driver and the expected-waveform generators, which the link check
-takes in their blocks' places, and the comparators with the selection
-among them, which are clocked where the blocks are not and run on benches
-of their own, one of them a lane's whole decision path. Four are the
+Nine exist so far. Five are transistors: the difference integrator, the
+line driver, the expected-waveform generators and the delay ahead of the
+timing generator, which the link check takes in their blocks' places, and
+the comparators with the selection among them, which are clocked where the
+blocks are not and run on benches of their own, one of them a lane's whole
+decision path. Four are the
 process's standard cells, each on a bench of its own: the serializer's
 multiplexer tree, the deserializer's tree, the pattern generator and the
 timing generator, which is a delay-locked loop. All but the generators
-have a layout (`pgrin twin DIR BLOCK --layout`), and what is said of them
-below is measured on the circuit extracted from it, at 4 Gb/s unless it
-says otherwise; the timing generator's and the generators' are at
-200 Mb/s.
+and the delay have a layout (`pgrin twin DIR BLOCK --layout`), and what is
+said of them below is measured on the circuit extracted from it, at 4 Gb/s
+unless it says otherwise; the timing generator's, the generators' and the
+delay's are at 200 Mb/s.
 
 ### Layouts of the transistor twins
 
@@ -1943,6 +1944,91 @@ What this is not:
   with a time constant of some 330 ps: enough for a tick of 312 ps and
   levels that change once a symbol, not for a tick of 16 ps.
 
+### The delay ahead of the timing generator as a ramp and a comparator
+
+`pgrin twin DIR vcdl` writes the delay that the timing loop works. The
+block delays the symbol clock's rising edge by 2.08 ns for each volt of
+the loop's control: the clock starts a ramp, and the output rises when the
+ramp passes the control. The twin is that, in 21 transistors.
+
+```sh
+./pgrin twin d2d vcdl
+./pgrin check d2d --twin vcdl      # the link with it; the receiver's clock earlier by what it adds
+```
+
+**The ramp** is 48 uA from a PMOS current source into a capacitor while
+the clock is high; an NMOS empties it, and takes the current, while the
+clock is low. The capacitor is sized by simulation, so that the delay
+grows with the control, where the design's loop rests, as the block's
+does: 85 fF for this link.
+
+**The comparator** is an NMOS pair on 60 uA, a PMOS mirror and two
+inverters. The pair is wide for its current (16 um), so that it works with
+its gates as low as it can; the mirror has to be wide enough to carry the
+pair's whole current with little voltage (with one of 1 um nothing came
+out with the control at 0.9 V).
+
+**A follower** stands between the control and the comparator. When the
+ramp passes the control the pair's current changes sides and the gate on
+the control's side gives up its charge, some tens of femtofarads' worth,
+and the loop's control is a capacitor of 50 fF: in the link, with the
+comparator's gate on it, the loop's voltage moved over 0.2 V in every
+symbol (every bit was still right: the charge is back before the next
+edge). The follower is a pair and a mirror on 10 uA with 2 pF on its
+output, which takes that charge and gives it back when the ramp is
+emptied; it is slow on purpose and hardly answers in between. On a bench
+with the control a capacitor of 50 fF it moves 0.4 mV in a symbol with
+the follower, and 206 mV without.
+
+| 200 Mb/s, the control where the design's loop rests (0.595 V) | typical | slow (ss, 1.08 V, 125 C) | fast (ff, 1.32 V, -40 C) |
+|---|---|---|---|
+| the delay grows by (the block's 2.08 ns a volt) | 2.08 ns a volt | 2.08 | 2.09 |
+| the edge comes later than the block's by | 589 ps | 648 ps | 523 ps |
+| it works with the control from | 0.45 V to 0.90 V | 0.45 V to 0.85 V | 0.40 V to 0.90 V |
+| supply | 132 uA: 159 uW | 140 uW | 182 uW |
+
+"Works" is where an edge comes for every clock, stays high 150 ps at
+least, and the delay grows within half of the block's rate: the lower end
+is the NMOS pairs', and the upper is the clock's own high half, in which
+the ramp has to pass the control and the comparator answer. Round the
+loop's resting place that is 0.15 V down and 0.25 V up at the worst, 0.3
+and 0.5 ns: a tick down and more than one up.
+
+What the comparator takes is 0.59 to 0.62 ns over that range at the
+typical corner, so the edge is that much later than the block's and
+little else. A
+receiver that finds its window takes it up; `pgrin check --twin vcdl`
+gives the receiver's clock that much earlier, as finding the window would.
+**In the link** every bit is then right and the timing loop rests 0.01% of
+a symbol from where the design has it, its voltage moving over 0.02% of a
+symbol. With the generators' twin and the timing generator's edges from
+its layout as well (`--twin vcdl --twin pred --twin tgen`) it passes with
+the timing loop 0.5% off and the gain control 0.7% above the design's.
+
+With all five of the twins the link takes in it at once (the driver, the
+four integrators, the generators and the delay) every bit is right and
+none tagged:
+
+| the link with the five twins and | the block's ticks | the timing generator's edges, typical | slow | fast |
+|---|---|---|---|---|
+| the timing loop from the design's | 1.2% of a symbol | 1.4% | 0.4% | 1.4% |
+| the gain control from the design's | +0.4% | +0.5% | +1.3% | +0.8% |
+
+(The twins' own transistors are the typical corner's there; the corners
+are those of the timing generator's run.) What is still a block in that
+run: the comparators, the alignment loops, the timing generator's logic
+with the twin's edges, and the line.
+
+What this is not:
+
+- **Laid out**, or run with mismatch. The pair's offset moves the edge by
+  2 ps a millivolt, all edges alike, which the timing loop takes up.
+- **Its own noise.** The comparator's noise on a ramp of half a volt a
+  nanosecond is the edge's jitter; it has not been run.
+- **The window found.** The 0.6 ns is given to the receiver's clock by the
+  check. What finds the window, turning the timing generator's taps or the
+  clock, is not built.
+
 ## Both directions on one line
 
 `--bidir` puts both directions on the one line at once: each end drives it
@@ -2097,7 +2183,8 @@ in it, one and both.
 | Deserializer's tree | cells; laid out for 4 Gb/s | as cells 56 uW; both corners; its clock's edge anywhere in three quarters of a bit |
 | Timing generator | cells, a delay-locked loop; laid out for this rate | from its layout makes the ticks at the three corners, edges within 0.6, 1.0 and 0.5 of a tick (0.5, 0.8 and 0.3 as cells); locks from reset as cells; 1.6 mW; with the layout's edges and the generators' twin below the link passes at the three corners (as the generators' blocks are written, at the fast one only) |
 | Expected-waveform generators, four | transistors, one circuit for the four: a buffer, two strings of resistors, switches; no layout | in the link in the four blocks' place, and with the timing generator's edges at the three corners; its outputs within 1.6% of the blocks' at the three corners; 0.14 mW |
-| The delay and the alignment loops | none | |
+| The delay ahead of the timing generator | transistors: a ramp and a comparator behind a follower; no layout | in the link; 2.08 ns a volt of the control as the block, at the three corners; its edge 0.6 ns later than the block's, which the receiver's clock is given; 0.16 mW |
+| The alignment loops | none | |
 | Replica of the end's own drive | none | the engine's bound: 2% and 0.02 UI off |
 | Clock from the 25 MHz reference | none | |
 | Bias currents, the supply at the swing, the comparators' reference | ideal sources inside the twins | |
@@ -2887,8 +2974,8 @@ which `pgrin twin` puts in the `twins` directory).
   run on the version before the outputs' gates were changed, as cells; the
   layout's circuit has been run with the line held only. It takes 1.3 mW
   as standard cells and 1.6 mW from its layout.
-- Twins of the other blocks (the delay, the alignment loops), a layout
-  and a run with mismatch for the generators', corners and mismatch
+- A twin of the alignment loops, layouts and runs with mismatch for the
+  generators' and the delay's, the delay's own noise, corners and mismatch
   for the integrator's, and supply pins on the blocks. The integrator's
   layout has been run at the typical corner only, and its wiring leaves it
   less gain than the block has: the timing loop moves further about its

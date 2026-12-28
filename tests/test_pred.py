@@ -199,7 +199,7 @@ class TestInTheLink(unittest.TestCase):
             pred.in_the_link(rx, "tk", d)
 
     def test_the_link_check_takes_it_in_a_lane_alone(self):
-        self.assertEqual(twin.IN_THE_LINK, ("dint", "drv", "pred"))
+        self.assertIn("pred", twin.IN_THE_LINK)
         self.assertIs(twin.generator("pred", "sg13g2"), pred)
         write_all(link(), self.tmp)
         with self.assertRaisesRegex(ValueError, "their twin is in their place"):

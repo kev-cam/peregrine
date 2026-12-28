@@ -282,7 +282,7 @@ def cmd_check(args):
     from .check import check, format_result
     from .check import load
     from .twin import twin_paths, IN_THE_LINK, ON_A_BENCH
-    twins, late, ticks = {}, 0.0, None
+    twins, late, early, ticks = {}, 0.0, 0.0, None
     for t in args.twin or []:
         if t == "tgen":
             # Not the twin itself, which is thousands of transistors: the block with its edges
@@ -329,6 +329,11 @@ def cmd_check(args):
                 # clock goes with it, a whole number of femtoseconds.
                 from .twin import generator
                 late = round((generator(t, design.spec.process).delay(args.dir, name) or 0.0) * 1e15) * 1e-15
+            if t == "vcdl":
+                # The twin's edge comes later than the block's for the same control: the
+                # receiver's clock is given that much earlier.
+                from .twin import generator
+                early = round((generator(t, design.spec.process).extra(args.dir, name) or 0.0) * 1e15) * 1e-15
             continue
         try:
             block, rest = t.split("=", 1)
@@ -343,7 +348,7 @@ def cmd_check(args):
                 twins=twins, keep=args.keep,
                 xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
                 drift=parse_si(args.drift, "s") if args.drift else 0.0,
-                noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern, late=late,
+                noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern, late=late, early=early,
                 ticks=ticks, levels=args.levels)
     print(format_result(res))
     return 0 if res["ok"] else 1
@@ -436,10 +441,11 @@ def main(argv=None):
                    help="send the IP's own test pattern (an IP generated with --pattern) in place of the "
                         "testbench's words, and check the bits as that")
     p.add_argument("--twin", action="append", metavar="BLOCK",
-                   help="simulate a block as its twin: a short name (dint, drv, pred) for the twin "
+                   help="simulate a block as its twin: a short name (dint, drv, pred, vcdl) for the twin "
                         "`pgrin twin` wrote, or MODULE=FILE:SUBCKT for any SPICE subckt (may repeat).  "
                         "With the driver's twin the receiver's clock is moved by the delay measured for it.  "
                         "pred: the one twin of all the expected-waveform generators, in their place.  "
+                        "vcdl: the delay's twin, the receiver's clock earlier by what it adds to the block's delay.  "
                         "tgen: the timing generator's block with each edge of its outputs where a run of its "
                         "twin had it (the twin itself is not put in the link)")
     p.add_argument("--levels", choices=("sum", "mean"), default="sum",
@@ -451,10 +457,11 @@ def main(argv=None):
 
     p = sub.add_parser("twin", help="build the transistor twin of a block of a generated IP")
     p.add_argument("dir", help="directory written by `pgrin gen --process ...`")
-    p.add_argument("block", choices=["dint", "drv", "cmp", "pred", "tree", "dtree", "pat", "tgen"],
+    p.add_argument("block", choices=["dint", "drv", "cmp", "pred", "vcdl", "tree", "dtree", "pat", "tgen"],
                    help="the block: dint = difference integrator, drv = line driver, cmp = the comparators of a "
                         "lane and the selection among them, pred = the expected-waveform generators, all of a "
-                        "link's as one circuit; and, as the process's standard cells: "
+                        "link's as one circuit, vcdl = the delay ahead of the timing generator; and, as the "
+                        "process's standard cells: "
                         "tree = the serializer's multiplexer tree (--ser tree), dtree = the deserializer's "
                         "tree (--des tree), pat = the pattern generator with the serializer's tree it "
                         "sends through (--pattern, --ser tree), tgen = the timing generator, as a "
