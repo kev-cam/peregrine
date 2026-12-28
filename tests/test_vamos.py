@@ -166,6 +166,29 @@ class TestTicksOutOfPlaceOnVamos(unittest.TestCase):
         self.assertEqual(res["errors"], 0, format_result(res))
         self.assertGreater(abs(self.timing(res)), 0.05)
 
+    def test_phases_that_overlap_once_a_symbol(self):
+        # The line of a delay-locked loop is not exactly a symbol long: the phase that ends on
+        # its last taps and the one that begins on the next pulse's first overlap, here by a
+        # third of a tick.  The blocks as written give the sum of two levels there, and the
+        # timing loop moves by several percent of a symbol; generators that give the mean of
+        # the levels (a string of resistors with a switch a phase) leave it near its place.
+        late = {}
+        for n, a, b in self.tgen.windows(self.design.spec):
+            # taps past the line's end (tick 16 on, counted from the pulse's start) are a third of a tick late
+            x, y = (a + 12) % 16, (a + 12) % 16 + (b - a) % 16
+            late[n] = (0.0, 0.33 if y >= 16 else 0.0)
+        summed = self.run_check(ticks=late)
+        self.assertEqual(summed["errors"], 0, format_result(summed))
+        mean = self.run_check(ticks=late, levels="mean")
+        self.assertTrue(mean["ok"], format_result(mean))
+        self.assertEqual(mean["errors"], 0)
+        self.assertLess(abs(self.timing(mean)), 0.02)
+        self.assertGreater(abs(self.timing(summed)), 2.0 * abs(self.timing(mean)))
+        # with nothing out of place the two kinds of generator are one
+        plain = self.run_check(levels="mean")
+        self.assertTrue(plain["ok"], format_result(plain))
+        self.assertLess(abs(self.timing(plain)), 0.005)
+
     def test_a_module_is_not_asked(self):
         ip = os.path.join(self.tmp, "many")
         write_all(engine.design_link(LinkSpec(name="many", lanes=4)), ip)

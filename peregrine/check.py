@@ -108,8 +108,25 @@ def load(ip_dir):
     return record["spec"]["name"], record, design
 
 
+def mean_levels(text):
+    """An expected-waveform generator's block (its Verilog-AMS, as pgrin
+    writes it) made to give the mean of the levels whose phases are high
+    in place of their sum.  With one phase high at a time the two are the
+    same.  With two, the sum is two levels at once, which nothing built
+    would give; the mean is what a string of resistors with a switch a
+    phase gives while two switches are closed."""
+    phases = sorted(set(re.findall(r"`PGRIN_S\((ph\d+)\)", text)), key=lambda x: int(x[2:]))
+    total = " + ".join("`PGRIN_S(%s)" % x for x in phases)
+    new, n = re.subn(r"(\+ l\d+ \* `PGRIN_S\(ph\d+\)\));\n  end",
+                     lambda m: "%s\n              / max(0.5, %s);\n  end" % (m.group(1), total), text)
+    if n != 1 or not phases:
+        raise ValueError("not an expected-waveform generator's block as pgrin writes it")
+    return new
+
+
 def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, keep=False,
-          timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False, late=0.0, ticks=None):
+          timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False, late=0.0, ticks=None,
+          levels="sum"):
     """Run the link testbench of an IP and compare it with the design.
 
     symbols, settle: symbols to send, and how many of them pass before errors
@@ -144,6 +161,11 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         thousands of transistors, and is not put in the link).  What all
         the twin's edges are late by together is not in them: finding the
         window takes that up.  A lane alone only.
+    levels: "mean" has the expected-waveform generators give the mean of
+        the levels whose phases are high and not their sum (mean_levels()):
+        what a timing generator's phases that overlap do to a generator
+        made of a resistor string and switches, where the blocks as they
+        are written would have two levels at once.
     timeout: seconds of wall-clock time the simulation may take.
     Returns a dict; res["ok"] is the verdict.
     """
@@ -221,6 +243,19 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         ctl = os.path.join(hdir, "vcsAD.init")
         if swing is not None:
             _edit(cells, r"^(x1 d pad %s_drv)$" % re.escape(name), r"\1 swing=%.9g" % swing)
+        if levels == "mean":
+            made = 0
+            for f in sorted(os.listdir(os.path.join(work, "vams"))):
+                if re.fullmatch(r"%s_pred\d+\.vams" % re.escape(name), f):
+                    with open(os.path.join(work, "vams", f)) as fh:
+                        text = mean_levels(fh.read())
+                    with open(os.path.join(work, "vams", f), "w") as fh:
+                        fh.write(text)
+                    made += 1
+            if not made:
+                raise ValueError("%s has no expected-waveform generators of its own to change" % name)
+        elif levels != "sum":
+            raise ValueError("levels is \"sum\" or \"mean\", not %r" % (levels,))
         if ticks:
             # The block with its edges where the twin's are.
             from .twin import tgen_sg13g2

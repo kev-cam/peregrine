@@ -831,15 +831,23 @@ def measured_block(text, name, s, edges, coarse):
     the tick the window begins on; the block's `coarse` input is not looked
     at.
 
-    Each output has a process of its own that waits for its two edges in
-    turn, from the clock's edge or from a mark half a symbol after it,
-    whichever lets it be done sooner: the receiver's clock is a delayed one
-    whose period moves by picoseconds, and a process still waiting when
-    the next edge comes would miss it.  An edge that belongs before its
-    mark comes a symbol less that much after it, which is the same once the
-    clock has run a symbol.  (Written so because the simulator the link is
-    run on takes plain delays in a process, and not delayed assignments or
-    the edges of one bit of a bus.)
+    Every edge is so long after the clock's edge of its own symbol, as the
+    block's are: the receiver's clock is a delayed one whose period moves
+    by tens of picoseconds from symbol to symbol while the timing loop is at
+    work, and an edge timed from the symbol before would not move with it.
+    An edge may be nearly a symbol after its clock's edge, so a process
+    that waits for it cannot also be the one that takes the next clock's
+    edge: each output has two processes, one for every other symbol, each
+    of which turns a bit over at each of its symbol's two edges, and the
+    output is the two bits and its level before the first edge, together.
+    Until the clock's first edge the outputs are what the block's are, with
+    the integrators held empty: the link's loops do not find their way
+    back from a start with the integrators at work on nothing.
+    (Written so because the simulator the link is run on takes plain
+    delays in a process, and not delayed assignments, nor the edges of one
+    bit of a bus.)  An edge that belongs before its clock's edge comes a
+    symbol less that much after it, which is the same once the clock has
+    run a symbol.
     """
     if s.ticks != TICKS:
         raise ValueError("the tick generator's twin is made for %d ticks a symbol, not %d" % (TICKS, s.ticks))
@@ -866,31 +874,32 @@ def measured_block(text, name, s, edges, coarse):
          "module %s (%s);" % (module, head.group(1)),
          "  input clk_d;", "  input [%s:0] coarse;" % width.group(1), "  output rst, en, smp;",
          "  output [%d:0] ph_e, ph_n, ph_l;" % (half - 1)]
-    regs, body = ["  reg mid = 1'b0;"], ["  always @(posedge clk_d) begin #(%d) mid = ~mid; end" % (ui // 2)]
+    regs = ["  reg par = 1'b0, go = 1'b0;"]
+    # (one edge of the clock a symbol: like the block's own process, this one is busy for a
+    # while after an edge, and does not take a second crossing of the clock's threshold for one)
+    body = ["  always @(posedge clk_d) begin par = ~par; go = 1'b1; #(%d) ; end" % (ui // 2)]
+    wires = []
     for n in names:
         a, b = place[n]
         rise = int(round(((a + coarse) % TICKS + edges[n][0]) * tick)) % ui
         fall = int(round(((b + coarse) % TICKS + edges[n][1]) * tick)) % ui
         if rise == fall:
             raise ValueError("the twin's run has %s rise and fall together" % n)
-        # from the clock's edge, or from the mark half a symbol after it: whichever is done first
-        ways = []
-        for event, shift in (("posedge clk_d", 0), ("mid", ui // 2)):
-            (t1, v1), (t2, v2) = sorted((((rise - shift) % ui, 1), ((fall - shift) % ui, 0)))
-            ways.append((t2, event, t1, v1, v2))
-        done, event, t1, v1, v2 = min(ways)
-        if done > ui - ui // 8:
-            raise ValueError("the twin's run has %s's edges %s of a symbol apart: the block is not written for that"
-                             % (n, "more than seven eighths"))
-        reg = n + "_r"
-        # (the starting values are the block's own: the integrators held empty)
-        regs.append("  reg %s = 1'b%d;" % (reg, 1 if n == "rst" or (n.startswith("ph_") and n[4:] == "0") else 0))
-        body.append("  always @(%s) begin%s %s = 1'b%d; #(%d) %s = 1'b%d; end"
-                    % (event, " #(%d)" % t1 if t1 else "", reg, v1, done - t1, reg, v2))
-    v += regs
-    v += ["  assign rst = rst_r;", "  assign en = en_r;", "  assign smp = smp_r;"]
+        t1, t2 = sorted((rise, fall))
+        # its level before a symbol's first edge: high if that edge is the falling one
+        before = 1 if fall < rise else 0
+        regs.append("  reg %s_a = 1'b0, %s_b = 1'b0;" % (n, n))
+        # (until the clock's first edge the outputs are what the block's are: the integrators held empty)
+        start = 1 if n == "rst" or (n.startswith("ph_") and n[4:] == "0") else 0
+        wires.append("  wire %s_w = go ? (%s_a ^ %s_b%s) : 1'b%d;" % (n, n, n, " ^ 1'b1" if before else "", start))
+        for which, event in (("a", "posedge par"), ("b", "negedge par")):
+            reg = "%s_%s" % (n, which)
+            body.append("  always @(%s) begin%s %s = ~%s; #(%d) %s = ~%s; end"
+                        % (event, " #(%d)" % t1 if t1 else "", reg, reg, t2 - t1, reg, reg))
+    v += regs + wires
+    v += ["  assign rst = rst_w;", "  assign en = en_w;", "  assign smp = smp_w;"]
     for x in "enl":
-        v.append("  assign ph_%s = {%s};" % (x, ", ".join("ph_%s%d_r" % (x, k) for k in range(half - 1, -1, -1))))
+        v.append("  assign ph_%s = {%s};" % (x, ", ".join("ph_%s%d_w" % (x, k) for k in range(half - 1, -1, -1))))
     v += body + ["endmodule", ""]
     return "\n".join(v)
 

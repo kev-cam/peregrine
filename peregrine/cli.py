@@ -344,7 +344,7 @@ def cmd_check(args):
                 xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
                 drift=parse_si(args.drift, "s") if args.drift else 0.0,
                 noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern, late=late,
-                ticks=ticks)
+                ticks=ticks, levels=args.levels)
     print(format_result(res))
     return 0 if res["ok"] else 1
 
@@ -441,6 +441,10 @@ def main(argv=None):
                         "With the driver's twin the receiver's clock is moved by the delay measured for it.  "
                         "tgen: the timing generator's block with each edge of its outputs where a run of its "
                         "twin had it (the twin itself is not put in the link)")
+    p.add_argument("--levels", choices=("sum", "mean"), default="sum",
+                   help="what an expected-waveform generator gives while two of its phases are high: the sum of "
+                        "their levels, as the blocks are written (default), or their mean, as a string of "
+                        "resistors with a switch a phase would (with --twin tgen, whose phases overlap once a symbol)")
     p.add_argument("--keep", action="store_true", help="keep the run directory")
     p.set_defaults(func=cmd_check)
 

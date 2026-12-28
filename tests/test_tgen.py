@@ -823,34 +823,28 @@ class TestTheBlockWithTheTwinsEdges(unittest.TestCase):
         cls.edges = {n: (0.4 * ((7 * k) % 11 - 5) / 5.0, 0.4 * ((5 * k) % 13 - 6) / 6.0)
                      for k, n in enumerate(tgen.outputs(cls.s))}
 
-    def test_each_output_waits_from_the_clock_to_its_two_edges(self):
+    def test_each_edge_is_timed_from_its_own_symbol_s_clock(self):
         v = tgen.measured_block(self.text, "tk", self.s, self.edges, 10)
         tick, ui = 312500, 5000000
         self.assertEqual(v.count("\nmodule tk_tgen (clk_d, coarse, rst, en, smp, ph_e, ph_n, ph_l);"), 1)
         self.assertEqual(v.count("endmodule"), 1)
         self.assertIn("// tk_tgen -- timing generator", v)          # the block's own heading
-        self.assertIn("  always @(posedge clk_d) begin #(2500000) mid = ~mid; end", v)
+        # (busy for half a symbol after an edge of the clock: a second crossing is not a second symbol)
+        self.assertIn("  always @(posedge clk_d) begin par = ~par; go = 1'b1; #(2500000) ; end", v)
         for n, a, b in tgen.windows(self.s):
             rise = round(((a + 10) % 16 + self.edges[n][0]) * tick) % ui
             fall = round(((b + 10) % 16 + self.edges[n][1]) * tick) % ui
-            line = re.search(r"^  always @\((posedge clk_d|mid)\) begin(?: #\((\d+)\))? %s_r = 1'b(\d); #\((\d+)\) %s_r = 1'b(\d); end$"
-                             % (n, n), v, re.M)
-            self.assertIsNotNone(line, n)
-            start = 0 if line.group(1) == "posedge clk_d" else ui // 2
-            t1 = start + int(line.group(2) or 0)
-            t2 = t1 + int(line.group(4))
-            at = {int(line.group(3)): t1 % ui, int(line.group(5)): t2 % ui}
-            self.assertEqual((at[1], at[0]), (rise, fall), n)
-            # done with a fifth of a symbol and more to spare before it is asked again
-            self.assertLessEqual(t2 - start, ui - ui // 5, n)
+            t1, t2 = sorted((rise, fall))
+            # one process for every other symbol, each turning its bit over at the symbol's two edges
+            for which, event in (("a", "posedge par"), ("b", "negedge par")):
+                self.assertIn("  always @(%s) begin #(%d) %s_%s = ~%s_%s; #(%d) %s_%s = ~%s_%s; end"
+                              % (event, t1, n, which, n, which, t2 - t1, n, which, n, which), v)
+            # ... and, until the clock's first edge, what the block's own output is
+            start = 1 if n == "rst" or n in ("ph_e0", "ph_n0", "ph_l0") else 0
+            self.assertIn("  wire %s_w = go ? (%s_a ^ %s_b%s) : 1'b%d;" % (n, n, n, " ^ 1'b1" if fall < rise else "", start), v)
         # nothing in it that the link's simulator does not take: no delayed assignment, no edge of a bit
         self.assertNotIn("<=", v)
         self.assertNotRegex(v, r"edge \w+\[")
-        # it starts as the block does: the integrators held empty
-        self.assertIn("  reg rst_r = 1'b1;", v)
-        self.assertIn("  reg en_r = 1'b0;", v)
-        self.assertIn("  reg ph_n0_r = 1'b1;", v)
-        self.assertIn("  reg ph_n1_r = 1'b0;", v)
 
     def test_it_wants_every_output_and_the_block_as_pgrin_wrote_it(self):
         some = dict(self.edges)
@@ -862,6 +856,26 @@ class TestTheBlockWithTheTwinsEdges(unittest.TestCase):
             tgen.measured_block(self.text.replace("ph_e, ph_n", "ph_n, ph_e"), "tk", self.s, self.edges, 10)
         with self.assertRaises(ValueError):
             tgen.measured_block(self.text, "other", self.s, self.edges, 10)
+
+    def test_a_generator_that_gives_the_mean_of_its_levels(self):
+        # Where two phases are high at once (the line's end and the next pulse's beginning), the
+        # block that makes an expected waveform gives the sum of two levels.  A string of
+        # resistors with a switch a phase gives their mean: the check can have the blocks so.
+        from peregrine.check import mean_levels
+        from peregrine.emit.vams import emit_blocks as blocks
+        text = blocks(self.d)["tk_pred01.vams"]
+        got = mean_levels(text)
+        self.assertIn("                 + l7 * `PGRIN_S(ph7))\n              / max(0.5, `PGRIN_S(ph0) + `PGRIN_S(ph1) + "
+                      "`PGRIN_S(ph2) + `PGRIN_S(ph3) + `PGRIN_S(ph4) + `PGRIN_S(ph5) + `PGRIN_S(ph6) + `PGRIN_S(ph7));\n"
+                      "  end\nendmodule", got)
+        # nothing else of the block is touched, and it is done once
+        self.assertEqual(got.replace("\n              / max(0.5, " + " + ".join("`PGRIN_S(ph%d)" % k for k in range(8)) + ")", ""), text)
+        with self.assertRaises(ValueError):
+            mean_levels(got)
+        with self.assertRaises(ValueError):
+            mean_levels(blocks(self.d)["tk_tgen.v"])
+        with self.assertRaises(ValueError):
+            mean_levels("module x; endmodule")
 
     def test_the_edges_are_the_layouts_if_that_was_run(self):
         run = lambda ok, e: dict(at_rate=dict(ok=ok, edges=e))
@@ -877,6 +891,9 @@ class TestTheBlockWithTheTwinsEdges(unittest.TestCase):
 
     @unittest.skipUnless(have_vvp(), "needs Icarus Verilog")
     def test_as_verilog_the_edges_are_where_they_were_put(self):
+        # ... after the clock's edge of their own symbol, on a clock whose period moves by tens
+        # of picoseconds from one symbol to the next, as the receiver's delayed clock does: the
+        # block as pgrin writes it, beside, has its edges so long after the same clock's edge.
         tmp = tempfile.mkdtemp(prefix="pgrin-tgen-")
         self.addCleanup(shutil.rmtree, tmp, True)
         for coarse in (10, 0, 15):
@@ -887,15 +904,19 @@ class TestTheBlockWithTheTwinsEdges(unittest.TestCase):
                 bit = ("ph_%s[%s]" % (n[3], n[4:])) if n.startswith("ph_") else n
                 for which, sig in (("E", bit), ("I", "i_" + bit)):
                     for edge, word in (("r", "posedge"), ("f", "negedge")):
-                        probes.append("  always @(%s %s) if ($time > 30000000) $display(\"%s %s %s %%0d\", "
-                                      "$time %% 5000000);" % (word, sig, which, n, edge))
+                        probes.append("  always @(%s %s) if ($time > 60000000) $display(\"%s %s %s %%0d\", "
+                                      "$time - tck);" % (word, sig, which, n, edge))
             tb = "\n".join(["`timescale 1fs/1fs", "module tb;", "  reg clk = 0;", "  wire rst, en, smp, i_rst, i_en, i_smp;",
-                            "  wire [7:0] ph_e, ph_n, ph_l, i_ph_e, i_ph_n, i_ph_l;",
+                            "  wire [7:0] ph_e, ph_n, ph_l, i_ph_e, i_ph_n, i_ph_l;", "  integer tck = 0, k = 0;",
                             "  tk_tgen u (.clk_d(clk), .coarse(8'd%d), .rst(rst), .en(en), .smp(smp), .ph_e(ph_e), "
                             ".ph_n(ph_n), .ph_l(ph_l));" % coarse,
                             "  tk_ideal i (.clk_d(clk), .coarse(8'd%d), .rst(i_rst), .en(i_en), .smp(i_smp), "
                             ".ph_e(i_ph_e), .ph_n(i_ph_n), .ph_l(i_ph_l));" % coarse,
-                            "  always #2500000 clk = ~clk;"] + probes + ["  initial #45000000 $finish;", "endmodule", ""])
+                            # a symbol 25 ps short, one 15 ps long, one 40 ps long, one 30 ps short, in turn
+                            "  always begin #2500000 clk = 1; tck = $time; #2475000 clk = 0; #2500000 clk = 1; tck = $time;",
+                            "    #2515000 clk = 0; #2500000 clk = 1; tck = $time; #2540000 clk = 0; #2500000 clk = 1;",
+                            "    tck = $time; #2470000 clk = 0; end"]
+                           + probes + ["  initial #140000000 $finish;", "endmodule", ""])
             for name, text in (("tb.v", tb), ("blk.v", v), ("ideal.v", ideal)):
                 with open(os.path.join(tmp, name), "w") as f:
                     f.write(text)
@@ -905,14 +926,22 @@ class TestTheBlockWithTheTwinsEdges(unittest.TestCase):
             said = subprocess.run(["vvp", exe], stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout
             at = {}
             for which, n, edge, t in re.findall(r"^([EI]) (\S+) ([rf]) (\d+)$", said, re.M):
-                at.setdefault((which, n, edge), set()).add(int(t))
-            tick = self.d.tick
+                at.setdefault((which, n, edge), []).append(int(t))
+            tick, ui = self.d.tick, 5000000
             for n, (rise, fall) in self.edges.items():
                 for edge, err in (("r", rise), ("f", fall)):
                     ideal_at, got = at[("I", n, edge)], at[("E", n, edge)]
-                    self.assertEqual((len(ideal_at), len(got)), (1, 1), (coarse, n))    # the same place in every symbol
-                    late = (got.pop() - ideal_at.pop() + 2500000) % 5000000 - 2500000
-                    self.assertAlmostEqual(late, 1e15 * err * tick, delta=1.0, msg=(coarse, n))
+                    self.assertGreater(len(got), 10)
+                    self.assertEqual(len(ideal_at), len(got), (coarse, n))             # one a symbol, as the block's
+                    # the block's own are so long after the clock's edge before them, in every symbol
+                    self.assertEqual(len(set(ideal_at)), 1, (coarse, n))
+                    want = (ideal_at[0] + 1e15 * err * tick) % ui
+                    for x in got:
+                        # an edge put before its clock's comes after the next one, or after its own
+                        # a symbol later: so long after one of the clock's two last edges
+                        late = min(abs(x - want), abs(x - want - 5000000), abs(x - want + 5000000),
+                                   *[abs(x - want - p) for p in (4975000, 5015000, 5040000, 4970000)])
+                        self.assertLess(late, 2.0, (coarse, n, edge, x, want))
 
 
 @unittest.skipUnless(HAVE_PDK and ngspice.available(), "needs PDK_ROOT, ngspice and openvaf-r")

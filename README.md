@@ -1634,12 +1634,19 @@ DIR --twin tgen` does not put it in the link: it runs the link's model with
 the timing generator's block rewritten to have each edge of each output
 where the twin's run had it (from the layout's circuit if that was run).
 What all the edges are late by together is left out, since a receiver takes
-that up where it finds its window.
+that up where it finds its window. The block is written to do three things
+the block it stands for does, each of which the link turned out to need:
+every edge is timed from the clock's edge of its own symbol (the receiver's
+delayed clock moves by some 15 ps from symbol to symbol while the timing
+loop is at work), a second crossing of the clock's threshold is not taken
+for a second symbol, and until the clock's first edge the integrators are
+held empty. With every edge in its place it gives the link without it: the
+timing loop rests within a tenth of a picosecond of where it does then.
 
 With the edges of the twin's cells no bit is wrong and none is tagged, at
 any of the three corners. At the typical corner the link passes with its
-timing loop 7.4% of a symbol from where the design has it and its amplitude
-loop 5.8% off; at the fast corner with 2.2% and 1.1%. At the slow corner
+timing loop 6.5% of a symbol from where the design has it and its amplitude
+loop 7.0% off; at the fast corner with 2.3% and 1.5%. At the slow corner
 the loops are 13.5% and 15.6% off, which is more than the check allows.
 
 - **What is left is at the symbol's end.** The line is not exactly a symbol
@@ -1653,7 +1660,7 @@ the loops are 13.5% and 15.6% off, which is more than the check allows.
   symbol, in each set of phases; and the block that makes an expected
   waveform, a sum of levels each times its phase, gives two levels at once
   there. With every phase made to end where the next begins, the same run
-  passes at the three corners, the timing loop 1.0%, 2.9% and 1.3% of a
+  passes at the three corners, the timing loop 0.8%, 2.9% and 1.4% of a
   symbol off and the amplitude within 0.2%.
 - **What was there before.** The outputs' gates had their rising edge 70 ps
   later than their falling one (an inverter more, and the slower way
@@ -1672,20 +1679,33 @@ the loops are 13.5% and 15.6% off, which is more than the check allows.
   it, eight paths a fifth to a quarter apart in place of these four would
   leave 1.5% at most. That has not been built.
 
-What would close the rest is not built either: the fine stage inside the
-line's last stage, so that the line itself is trimmed to the symbol, with
-the flip-flop's set-up time made up on the way to it; or a window whose
-beginning is the pulse's, so that the overlap falls where the integrators
-are being emptied (which asks the clock, and not the taps, to be turned
-round); or generators of the expected waveforms that take a level when a
-phase rises and hold it, which would not see an overlap of two phases as a
-sum.
+That overlap is a fault only of generators that add. The block as written
+gives the sum of its levels, each times its phase, and with two phases high
+it gives two levels at once, which no circuit would. A string of resistors
+with a switch for each phase gives, while two switches are closed, a level
+between the two; `--levels mean` has the blocks give the mean of the levels
+whose phases are high, which is the same as the sum wherever one phase is
+high at a time:
+
+```sh
+./pgrin check d2d --twin tgen --levels mean
+```
+
+With that and the edges of the twin's cells the link passes at the three
+corners, the timing loop 1.1% of a symbol from its place at the typical
+corner, 2.9% at the slow one and 1.6% at the fast one, and the amplitude
+loop within 0.3%. So the generators of the expected waveforms, which are
+not built, have to be of that kind, or the line has to be a symbol long: by
+the fine stage put inside its last stage, with the flip-flop's set-up time
+made up on the way to it, or by a window whose beginning is the pulse's, so
+that the overlap falls where the integrators are being emptied (which asks
+the clock, and not the taps, to be turned round).
 
 The same run with edges made up says how much of each the link takes. With
 every tap put up to four tenths of a tick from its place, and each window's
 two edges those of its two taps, as a delay line with no gaps gives them,
-no bit is wrong or tagged and the timing loop rests within 2% of a symbol
-of where the design has it. With each output's edges out of place on their
+no bit is wrong or tagged and the timing loop rests within about 1% of a
+symbol of where the design has it. With each output's edges out of place on their
 own by a tenth of a tick (31 ps), every bit is still right but the timing
 loop is 8 to 11% of a symbol off, and with a twentieth of a tick 4 to 6%.
 The windows that try the data a tick early and a tick late are the same
@@ -1909,7 +1929,7 @@ in it, one and both.
 | Difference integrators, four | transistors; slowed for this rate, no layout at it | in the link; 0.36 mW each; 0.91 of the block's gain, 1.6 mV rms of its own noise |
 | Comparators and selection | transistors; laid out for 4 Gb/s | as twins, in a lane with the driver's and the integrators': every bit and tag right over 830 ps of strobe; 0.16 mW; the selection right at the three corners |
 | Deserializer's tree | cells; laid out for 4 Gb/s | as cells 56 uW; both corners; its clock's edge anywhere in three quarters of a bit |
-| Timing generator | cells, a delay-locked loop; laid out for this rate | as cells makes the ticks at the three corners, edges within 0.5, 0.8 and 0.3 of a tick; locks from reset; 1.3 mW; with its edges in the link every bit is right at the three corners, and the link passes at the typical and fast ones |
+| Timing generator | cells, a delay-locked loop; laid out for this rate | as cells makes the ticks at the three corners, edges within 0.5, 0.8 and 0.3 of a tick; locks from reset; 1.3 mW; with its edges the link passes at the three corners if the generators below give one level between two where two phases overlap, and at the typical and fast ones as the blocks are written |
 | Expected-waveform generators, four | none | |
 | The delay and the alignment loops | none | |
 | Replica of the end's own drive | none | the engine's bound: 2% and 0.02 UI off |
@@ -2690,16 +2710,19 @@ which `pgrin twin` puts in the `twins` directory).
   driver's own drive and its subtraction as circuits, the Verilog-AMS model
   with both ends sending, and modules, trims and repair with it.
 - The timing generator beyond its twin. With its edges every bit of the
-  link is right, and the link passes at the typical and fast corners; at
-  the slow one its loops rest further off than the check allows, because
-  the line there is most of a tick longer than the symbol (its section
-  says what would close that). It makes the ticks of a window whose place
-  in the symbol is fixed when the IP is generated: the taps are not turned
-  round, so a receiver cannot find its window with it or follow a clock
-  that is not its own, and nothing takes its outputs yet. The circuit from
-  its layout had not been run when this was written, and the loop from its
-  reset was run on the version before the outputs' gates were changed. It
-  takes 1.3 mW as standard cells.
+  link is right, and the link passes at the three corners if the
+  generators of the expected waveforms give a level between two where two
+  of their phases overlap, as a string of resistors and switches would
+  (`--levels mean`); as the blocks are written it passes at the typical
+  and fast corners, and at the slow one its loops rest further off than
+  the check allows, because the line there is most of a tick longer than
+  the symbol. It makes the ticks of a window whose place in the symbol is
+  fixed when the IP is generated: the taps are not turned round, so a
+  receiver cannot find its window with it or follow a clock that is not
+  its own, and nothing takes its outputs yet. The circuit from its layout
+  had not been run when this was written, and the loop from its reset was
+  run on the version before the outputs' gates were changed. It takes 1.3
+  mW as standard cells.
 - Twins of the other blocks (the generators of the expected waveforms,
   the delay, the alignment loops), corners and mismatch
   for the integrator's, and supply pins on the blocks. The integrator's
