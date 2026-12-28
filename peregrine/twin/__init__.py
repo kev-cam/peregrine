@@ -28,15 +28,16 @@ from ..check import load
 
 # block suffix -> {process: module}
 def _registry():
-    from . import cmp_sg13g2, dint_sg13g2, drv_sg13g2, dtree_sg13g2, pat_sg13g2, tree_sg13g2
+    from . import cmp_sg13g2, dint_sg13g2, drv_sg13g2, dtree_sg13g2, pat_sg13g2, tgen_sg13g2, tree_sg13g2
     return {"dint": {"sg13g2": dint_sg13g2}, "drv": {"sg13g2": drv_sg13g2}, "cmp": {"sg13g2": cmp_sg13g2},
-            "tree": {"sg13g2": tree_sg13g2}, "dtree": {"sg13g2": dtree_sg13g2}, "pat": {"sg13g2": pat_sg13g2}}
+            "tree": {"sg13g2": tree_sg13g2}, "dtree": {"sg13g2": dtree_sg13g2}, "pat": {"sg13g2": pat_sg13g2},
+            "tgen": {"sg13g2": tgen_sg13g2}}
 
 
 # The twins the link check can take in a block's place.
 IN_THE_LINK = ("dint", "drv")
 # The twins that are standard cells: they can be laid out, and written without being run.
-STANDARD_CELLS = ("tree", "dtree", "pat")
+STANDARD_CELLS = ("tree", "dtree", "pat", "tgen")
 # The twins that can be laid out: the standard cells by a placer; the line
 # driver, the comparators and the integrator as cells of their own in the same rows.
 LAID_OUT = STANDARD_CELLS + ("drv", "cmp", "dint")

@@ -969,7 +969,7 @@ class TestTreeLayout(unittest.TestCase):
         self.assertEqual(again["layout"]["file"], "kite_tree_sg13g2_layout.sp")
 
     def test_every_twin_can_be_laid_out(self):
-        self.assertEqual(set(twin.LAID_OUT), {"tree", "dtree", "pat", "drv", "cmp", "dint"})
+        self.assertEqual(set(twin.LAID_OUT), {"tree", "dtree", "pat", "tgen", "drv", "cmp", "dint"})
         # the integrator's twin is sized by running it: it is not written without
         with self.assertRaisesRegex(ValueError, "sized by running"):
             twin.build(self.ip, "dint", log=lambda *_: None, run=False)
@@ -1398,8 +1398,22 @@ class TestStandardCellTwins(unittest.TestCase):
             raise ValueError("ngspice wrote no waveform:\nsomething")
         k, _ = self.kind(top=5e9)
         k.simulate = simulate
-        m = stdcell_sg13g2.measure(k, "sub", "text", LinkSpec(rate=4e9, word=8), "twins", None, lambda *_: None, "cells")
+        # (with $PGRIN_JOBS above one the models would be compiled first, into ./twins: not here)
+        with mock.patch.object(ngspice, "compile_models", lambda *a, **k: []):
+            m = stdcell_sg13g2.measure(k, "sub", "text", LinkSpec(rate=4e9, word=8), "twins", None, lambda *_: None,
+                                       "cells")
         self.assertEqual((m["at_rate"]["ok"], m["at_rate"]["failed"]), (False, "ngspice wrote no waveform:"))
+
+    def test_a_kind_may_leave_the_other_rates_out(self):
+        # a loop locks or it does not: the timing generator is run at the rate and the corners
+        k, made = self.kind(top=9e9)
+        k.ladder = False
+        with mock.patch.object(ngspice, "compile_models", lambda *a, **k: []):
+            m = stdcell_sg13g2.measure(k, "sub", "text", LinkSpec(rate=4e9, word=8), "twins", None, lambda *_: None,
+                                       "cells")
+        self.assertEqual(sorted(made), [(4.0, "fast", ()), (4.0, "slow", ()), (4.0, "typical", ())])
+        self.assertEqual(m["faster"], [])
+        self.assertTrue(m["at_rate"]["ok"])
 
     def test_the_deserializer_is_also_tried_with_its_clock_s_edge_everywhere_in_the_bit(self):
         for jobs in (1, 4):
@@ -1451,9 +1465,9 @@ class TestStandardCellTwins(unittest.TestCase):
         self.assertIn("  layout            none: `pgrin twin DIR pat --layout` makes one", text)
 
     def test_layouts_are_for_the_twins_that_have_one(self):
-        self.assertEqual(twin.STANDARD_CELLS, ("tree", "dtree", "pat"))
-        # every twin has one now: the integrator's was the last
-        self.assertEqual(twin.LAID_OUT, ("tree", "dtree", "pat", "drv", "cmp", "dint"))
+        self.assertEqual(twin.STANDARD_CELLS, ("tree", "dtree", "pat", "tgen"))
+        # every twin has one now: the integrator's was the last of the first six
+        self.assertEqual(twin.LAID_OUT, ("tree", "dtree", "pat", "tgen", "drv", "cmp", "dint"))
         tmp = tempfile.mkdtemp(prefix="pgrin-test-")
         self.addCleanup(shutil.rmtree, tmp, True)
         write_all(engine.design_link(LinkSpec(name="x", process="sg13g2", rate=4e9)), tmp)
@@ -1753,7 +1767,7 @@ class TestDrvTwinNetlist(unittest.TestCase):
 
     def test_the_link_check_takes_it_and_not_the_comparators(self):
         self.assertEqual(twin.IN_THE_LINK, ("dint", "drv"))
-        self.assertEqual(twin.ON_A_BENCH, ("tree", "dtree", "pat", "cmp"))
+        self.assertEqual(twin.ON_A_BENCH, ("tree", "dtree", "pat", "tgen", "cmp"))
 
 
 @unittest.skipUnless(HAVE_PDK and ngspice.available(), "needs PDK_ROOT, ngspice and openvaf-r")

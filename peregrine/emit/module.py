@@ -883,7 +883,8 @@ module {n}_tb;
   end
   // A receiver that has stopped producing bits must not hold the run open.
   initial begin
-    #((`PGRIN_NSYM + {trainsym} + 40) * {ui}) ;
+    // (symbol by symbol: the whole time as one product is more than 32 bits hold for a slow link)
+    repeat (`PGRIN_NSYM + {trainsym} + 40) #({ui}) ;
     $display("PGRIN TIMEOUT after %0d of %0d symbols", seen0, `PGRIN_NSYM);
     $display("PGRIN FAIL");
     $finish;

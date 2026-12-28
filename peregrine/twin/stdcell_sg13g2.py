@@ -119,6 +119,13 @@ def crossings(t, v, level):
     return t[i] + (level - v[i]) * (t[i + 1] - t[i]) / (v[i + 1] - v[i])
 
 
+def rises(t, v, level):
+    """The times at which v rises through level."""
+    s = v > level
+    i = np.nonzero(~s[:-1] & s[1:])[0]
+    return t[i] + (level - v[i]) * (t[i + 1] - t[i]) / (v[i + 1] - v[i])
+
+
 def falls(t, v, level):
     """The times at which v falls through level."""
     s = v > level
@@ -225,8 +232,10 @@ def measure(kind, sub, text, s, twins_dir, pdk_root, log, what):
             (kind.verb + (", " + brief if brief else "")) if m["ok"] else "does not " + kind.infinitive))
         return m
 
-    ladder = [dict(rate=x * s.rate) for x in (1.125, 1.25, 1.375, 1.5)]
-    down = {c: [dict(rate=x * s.rate, corner=c) for x in (0.75, 0.5)] for c in ("slow", "fast")}
+    # (a kind with `ladder` False is run at the rate and the corners only)
+    rates = getattr(kind, "ladder", True)
+    ladder = [dict(rate=x * s.rate) for x in (1.125, 1.25, 1.375, 1.5)] if rates else []
+    down = {c: [dict(rate=x * s.rate, corner=c) for x in (0.75, 0.5)] if rates else [] for c in ("slow", "fast")}
     more = kind.more_runs(s) if kind.more_runs else []
     if n > 1:
         calls = [dict(rate=s.rate), dict(rate=s.rate, corner="slow"), dict(rate=s.rate, corner="fast")] \
@@ -305,16 +314,21 @@ def build(kind, ip_dir, name, design, pdk_root=None, log=print, layout=False, ru
         if before.get("layout") and before.get("cells") == count and os.path.isfile(
                 os.path.join(twins_dir, before["layout"]["file"])):
             record["layout"] = dict(before["layout"], measured=None)
+    def keep():
+        with open(old, "w") as f:
+            json.dump(record, f, indent=1)
+            f.write("\n")
+
     if run:
         record["measured"] = measure(kind, sub, text, s, twins_dir, pdk_root, log, "cells")
         if record["layout"]:
+            # (the runs of the layout's circuit can take hours: what the cells gave is kept first)
+            keep()
             with open(os.path.join(twins_dir, record["layout"]["file"])) as f:
                 deck = f.read()
             record["layout"]["measured"] = measure(kind, record["layout"]["subckt"], deck, s, twins_dir, pdk_root,
                                                    log, "layout")
-    with open(old, "w") as f:
-        json.dump(record, f, indent=1)
-        f.write("\n")
+    keep()
     return record
 
 

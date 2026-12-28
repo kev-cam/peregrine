@@ -85,6 +85,38 @@ CTL_R = 20.0                  # ohm, source resistance of en and rst, as in the 
 MAX_RESET_W = 24e-6
 V_OUT_MAX = 0.40              # V, where the second pair's output device leaves saturation
 BIAS = (("vbp", 100e-6), ("vbq", 50e-6))      # the two bias currents, each out of its line: ideal sources
+# The second pair's current is integrated whole, half of it whatever the inputs do.  A unit's is
+# for a window of T_UNIT (12 of the 16 ticks of a 4 Gb/s symbol): over a longer one the same
+# current would fill any capacitor that can be drawn, so a slower link's pair takes that many
+# times less (size["slow"]: its bias current is divided, its transistors stay as wide), and its
+# gates are L_SLOW long: at so little current the pair's gain does not depend on its length, and
+# a long gate holds its current better over the longer window and matches better.
+T_UNIT = 187.5e-12
+L_SLOW = 500                  # nm
+# A slowed pair works where its gain for its current is at its most, and what its standing current
+# leaves on the capacitor the gain asks for is then the same whatever the current: a fifth of a
+# volt with the unit's loads, too much once what the comparators add is on the output.  So a
+# slowed twin's loads are of PIECES_SLOW pieces, twice the voltage from the squarer, and the
+# sizing divides the current further, or adds to the pieces, until the output stands at
+# STANDING at most.
+PIECES_SLOW = 4
+STANDING = 0.20               # V
+SLOW_TRIES = 6
+
+
+def slow_for(design):
+    """How many times less than a unit's the second pair's current is for
+    this design's window, to begin with: 1 down to 2.7 Gb/s (a window half
+    as long again as the unit's), then half as many times as the window is
+    longer."""
+    s = design.spec
+    ratio = (s.ticks - s.reset_ticks - s.hold_ticks) * design.tick / T_UNIT
+    return 1 if ratio < 1.5 else max(2, int(math.floor(0.5 * ratio + 0.5)))
+
+
+def bias(size):
+    """The two bias currents of a size: ((line, amperes), ...)."""
+    return (BIAS[0], (BIAS[1][0], BIAS[1][1] / size.get("slow", 1)))
 
 
 def _um(w):
@@ -117,8 +149,9 @@ def transistors(size):
         add(pair + "0", "p", "t" + pair, "t" + pair, "t" + pair, 1e-6, copies=m)
     # second pair: the voltage between s and b as a current on q
     add("mto", "p", "to", "vbq", "vdd", 3.2e-6 * k, 500, 4 * k)
-    add("o1", "p", "q", "b", "to", 4e-6 * k, count=4 * k)
-    add("o2", "p", "vss", "s", "to", 4e-6 * k, count=4 * k)
+    l_o = L_SLOW if size.get("slow", 1) > 1 else 130
+    add("o1", "p", "q", "b", "to", 4e-6 * k, l_o, count=4 * k)
+    add("o2", "p", "vss", "s", "to", 4e-6 * k, l_o, count=4 * k)
     # en steers that current to the capacitor, or to ground; rst empties the capacitor
     add("pi", "p", "enb", "en", "vdd", 2e-6)
     add("ni", "n", "enb", "en", "vss", 1e-6)
@@ -188,9 +221,9 @@ def netlist(sub, size, note="", dialect="vamos", cards=None, pdk_root=None):
         ".subckt %s inp tpl en rst out" % sub,
         "vdd vdd 0 %.4g" % sg13g2.VDD,
         "* bias: one branch for the squarer, one for the second pair",
-        "iref1 vbp 0 dc %.6g" % BIAS[0][1],
+        "iref1 vbp 0 dc %.6g" % bias(size)[0][1],
         dev(t["mb1"]),
-        "iref2 vbq 0 dc %.6g" % BIAS[1][1],
+        "iref2 vbq 0 dc %.6g" % bias(size)[1][1],
         dev(t["mb2"]),
         "* squarer: two unequal pairs; small sides to s, large sides to b.  a0 and b0 do",
         "* nothing: each stands beside a small device as a large one's copies stand by each other",
@@ -490,7 +523,7 @@ def layout(twins_dir, sub, size, pdk_root=None, log=print):
         netlist(sub, dict(size, wiring=None), dialect="ngspice"), pdk_root, log, title="The difference integrator",
         resistors=resistors, capacitors=capacitors, supplies={"og": "vss"}, lvs_passives=lvs_passives(size),
         straps=(2e-3 * core[0], 0.4),
-        head=["vdd vdd 0 %.4g" % sg13g2.VDD, "vgnd vss 0 0"] + ["i%s %s 0 dc %.6g" % (n, n, i) for n, i in BIAS],
+        head=["vdd vdd 0 %.4g" % sg13g2.VDD, "vgnd vss 0 0"] + ["i%s %s 0 dc %.6g" % (n, n, i) for n, i in bias(size)],
         circuit_ports=["inp", "tpl", "en", "rst", "out"], picture=(2400, 1100))
     x = record["extracted"]
     # The loads and the capacitors are not transistors, and the comparison with the twin's netlist
@@ -679,34 +712,66 @@ def size_twin(design, twins_dir, sub, log=print, pdk_root=None, given=None):
             f.write(netlist(sub, size, cards=sg13g2.Cards(pdk_root)))
 
     units = 1
-    c_total = UNIT_GM2 * units / k_target          # what the gain asks for, about
-    # The reset switch is not made wider for loads of more pieces, which have more to empty: its
-    # channel's charge pulls the output under ground by its width over that capacitance, and what
-    # a narrower one leaves at the end of the reset is still a tenth of a millivolt.
-    # ... and it is made wider with the second pair: that has as much more current to integrate,
-    # which lifts the output as the switch's charge lowers it.
-    w_rst = min(MAX_RESET_W, max(2e-6, RESET_R_W * c_total * given.get("pair", 1) * 5.0 / t_reset))
-    c_total *= given.get("pair", 1) * given.get("pieces", RES_SERIES) / float(RES_SERIES)
-    # Two runs with different capacitors give the gain from the inputs to
-    # the capacitor and the capacitance of the circuit itself.
-    ks, cs = [], []
-    for c in (0.3 * c_total, 0.9 * c_total):
-        size = dict(given, units=units, c_int=c, w_rst=w_rst)
-        write(size)
-        cs.append(passives(size)["cint"][2])            # as it is drawn
-        ks.append(_gain(design, twins_dir, sub)[0])
-    if not (ks[0] > ks[1] > 0):
-        raise ValueError("the twin does not integrate (gains %s)" % ks)
-    c_par = (ks[1] * cs[1] - ks[0] * cs[0]) / (ks[0] - ks[1])
-    gm2 = ks[0] * (cs[0] + c_par)
-    c_int = gm2 / k_target - c_par - load
-    log("  %s/V^2 from inputs to capacitor, own capacitance %s%s, capacitor needed %s"
-        % (eng(gm2, "A"), eng(c_par, "F"), ", %s of comparators on its output" % eng(load, "F") if load else "",
-           eng(c_int, "F")))
-    if c_int < C_MIN:
-        log("  the circuit's own capacitance is already more than the gain allows: the twin "
-            "will have %.2f of the behavioral gain" % (gm2 / (C_MIN + c_par + load) / k_target))
-        c_int = C_MIN
+    slow, settled = given.pop("slow", None), True
+    if not slow:
+        slow, settled = slow_for(design), False
+    if slow > 1:
+        given.setdefault("pieces", PIECES_SLOW)
+    before = None
+    for attempt in range(SLOW_TRIES):
+        if slow > 1:
+            given["slow"] = slow
+        # what the gain asks for, about: a pair on a twentieth of the current has an eleventh of the gain
+        c_total = UNIT_GM2 * units / (1.0 if slow == 1 else 0.55 * slow) / k_target
+        # The reset switch is not made wider for loads of more pieces, which have more to empty: its
+        # channel's charge pulls the output under ground by its width over that capacitance, and what
+        # a narrower one leaves at the end of the reset is still a tenth of a millivolt.
+        # ... and it is made wider with the second pair: that has as much more current to integrate,
+        # which lifts the output as the switch's charge lowers it.
+        w_rst = min(MAX_RESET_W, max(2e-6, RESET_R_W * c_total * given.get("pair", 1) * 5.0 / t_reset))
+        c_total *= given.get("pair", 1) * given.get("pieces", RES_SERIES) / float(RES_SERIES)
+        # Two runs with different capacitors give the gain from the inputs to
+        # the capacitor and the capacitance of the circuit itself.
+        ks, cs, bases = [], [], []
+        # (a slowed pair's standing current fills a capacitor much smaller than the gain asks for
+        # before the window ends: its two are larger)
+        for c in ((0.3 * c_total, 0.9 * c_total) if slow == 1 else (c_total, 2.0 * c_total)):
+            size = dict(given, units=units, c_int=c, w_rst=w_rst)
+            write(size)
+            cs.append(passives(size)["cint"][2])            # as it is drawn
+            k, base = _gain(design, twins_dir, sub)
+            ks.append(k)
+            bases.append(base)
+        if not (ks[0] > ks[1] > 0):
+            raise ValueError("the twin does not integrate (gains %s)" % ks)
+        c_par = (ks[1] * cs[1] - ks[0] * cs[0]) / (ks[0] - ks[1])
+        gm2 = ks[0] * (cs[0] + c_par)
+        c_int = gm2 / k_target - c_par - load
+        log("  %s/V^2 from inputs to capacitor, own capacitance %s%s, capacitor needed %s"
+            % (eng(gm2, "A"), eng(c_par, "F"), ", %s of comparators on its output" % eng(load, "F") if load else "",
+               eng(c_int, "F")))
+        if c_int < C_MIN:
+            log("  the circuit's own capacitance is already more than the gain allows: the twin "
+                "will have %.2f of the behavioral gain" % (gm2 / (C_MIN + c_par + load) / k_target))
+            c_int = C_MIN
+        # A slowed pair: where its standing current leaves the output with no difference between
+        # the inputs, on the capacitance it will have.  More than STANDING, and it takes less
+        # current still: the gain falls by less than the current does, until the pair is where
+        # its gain is all its current gives.  Less current no longer helps then (it is put
+        # back), and the loads get a piece more.
+        standing = bases[1] * (cs[1] + c_par) / (c_int + c_par + load)
+        if slow == 1 or settled or standing <= STANDING or attempt == SLOW_TRIES - 1:
+            break
+        if before and standing > 0.9 * before[0]:
+            slow, before = before[1], None
+            given["pieces"] = given["pieces"] + 1
+            log("  with no difference its output would still stand at %s: that current again, and loads of %d pieces"
+                % (eng(standing, "V"), given["pieces"]))
+        else:
+            before = (standing, slow)
+            slow = int(math.ceil(slow * standing / (0.85 * STANDING)))
+            log("  with no difference its output would stand at %s: the second pair's current divided by %d, not %d"
+                % (eng(standing, "V"), slow, before[1]))
     size = dict(given, units=units, c_int=float(c_int), w_rst=float(w_rst))
     if load:
         size["load"] = float(load)
@@ -756,7 +821,7 @@ def size_on_layout(design, twins_dir, sub, size, load=0.0, pdk_root=None, log=pr
         c_b = max(C_MIN, UNIT_CB * m + RATIO * wires.get("s", 0.0) - wires.get("b", 0.0))
         again, gm2, c_par = size_twin(design, twins_dir, sub, log, pdk_root,
                                       dict(pieces=size.get("pieces", RES_SERIES), pair=size.get("pair", 1), c_b=c_b,
-                                           wiring=wires, load=load))
+                                           wiring=wires, load=load, slow=size.get("slow")))
         drawn, wanted = passives(size), passives(again)
         off = max(abs(wanted[c][2] - drawn[c][2]) for c in ("cb", "cint"))
         with open(os.path.join(twins_dir, record["file"])) as f:
@@ -1028,7 +1093,7 @@ def build(ip_dir, name, design, pdk_root=None, log=print, layout=False, run=True
         # the size its layout gave: sized again with that layout's wiring, the capacitors stay the layout's
         was = before["size"]
         size, gm2, c_par = size_twin(design, twins_dir, sub, log, pdk_root,
-                                     {k: was[k] for k in ("pieces", "pair", "c_b", "wiring", "load") if was.get(k)})
+                                     {k: was[k] for k in ("pieces", "pair", "c_b", "wiring", "load", "slow") if was.get(k)})
         size = dict(size, c_int=was["c_int"])
         drawn = dict(kept, measured=None)
         with open(os.path.join(twins_dir, kept["file"])) as f:

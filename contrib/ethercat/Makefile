@@ -28,12 +28,14 @@ all: build/esc_sim build/chain_sim build/esc_sim_noesm build/esc_sim_wq2
 # ---------------------------------------------------------------- the macro
 # One end of the link as pgrin writes it: 200 Mb/s, words of eight on a 25 MHz
 # reference, both directions on one pair, one inductor of 180 um as a stand-in.
+# The driver's edge is the one its circuit has (pgrin twin build/d2d drv), not a
+# tenth of the symbol.
 MACRO := build/d2d/macro
 VIEWS := $(MACRO)/d2d_serdes.sv
 $(MACRO)/d2d_serdes.sv: $(wildcard ../../peregrine/*.py) $(wildcard ../../peregrine/emit/*.py)
 	mkdir -p build
 	$(PGRIN) gen --name d2d --process sg13g2 --rate 200M --length 2m --word 8 --ser tree --des tree --bidir \
-	    --output build/d2d > build/d2d.log
+	    --t-edge 50p --output build/d2d > build/d2d.log
 	$(PGRIN) macro build/d2d --inductor 180 >> build/d2d.log
 views: $(VIEWS)
 

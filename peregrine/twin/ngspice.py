@@ -8,6 +8,7 @@ and model files as the PDK ships them, where the vamos runs use cards that
 pgrin worked out from those files.
 """
 
+import fcntl
 import os
 import re
 import shutil
@@ -37,17 +38,30 @@ def compile_models(cache_dir, pdk_root=None):
     cache_dir = os.path.abspath(cache_dir)
     os.makedirs(cache_dir, exist_ok=True)
     out = []
-    for stem, where in (("psp103", src), ("psp103_nqs", src),
-                        ("r3_cmc", os.path.join(os.path.dirname(src), "r3_cmc"))):
-        osdi = os.path.join(cache_dir, stem + ".osdi")
-        if not os.path.isfile(osdi):
-            if stem == "r3_cmc" and not os.path.isfile(os.path.join(where, stem + ".va")):
-                continue                # a PDK without it: only a layout's resistors ask for it
-            run = subprocess.run(["openvaf-r", "-D__NGSPICE__", "-o", osdi, os.path.join(where, stem + ".va")],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-            if run.returncode != 0 or not os.path.isfile(osdi):
-                raise ValueError("openvaf-r could not compile %s.va:\n%s" % (stem, run.stdout[-800:]))
-        out.append(osdi)
+    # Several twins may be built at once on one IP.  The compiler keeps its
+    # object files beside its output under the output's name, so two of them
+    # at work in one directory spoil each other's: one compiles at a time
+    # (the lock), in a directory of its own, and a model is moved into the
+    # cache whole.
+    with open(os.path.join(cache_dir, ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for stem, where in (("psp103", src), ("psp103_nqs", src),
+                            ("r3_cmc", os.path.join(os.path.dirname(src), "r3_cmc"))):
+            osdi = os.path.join(cache_dir, stem + ".osdi")
+            if not os.path.isfile(osdi):
+                if stem == "r3_cmc" and not os.path.isfile(os.path.join(where, stem + ".va")):
+                    continue                # a PDK without it: only a layout's resistors ask for it
+                work = tempfile.mkdtemp(prefix=".compile-", dir=cache_dir)
+                try:
+                    made = os.path.join(work, stem + ".osdi")
+                    run = subprocess.run(["openvaf-r", "-D__NGSPICE__", "-o", made, os.path.join(where, stem + ".va")],
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+                    if run.returncode != 0 or not os.path.isfile(made):
+                        raise ValueError("openvaf-r could not compile %s.va:\n%s" % (stem, run.stdout[-800:]))
+                    os.replace(made, osdi)
+                finally:
+                    shutil.rmtree(work, ignore_errors=True)
+            out.append(osdi)
     return out
 
 
@@ -136,7 +150,7 @@ def run(netlist, node, tstep, tstop, cache_dir, pdk_root=None, timeout=600.0):
 
 
 def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None, corner="mos_tt",
-          temp=None):
+          temp=None, large=False):
     """Simulate `netlist` at a corner of the PDK's library and return
     (time, [the waveform of each of `signals`]); a signal is what ngspice
     calls it, v(node) or i(source).
@@ -144,6 +158,8 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None
     timeout: seconds the run may take; by default $PGRIN_NGSPICE_TIMEOUT, or
     three hours (a circuit extracted from a layout, on one thread of a
     machine that is running a dozen others, takes the better part of one).
+    large: a circuit of thousands of transistors, solved with KLU where
+    ngspice has it (as batch() does).
     """
     if timeout is None:
         try:
@@ -160,8 +176,9 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None
             # Only what is asked for is kept: a circuit extracted from a layout has
             # thousands of nodes, and their waveforms are gigabytes.
             f.write("* pgrin: a twin on ngspice with the PDK's library\n"
-                    ".lib cornerMOSlv.lib %s\n.temp %g\n%s\n.save %s\n.end\n"
-                    % (corner, sg13g2.TEMP if temp is None else temp, netlist, " ".join(signals)))
+                    ".lib cornerMOSlv.lib %s\n.temp %g\n%s%s\n.save %s\n.end\n"
+                    % (corner, sg13g2.TEMP if temp is None else temp,
+                       ".options klu\n" if large and has_klu() else "", netlist, " ".join(signals)))
         with open(os.path.join(work, "run.sp"), "w") as f:
             f.write("* run\n.control\n%s%s\nsource deck.cir\ntran %.6g %.6g\nwrdata out.txt %s\nquit\n.endc\n.end\n"
                     % (_threads(), "\n".join("osdi " + m for m in models), tstep, tstop, " ".join(signals)))

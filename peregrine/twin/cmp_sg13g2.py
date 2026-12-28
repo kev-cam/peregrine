@@ -170,6 +170,8 @@ TAKE_LATER = ("sg13g2_buf_1", "sg13g2_buf_1")
 CTL_R = 20.0                  # ohm, source resistance of a control signal, as in the link's harness
 BITS = 72                     # symbols of a run of the lane
 SKIP = 8                      # of them, before bits are counted
+READ_AFTER = 125e-12          # s: a set's flip-flop still has its bit this long after its next clock
+FAST_TICK = 15.625e-12        # s: a tick of 4 Gb/s, the slowest link whose benches go by ticks alone
 DRAWS = 48                    # comparators drawn for the spread of the offset
 OFFSET_SPAN = 0.16            # V, the differences an offset is looked for over, about none
 LEVEL_STEP = 0.03             # V, how far the inputs' level is moved to see what a threshold does
@@ -178,6 +180,16 @@ LEVEL_STEP = 0.03             # V, how far the inputs' level is moved to see wha
 CORNERS = sc.CORNERS
 
 area_under = getattr(np, "trapezoid", None) or np.trapz
+
+
+def read_after(ui):
+    """Seconds after a set's flip-flops are clocked again at which a bench
+    reads the bit they had: it is there until the clock has come through its
+    buffer, the cells that take it later and the flip-flop, which is longer
+    than READ_AFTER at every corner; half a symbol where that is less (a
+    fast link, whose bit is not yet there half a symbol after the clock
+    before)."""
+    return min(0.5 * ui, READ_AFTER)
 
 
 def comparator(sub, offset=False, size=None):
@@ -954,7 +966,7 @@ def simulate_one(design, twins_dir, diffs, offset=False, vref=0.0, level=None, c
     vdd = vf * s.vdd
     period = 2.0 * design.ui if period is None else period
     level = baseline(design) if level is None else level
-    edge = design.tick
+    edge = clock_edge(design)
     n = len(diffs)
     text = _one(offset, size, layout)
     deck = [text, keeper("keep"), "vdd vdd 0 %.6g" % vdd,
@@ -1490,8 +1502,8 @@ class Lane:
         ev = [(self.strobe(n, at), vdd if n % 2 == 0 else 0.0) for n in range(first, n_sym + 4)
               if self.strobe(n, at) > 0]
         v0 = 0.0 if ev[0][1] > 0 else vdd
-        out += ["vhck hck0 0 " + _ramps(ev, v0, d.tick), "rhck hck0 hck %g" % CTL_R,
-                "vhckb hckb0 0 " + _ramps([(t, vdd - v) for t, v in ev], vdd - v0, d.tick),
+        out += ["vhck hck0 0 " + _ramps(ev, v0, clock_edge(d)), "rhck hck0 hck %g" % CTL_R,
+                "vhckb hckb0 0 " + _ramps([(t, vdd - v) for t, v in ev], vdd - v0, clock_edge(d)),
                 "rhckb hckb0 hckb %g" % CTL_R] + _decide(sub, twin_text, vdd, trim)
         out += ["c%s %s 0 %.6g" % (x, x, sc.OUT_LOAD) for x in ("be", "bo", "ue", "uo")]
         return out
@@ -1521,8 +1533,8 @@ class Lane:
         counted = range(SKIP, n_sym - 4)
         for n in counted:
             # A bit is on its set's flip-flop two symbols after its strobe, for two symbols: from when
-            # the clock has come through its buffers and the flip-flop.  It is read in the middle of that.
-            when = self.strobe(n + 2, at) + 2.5 * d.ui
+            # the clock has come through its buffers and the flip-flop.  It is read at the end of that.
+            when = self.strobe(n + 4, at) + read_after(d.ui)
             par = "e" if n % 2 == 0 else "o"
             b = int(np.interp(when, t, col["v(b%s)" % par]) > vdd / 2.0)
             u = int(np.interp(when, t, col["v(u%s)" % par]) > vdd / 2.0)
@@ -1632,8 +1644,9 @@ def selection(design, twins_dir, sub, text, corner="typical", pdk_root=None, rat
             deck += ["vd%d%d s%d%d 0 pwl(%s)" % (k, a, k, a, " ".join(pts)), "rd%d%d s%d%d d%d%d %g" % (k, a, k, a, k, a, CTL_R)]
     ev = [(strobe(n), vdd if n % 2 == 0 else 0.0) for n in range(-3, symbols + 4)]
     nodes = ["d%d%d" % (k, a) for k in d.contexts for a in (0, 1)]
-    deck += ["vhck hck0 0 " + _ramps(ev, 0.0, d.tick), "rhck hck0 hck %g" % CTL_R,
-             "vhckb hckb0 0 " + _ramps([(t, vdd - v) for t, v in ev], vdd, d.tick), "rhckb hckb0 hckb %g" % CTL_R]
+    deck += ["vhck hck0 0 " + _ramps(ev, 0.0, clock_edge(d)), "rhck hck0 hck %g" % CTL_R,
+             "vhckb hckb0 0 " + _ramps([(t, vdd - v) for t, v in ev], vdd, clock_edge(d)),
+             "rhckb hckb0 hckb %g" % CTL_R]
     deck += _decide(sub, text, vdd, trim)
     deck += ["c%s %s 0 %.6g" % (x, x, sc.OUT_LOAD) for x in ("be", "bo", "ue", "uo")]
     inner = (["ca", "cb", "ce", "cen", "co", "con"] + (["se", "sen", "so", "son"] if two else [])) if inside else []
@@ -1647,7 +1660,7 @@ def selection(design, twins_dir, sub, text, corner="typical", pdk_root=None, rat
     counted = range(SKIP, symbols - 4)
     wrong = tags_wrong = wrong_far = 0
     for n in counted:
-        when = strobe(n + 2) + 2.5 * ui                # on its set's flip-flop, as in a lane
+        when = strobe(n + 4) + read_after(ui)          # on its set's flip-flop, as in a lane
         par = "e" if n % 2 == 0 else "o"
         bad = int(int(np.interp(when, t, col["v(b%s)" % par]) > vdd / 2.0) != bits[n])
         wrong += bad
@@ -1706,11 +1719,24 @@ def design_vq(design):
 
 def strobes(design):
     """The strobe positions a lane is tried at: seconds after the integrators
-    stop, a tick apart.  All are before they stop: the clock buffers take
-    several ticks, and the last of these reaches the comparators after the
-    integrators have been emptied."""
+    stop.  At 4 Gb/s and faster they are a tick apart and all before the
+    integrators stop: the clock buffers take several ticks, and the last of
+    these reaches the comparators after the integrators have been emptied.
+    On a slower link the buffers take no longer and the hold is ticks of
+    hundreds of picoseconds: as many positions, from as early as at 4 Gb/s
+    to the end of the hold."""
     tick = design.tick
-    return [k * tick for k in range(-17, -1)]
+    if tick <= FAST_TICK * (1.0 + 1e-9):
+        return [k * tick for k in range(-17, -1)]
+    first, last = -17 * FAST_TICK, design.spec.hold_ticks * tick
+    return [first + (last - first) * k / 15.0 for k in range(16)]
+
+
+def clock_edge(design):
+    """Seconds a bench's clock for the comparators takes from rail to rail:
+    a tick, and no more than a tick of 4 Gb/s (what drives it is a cell,
+    whose edge does not grow with the symbol)."""
+    return min(design.tick, FAST_TICK)
 
 
 WIDE_STEPS = 49                # steps a threshold is looked for in at another level or corner

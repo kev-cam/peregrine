@@ -109,7 +109,7 @@ def load(ip_dir):
 
 
 def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, keep=False,
-          timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False, late=0.0):
+          timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False, late=0.0, ticks=None):
     """Run the link testbench of an IP and compare it with the design.
 
     symbols, settle: symbols to send, and how many of them pass before errors
@@ -138,6 +138,12 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         as a driver's twin makes it.  The receiver's clock is given the same
         delay, as finding the window would give it, and the line is compared
         with the engine's that much later.  A lane alone only.
+    ticks: {output of the timing generator: (its rising edge, its falling
+        edge)}, each in ticks from its place: the block is run with its
+        edges there (as a run of its twin has them: the twin itself is
+        thousands of transistors, and is not put in the link).  What all
+        the twin's edges are late by together is not in them: finding the
+        window takes that up.  A lane alone only.
     timeout: seconds of wall-clock time the simulation may take.
     Returns a dict; res["ok"] is the verdict.
     """
@@ -158,6 +164,8 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                          "use the pattern generator" % name)
     if late and module:
         raise ValueError("%s is a module: a driver's delay is taken up for a lane alone" % name)
+    if ticks and module:
+        raise ValueError("%s is a module: the timing generator's twin is tried in a lane alone" % name)
     track = bool(module and s.track)
     if track and hold:
         raise ValueError("%s's lanes keep their own timing: there is no shared alignment to hold" % name)
@@ -213,6 +221,14 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         ctl = os.path.join(hdir, "vcsAD.init")
         if swing is not None:
             _edit(cells, r"^(x1 d pad %s_drv)$" % re.escape(name), r"\1 swing=%.9g" % swing)
+        if ticks:
+            # The block with its edges where the twin's are.
+            from .twin import tgen_sg13g2
+            block_file = os.path.join(work, "vams", "%s_tgen.v" % name)
+            with open(block_file) as f:
+                text = tgen_sg13g2.measured_block(f.read(), name, s, ticks, int(b["tgen"]["coarse"]))
+            with open(block_file, "w") as f:
+                f.write(text)
         for block, (path, subckt) in (twins or {}).items():
             _edit(ctl, r"^use_spice -cell %s:\w+;$" % re.escape(block),
                   "use_spice -cell %s:%s;" % (block, subckt))
@@ -358,7 +374,7 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         # moves them: then they must settle inside their range, and how far
         # they moved is the result.
         k_d = b["vcdl"]["k_d"]
-        tol_t, tol_a = (0.10, 0.10) if twins else (0.03, 0.02)
+        tol_t, tol_a = (0.10, 0.10) if (twins or ticks) else (0.03, 0.02)
         if not track:
             vph_all = col(vph_node)
             vph = mean(vph_all)

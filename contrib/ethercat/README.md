@@ -234,17 +234,20 @@ here says the link works electrically.
 The macro is `pgrin`'s. `make` writes its views into `build/d2d/macro` with
 
 ```sh
-pgrin gen --name d2d --rate 200M --process sg13g2 --length 2m --word 8 --ser tree --des tree --bidir
+pgrin gen --name d2d --rate 200M --process sg13g2 --length 2m --word 8 --ser tree --des tree --bidir --t-edge 50p
 pgrin macro d2d --inductor 180
 ```
 
-**They are the macro's outside.** Its circuits are not built: the size is an
-allowance, the Liberty timing is assumed, the GDS is a frame and the CDL has
-no devices; `d2d_serdes.json` beside them lists what is missing. The engine
-gives the link 18.8 sigma of margin at 200 Mb/s with both directions on the
-pair and a replica of each end's own drive that is 2% and 0.02 UI off (41
-sigma for one direction alone), at 2.07 pJ for a bit: the line is held
-between two drivers. The one inductor of 180 um is a stand-in: what the
+**They are the macro's outside.** The size is an allowance, the Liberty
+timing is assumed, the GDS is a frame and the CDL has no devices;
+`d2d_serdes.json` beside them lists what is missing. Its circuits are being
+built in the generator, block by block: the generator's README ("What there
+is of a macro's inside") says which exist at this rate and what was measured
+on each. The driver's edge is the one its circuit has, 50 ps, not a tenth of
+the symbol. The engine gives the link 17.3 sigma of margin at 200 Mb/s with
+both directions on the pair and a replica of each end's own drive that is 2%
+and 0.02 UI off (22.5 sigma for one direction alone), at 2.07 pJ for a bit:
+the line is held between two drivers. The one inductor of 180 um is a stand-in: what the
 macro's inductors are for, and so how many and how large, is not settled.
 
 The abstract closes every layer over an inductor and 40 um round it, and the

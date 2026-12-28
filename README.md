@@ -450,14 +450,16 @@ block's parameters, measured beside the block on the same inputs, and written
 to `DIR/twins/` with a record of what was measured. `pgrin check DIR --twin
 BLOCK` then runs the link with it.
 
-Six exist so far. Three are transistors: the difference integrator and
+Seven exist so far. Three are transistors: the difference integrator and
 the line driver, which the link check takes in their blocks' places, and the
 comparators with the selection among them, which are clocked where the
 blocks are not and run on benches of their own, one of them a lane's whole
-decision path. Three are the process's standard cells, each on a bench of its own:
-the serializer's multiplexer tree, the deserializer's tree and the pattern
-generator. All six have a layout (`pgrin twin DIR BLOCK --layout`), and
-what is said of them below is measured on the circuit extracted from it.
+decision path. Four are the process's standard cells, each on a bench of its own:
+the serializer's multiplexer tree, the deserializer's tree, the pattern
+generator and the timing generator, which is a delay-locked loop. All seven
+have a layout (`pgrin twin DIR BLOCK --layout`), and what is said of them
+below is measured on the circuit extracted from it, at 4 Gb/s unless it
+says otherwise; the timing generator's is at 200 Mb/s.
 
 ### Layouts of the transistor twins
 
@@ -752,6 +754,38 @@ supply. A lane has four of these integrators: 2.14 mW and 1810 um2 at
   (the provisional's alternative) so that each matcher is compared only with
   itself.
 
+**On a slow link** the twin is not the 4 Gb/s one with a larger capacitor.
+The second pair's current is integrated whole, and half of it flows whatever
+the inputs do. A unit's 40 uA suits a window of 190 ps; over the 3.75 ns of
+a 200 Mb/s symbol it fills any capacitor that can be drawn before the window
+ends (as first built at that rate the twin "did not integrate": its output
+was at the top of its range in every reading). So for a window more than
+half as long again as the unit's, `pgrin twin` divides the pair's bias
+current, by half as many times as the window is longer to begin with, and
+gives the pair gates of 0.5 um, which hold a small current better. A pair on
+so little current has all the gain its current can give, and what the
+standing half leaves on the capacitor the gain asks for is then the same
+whatever the current: a fifth of a volt with the unit's loads, too much once
+the comparators' capacitance is on the output as well. So a slowed twin's
+loads are of four pieces of resistor, not two, for twice the voltage from the
+squarer, and the sizing lowers the current further, or adds a piece, until
+the output stands at 0.2 V or under.
+
+At 200 Mb/s (`d2d`, the link of `contrib/ethercat`) that is a tenth of the
+bias current and a capacitor of 22.9 fF. The twin has 0.91 of the block's
+gain for small differences and stands at 190 mV with none. Its own noise is
+1.57 mV rms on a reading where the design's model has 1.10 mV: a pair that
+works where its gain for its current is highest is noisier for the current
+it integrates (69 /V for each ampere of full scale against the 20 /V the
+model assumes, which was measured on the 4 Gb/s twin). In the link (`pgrin
+check d2d --twin dint`) 450 bits are checked and none is wrong; the timing
+loop locks 1.6% of a symbol from the design's place and moves over 0.8%, and
+the matchers' outputs are 0.956 of the ideal integral. It takes 0.36 mW,
+nearly all of it the squarer's, which is as it is at 4 Gb/s: at this rate
+the squarer could do with a fraction of that, with longer transistors, and
+that is not done. Nor has the slowed twin a layout yet, or been run at the
+corners.
+
 ### The line driver on IHP SG13G2
 
 `<name>_drv_sg13g2`, 0.50 mW at 4 Gb/s from its layout. The line goes from
@@ -856,6 +890,20 @@ What it showed:
   if it flowed all the time (5 mA, which is 1.9 mA a um of bar where the
   process allows 2). The line is not terminated, so the supply at the swing
   gives 0.24 mA on average: narrower bars would do, at more resistance.
+
+**On a slow link** the driver's edge does not slow with the rate. Its last
+inverters are what they are at 4 Gb/s, and the edge at the pad has a time
+constant of some 30 ps, where a link's is a tenth of the symbol unless it is
+told otherwise: 500 ps at 200 Mb/s. Against that block the twin's line is 17
+mV rms and at most 92 mV off, nearly a quarter of the swing. The engine has
+little use for the slow edge (both ways on 2 mm at 200 Mb/s: 18.8 sigma with
+it, 17.3 with an edge of 50 ps), so the link is generated with the edge the
+driver has, `--t-edge 50p`. The twin's line is then 2.5 mV rms from the
+block's (0.6% of the swing), 160 ps later, and the link passes with it, and
+with it and the integrator's twin together. It takes 0.41 mW at 200 Mb/s
+with the line ended by another driver, 0.40 mW of it the current that
+stands in the line between two ends at different levels. At the slow corner
+it is 52 and 68 ohm, at the fast one 34 and 30.
 
 Not circuits yet inside this twin: the two supplies are ideal sources, and
 in the twin the resistor is an ideal element of the value its pieces are
@@ -1183,7 +1231,8 @@ twin's where they differ:
 - **The clock has to be sent early.** The buffer that drives a set's six
   comparators takes 80 ps (93 ps from the layout), a third of a symbol and
   more than the hold. The strobe has to be given that much ahead; what gives
-  it (the timing generator) is not built.
+  it, a timing generator for this rate, is not built (the one there is
+  makes the ticks of a 200 Mb/s link).
 - **The offsets, and what the trim leaves of them.** As they come the
   comparators are 23 mV rms off over 48 draws of the transistors' errors (17
   mV for the layout's circuit), against the 67 mV between a right template
@@ -1236,6 +1285,31 @@ twin's where they differ:
   the two layouts as they are. From the layouts the least difference between
   a right template and a wrong one is 54 mV, where the twins have 53 mV.
 
+**On a slow link** it was the benches that had to change, not the circuit.
+They read a set's bit four and a half symbols after its strobe, which at 4
+Gb/s is while the flip-flop has it (its clock takes a symbol and more to
+come through) and at 200 Mb/s is when it has had the next one for two
+nanoseconds: the selection's bench had 25 bits of 52 wrong on a circuit
+that had none. They tried strobes from 266 ps before the
+integrators stop to 31 ps before, the span the clock buffers' delay makes
+right at 4 Gb/s and no part of a hold of 625 ps. And they gave the
+comparators a clock with an edge of a tick, 312 ps. Now a bit is read
+shortly after its flip-flop's next clock at any rate, a slow link's strobes
+go to the end of its hold, and the clock's edge is a cell's; at 4 Gb/s all
+three are what they were. At 200 Mb/s (`pgrin twin d2d cmp`, after `dint`
+and `drv`) a comparator decides 2.5 mV and more at the three corners, with
+its verdict out 196 ps after its clock for 100 mV (304 ps slow, 129 ps
+fast); the offsets are 23 mV rms as they come and 3.6 mV rms calibrated, as
+at 4 Gb/s; and the selection's bench has every bit and tag right at the
+three corners. In the lane, with the line from the driver's twin and the
+four integrators' twins, every bit and tag is right with the comparators'
+clock anywhere from 179 ps before the integrators stop to 650 ps after (60
+bits at each of 16 positions, the typical corner), the least difference at
+the comparators 79 mV. The comparators, the selection and their clock
+buffers take 0.16 mW there. That is as twins: the layout is the one drawn
+for 4 Gb/s and has not been run at this rate, nor has this lane at the
+slow and fast corners.
+
 Not circuits yet: the reference of the offset comparators is an ideal
 source, the two clock phases come from outside, and nothing finds a
 comparator's code or writes it; the benches write the code a calibration in
@@ -1246,9 +1320,9 @@ layout: the serializer's tree 1.49 mW, the line driver 0.50 mW, the four
 integrators 2.14 mW, the comparators with their trims and the selection 4.24
 mW (3.24 mW as a twin) and the deserializer's tree 1.31 mW. That is 9.7 mW,
 2.4 pJ for a bit. Not in that sum, because not built: the generators of the
-expected waveforms, the timing generator, the delay and the alignment loops,
-what calibrates the comparators, a second deserializer for the tags, the
-clocks' distribution, the references and the supplies.
+expected waveforms, a timing generator for this rate, the delay and the
+alignment loops, what calibrates the comparators, a second deserializer for
+the tags, the clocks' distribution, the references and the supplies.
 
 ### The serializer's tree as SG13G2 standard cells, and its layout
 
@@ -1442,11 +1516,217 @@ holds 8, which makes 82 cells and 2932 um2 of them (not laid out).
 
 What these leave out, beyond what the serializer's tree leaves out: the
 deserializer's bits and its clock are ideal here. In a receiver they come
-from the decision circuit and the timing generator, which do not exist as
-transistors, and how well those can place the clock's edge in the bit is not
-known. The receiver has a second tree for the "dubious" tags, which doubles
+from the decision circuit and the timing generator, and how well those
+place the clock's edge in the bit is not known: the two have not been run
+together. The receiver has a second tree for the "dubious" tags, which doubles
 the first's figures. The pattern generator has no checker at the other end:
 the testbench checks what is received.
+
+### The timing generator as a delay-locked loop of the same cells
+
+`pgrin twin DIR tgen` writes the timing generator of a link as standard
+cells. The block counts sixteen ticks from each edge of the delayed symbol
+clock. At 200 Mb/s a tick is 312 ps, a few gates' delay, and there is no
+clock at sixteen times the rate to count with: the ticks are the taps of a
+delay line as long as the symbol, and a loop keeps it that long.
+
+```sh
+./pgrin gen --name d2d --rate 200M --process sg13g2 --length 2m --word 8 --ser tree --des tree --bidir --t-edge 50p
+./pgrin twin d2d tgen --layout
+./pgrin check d2d --twin tgen     # the link, with the block's edges where the twin's are
+```
+
+It is made for a tick its stages can be at every corner, 220 to 400 ps: a
+link of 156 to 284 Mb/s. For another, `pgrin twin` says so and runs nothing.
+
+**The line** is sixteen stages, a tick each. A stage has four paths from
+its input to its output, each behind a gate, and one of them is open: the
+gate alone, or the gate and one, two or three delay cells. On ngspice a
+stage is 133, 254, 440 or 620 ps long at the typical corner, 210 to 983 ps
+at the slow one and 88 to 412 ps at the fast one, so that a tick of 312 ps
+lies between two of its paths at every corner. The gates are on the stage's
+input: only the open path moves, and a stage's paths are changed while its
+input is low, when no gate passes anything: on the falling edge of the
+stage's own output, when what goes down the line has left it. A change
+never makes an edge.
+
+**The loop** compares the end of the line with the line's input a symbol
+later, each through one more stage: a fine one, of eight paths 70 ps apart.
+The input's fine stage is left at its middle. The loop works the line's, and
+once it has locked that is all it works: a loop that only knows early from
+late has to keep stepping, and it steps the fine stage, which no tick goes
+through. When the fine stage comes within two steps of an end of its range,
+one coarse stage is made a path longer or shorter and the fine stage goes
+back to its middle. The coarse steps are spread along the line, each stage
+on one of two neighbouring paths, in an order that keeps any run of stages
+near its share and takes the line's first stages last.
+
+**What goes down the line** is not the clock but a pulse that the clock's
+rising edge starts and the line's own fifth tap ends. It is five stages and
+two gates long whatever the clock's shape and whatever the line's length
+while the loop is still finding it. It is not the same length all the way
+down: a stage is slower for a falling edge than for a rising one, by 15 to
+50 ps at the typical corner and by up to 100 ps at the slow one, so the
+pulse is longer at each tap than at the one before, and by the line's end
+half as long again. The flip-flop that starts it is held reset from the
+fifth tap's rise to the ninth's, and takes a 0 from the clock if the line
+is high from end to end, so that such a line empties itself.
+
+**The outputs**, `rst`, `en`, `smp` and the three sets of eight template
+phases, are each one tap's rising edge to a later one's of the same pulse:
+a gate that is high while one tap is and the later one is not. Only rising
+edges place an output's edges. The first tap has to be high still when the
+second rises, so a window is four ticks at most; a longer one is several,
+each begun before the last ends, and an OR of them; and one of more than
+half the symbol, the integration's twelve ticks, is made as the four it
+leaves: high except from its end to its beginning. A window that runs past
+the symbol's end ends on a tap past the line's end, for which the line has
+three more stages, copies of its first three, that only the outputs take.
+Which tap is tick 0 is the generator's `coarse`, and here it is wiring.
+
+**The controller** is logic: Verilog that pgrin writes
+(`tgen_sg13g2.controller_verilog()`), synthesised once onto the library
+with yosys and kept with the generator
+(`peregrine/twin/tgen_ctl_sg13g2.json`), so that building a twin needs no
+synthesis tool. From reset the line is at its shortest and is lengthened a
+coarse step every two symbols until the detector says "long"; then the fine
+stage takes over. It only ever comes to the symbol from below: the detector
+knows where the line's end is among the clock's edges and no more, and a
+line a symbol and a third long reads as short again. **For test** the loop
+can be put aside (`ovr`) and the line held at a code given on pins (`ovc`,
+`ovf`), with the detector's verdict on a pin (`early`).
+
+As cells it is 704 of them, 9155 um2, 375 of them the controller, and it
+is run on ngspice at the three corners (5672 transistors). A run of the
+loop from its reset is some four hours of ngspice, so the twin is measured
+with the line held: the setting the loop would rest on is found by the
+loop's own rule, a run of twelve symbols a step, and the outputs are read
+there. Two runs from reset say the same to the picosecond.
+
+| 200 Mb/s, a tick of 312 ps | typical | slow (ss, 1.08 V, 125 C) | fast (ff, 1.32 V, -40 C) |
+|---|---|---|---|
+| the loop rests on coarse code (0 to 48) | 22, between fine settings 3 and 4 | 11, between 2 and 3 | 35, between 4 and 5 |
+| every output has one pulse a symbol | yes | yes | yes |
+| its edges from their places, the delay all share taken out | within 186 ps (0.60 tick), 77 ps rms | within 256 ps (0.82 tick), 132 ps rms | within 98 ps (0.31 tick), 45 ps rms |
+| the loop from its reset | locks in 595 ns; over the 89 symbols after, edges within 186 ps, moving 0.06 ps rms from symbol to symbol | locks in 515 ns; over the 85 after, within 256 ps, moving 0.09 ps rms | not finished when this was written |
+| supply, the loop at work | 1.08 mW | 0.78 mW | 1.64 mW with the line held |
+| the clock high for 30% and for 70% of the symbol | the same code, edges within 186 ps | | |
+
+![The timing generator placed and routed on SG13G2: twenty-seven rows of standard cells, 111 um square](docs/tgen_layout_sg13g2.png)
+
+The layout is 111.0 x 111.0 um, 12317 um2, with 12.9 mm of wire, no
+routing violation, clean by the PDK's design rules, and the PDK's LVS finds
+the twin's netlist in it; the circuit extracted from it has 3.0 pF of
+wiring. Its runs were still being made when this was written: the figures
+above are the cells'.
+
+**In the link** the twin stands by its edges. It is some 5700 transistors,
+and ten symbols of it are a quarter of an hour of ngspice, so `pgrin check
+DIR --twin tgen` does not put it in the link: it runs the link's model with
+the timing generator's block rewritten to have each edge of each output
+where the twin's run had it (from the layout's circuit if that was run).
+What all the edges are late by together is left out, since a receiver takes
+that up where it finds its window.
+
+With the edges of the twin's cells no bit is wrong and none is tagged, at
+any of the three corners, but the link's check does not pass as it stands:
+the timing loop rests 18% of a symbol from where the design has it at the
+typical corner and at the end of its range, 20% off, at the slow one, where
+the amplitude loop is 14% off too; at the fast corner it passes, the timing
+loop 7% off. One thing does that, and the same run with the falling edges
+moved shows it.
+
+- **Gaps between the phases.** An output's rising edge comes through its
+  gate and buffer some 70 ps later than a falling edge from the same tap
+  (an inverter more, and the slower way through the gate), so each template
+  phase ends 0.2 tick before the next begins. The block that makes an
+  expected waveform is a sum of levels, each times its phase: in a gap it
+  gives no level at all. With each phase made to end where the next begins,
+  the link passes at the three corners: the timing loop 1.0% of a symbol
+  off at the typical corner, 3.0% at the slow one and 1.7% at the fast one,
+  the amplitude within 0.2%. The outputs' gates have to be made with equal
+  edges, which they are not yet; a generator of expected waveforms that
+  takes its level when a phase rises and holds it until the next would not
+  mind the gaps, and is not built either.
+- **Uneven ticks cost the 1 to 3% that is left.** At the slow corner a
+  stage is 205 or 390 ps, a third less or a quarter more than a tick,
+  eleven of the sixteen are the longer where the loop rests, and the fine
+  stage rests a step and a half under its middle, which leaves the line
+  half a tick longer than the symbol: a template's level lasts anything
+  from 0.7 to 2.6 ticks where it should last two, and still no bit is
+  wrong. A model of the line (its stages' delays, the order they are
+  lengthened in, the gap) put through the same run gives 17.6% and 7.6%
+  where the twin's edges give 17.9% and 7.4% with the gaps in; without
+  them it is more pessimistic than the twin's edges, 5% and 8% for this
+  line, and by it eight paths a fifth to a quarter apart in place of these
+  four would leave 1.5% at most. That has not been built.
+
+The same run with edges made up says how much of each the link takes. With
+every tap put up to four tenths of a tick from its place, and each window's
+two edges those of its two taps, as a delay line with no gaps gives them,
+no bit is wrong or tagged and the timing loop rests within 2% of a symbol
+of where the design has it. With each output's edges out of place on their
+own by a tenth of a tick (31 ps), every bit is still right but the timing
+loop is 8 to 11% of a symbol off, and with a twentieth of a tick 4 to 6%.
+The windows that try the data a tick early and a tick late are the same
+windows a tick apart when they are cut from the same taps, and the loop
+balances the one against the other; gates, buffers and wires that differ
+from output to output, or from an output's rising edge to its falling one,
+undo that.
+
+What the twin showed, each found on ngspice and then put into the logic
+bench (`tests/test_tgen.py`), which now has a falling edge slower than a
+rising one, the clock's way to the line, the selects' way to the stages and
+the outputs themselves, counted:
+
+- **A window must be cut from one pulse.** The first version made a window
+  that runs past the symbol's end from a tap near the line's end and an
+  early tap of the next pulse. By the line's end the pulse is 0.6 to 0.8 ns
+  longer than at its input, so the late tap was still high when the early
+  one had fallen again, and the gate made a second pulse in every symbol.
+  Hence the three stages past the line's end, and the long window made as
+  what it leaves.
+- **A stage's paths change when the pulse has left it, not so many ticks
+  after it came.** The first version changed them on the rising edge of a
+  tap twelve or thirteen stages on. For the second half of the line that is
+  an early tap of the next pulse, three stages before the stage's own input
+  rises: time enough once the line is a symbol long, and less than the
+  selects take while it is still at its shortest. Each stage, and each of
+  the three past the end, now has its own clock, the falling edge of its
+  own output.
+- **The pulse's flip-flop must be free again long before the next clock.**
+  The second version held it reset for as long as the fifth tap was high.
+  At the slow corner the pulse is 2.2 ns at the line's input and 2.6 ns at
+  that tap, and the reset ended after the next clock's edge while the line
+  was still 65 ps short of the symbol: every other pulse was lost, and the
+  loop could not have locked. It is reset over four stages now, whatever
+  the pulse's length.
+- **Which stages are lengthened first matters to the pulse.** Its length is
+  that of the line's first five stages, and the order that lengthens the
+  line from its input makes four of those five long where the loop locks at
+  the slow corner. The order now runs from the line's end.
+
+What this is not:
+
+- **In the link, as transistors.** It is run on a bench of its own: a clock,
+  a reset, 10 fF on each output. Nothing yet takes its outputs: the
+  generators of the expected waveforms are not circuits. What the link is
+  run with is the block with the twin's edges (above), which has what the
+  twin's run measured and nothing it did not: no edge that moves from
+  symbol to symbol, no start.
+- **Even ticks, or good enough for the link at every corner.** A stage is
+  on one of two paths some 120 to 190 ps apart, so a tick is one of two
+  lengths, and the line as a whole is off by what the fine stage is from
+  its middle. The table says how far the edges are from their places, and
+  the link's run what that costs: 1 to 3% of a symbol in where the timing
+  loop rests, once the phases hand over without a gap.
+- **Moving the window.** `coarse` is the generator's value. A receiver that
+  has to find its window, or follow a transmitter whose clock is not its
+  own, has to turn the taps round; that is not built, and neither is the
+  delay ahead of this block that the timing loop works.
+- **Cheap.** A delay line of standard cells burns what its gates burn at
+  every edge. A line of cells drawn for the purpose, starved of current,
+  would take a fraction of it.
 
 ## Both directions on one line
 
@@ -1487,6 +1767,13 @@ For that link (200 Mb/s, 2 mm of interposer, 0.4 V swing):
 | both, the replica 2% and 0.02 UI off | 79.2 mV, 18.8 sigma | 2.07 pJ |
 | both, the replica 5% and 0.05 UI off | 65.5 mV, 15.4 sigma | 2.07 pJ |
 
+That is with the edge a link has unless it is told another, a tenth of the
+symbol. With the driver's own edge of 50 ps (`--t-edge 50p`, as the link the
+twins are built for is generated) the four rows are 84.7 mV and 22.5 sigma,
+89.9 mV and 19.6, 79.6 mV and 17.3, and 64.0 mV and 13.9: much the same
+margins and fewer sigma, the engine's noise at a decision being larger with
+the faster edge.
+
 So the margin is there, with sigmas to spare over the 8 that the target
 takes, and the cost is the line's standing current: 0.41 mW for each
 direction, nearly all of it standing, where one direction on an
@@ -1516,8 +1803,10 @@ box, a model, a layout (GDS) and a netlist (CDL), into `DIR/macro`.
 
 **What they are today is the macro's outside.** The circuits of a whole
 transceiver do not exist: of a lane pgrin has the serializer, the driver, the
-integrators, the comparators and the deserializer as layouts, and nothing of
-its clocks, its timing or its expected waveforms. So the macro's size is an
+integrators, the comparators, the deserializer and the timing generator as
+layouts, and nothing of its clocks, its timing loops or its expected
+waveforms (the table below says where each stands for the 200 Mb/s link). So
+the macro's size is an
 allowance (300 x 200 um for the circuits unless told otherwise, and each
 inductor as given; higher where the pins of the parallel side need it, 4.2
 um apart on one edge: a word of 32 bits has 70 of them and makes the macro
@@ -1569,6 +1858,36 @@ hear each other, and an end with nobody at the other does not hear itself
 own transmitter: those are the engine's (see "Both directions on one line"),
 for a link generated with `--bidir`, whose macro then has the one pair
 without being told.
+
+### What there is of a macro's inside: the 200 Mb/s link
+
+The first macro being filled is the one `contrib/ethercat` uses: 200 Mb/s,
+both directions on one pair of 2 mm, words of eight (`d2d`: `pgrin gen
+--name d2d --rate 200M --process sg13g2 --length 2m --word 8 --ser tree
+--des tree --bidir --t-edge 50p`). That is a twentieth of the rate the
+twins were first drawn for, and three things had to change before anything
+ran at it: the testbench's watchdog, whose delay of so many symbols wrapped
+at 32 bits and ended every run after 81 of them; the integrator, which
+integrates its own standing current (its section says what was done); and
+the driver's edge, which the link now takes from the driver. `pgrin check`
+then passes on the model, and with the driver's and the integrator's twins
+in it, one and both.
+
+| Block | Circuit | At 200 Mb/s |
+|---|---|---|
+| Serializer's tree | cells; laid out for 4 Gb/s | as cells 64 uW; works at the slow and fast corners, and at 300 Mb/s |
+| Line driver | transistors; laid out for 4 Gb/s | in the link; 0.41 mW with the line held between two ends; 40 ohm, 52 and 68 at the slow corner, 34 and 30 at the fast |
+| Difference integrators, four | transistors; slowed for this rate, no layout at it | in the link; 0.36 mW each; 0.91 of the block's gain, 1.6 mV rms of its own noise |
+| Comparators and selection | transistors; laid out for 4 Gb/s | as twins, in a lane with the driver's and the integrators': every bit and tag right over 830 ps of strobe; 0.16 mW; the selection right at the three corners |
+| Deserializer's tree | cells; laid out for 4 Gb/s | as cells 56 uW; both corners; its clock's edge anywhere in three quarters of a bit |
+| Timing generator | cells, a delay-locked loop; laid out for this rate | as cells makes the ticks at the three corners, edges within 0.6, 0.8 and 0.3 of a tick; locks from reset; 1.1 mW; with its edges in the link every bit is right, and the timing loop is off until its phases hand over without a gap |
+| Expected-waveform generators, four | none | |
+| The delay and the alignment loops | none | |
+| Replica of the end's own drive | none | the engine's bound: 2% and 0.02 UI off |
+| Clock from the 25 MHz reference | none | |
+| Bias currents, the supply at the swing, the comparators' reference | ideal sources inside the twins | |
+| What finds the comparators' trims; pads and their protection | none | |
+| The blocks placed together, and the six views from that | none | the views are the outside |
 
 ## IP projects round the generator
 
@@ -2335,12 +2654,25 @@ which `pgrin twin` puts in the `twins` directory).
   simulator.
 - A transceiver macro's inside. `pgrin macro` writes the six views of one,
   and they are its outside: an allowance for a size, assumed timing, a frame
-  for a layout, a netlist with no devices.
+  for a layout, a netlist with no devices. The first one being filled is the
+  200 Mb/s link of `contrib/ethercat`; "A link as a hard macro" lists what
+  of it is a circuit and what is not.
 - Both directions on a line beyond the engine's estimate: the replica of a
   driver's own drive and its subtraction as circuits, the Verilog-AMS model
   with both ends sending, and modules, trims and repair with it.
-- Twins of the other blocks (the generators of the expected waveforms, the
-  timing generator, the delay, the alignment loops), corners and mismatch
+- The timing generator beyond its twin. With its edges every bit of the
+  link is right, but its template phases have gaps of 70 ps between them,
+  which the link's timing loop answers by resting a fifth of a symbol from
+  its place: the outputs' gates need equal edges (or the generators of the
+  expected waveforms have to hold a level between phases). It makes the
+  ticks of a window whose place in the symbol is fixed when the IP is
+  generated: the taps are not turned round, so a receiver cannot find its
+  window with it or follow a clock that is not its own, and nothing takes
+  its outputs yet. The circuit from its layout had not been run when this
+  was written, nor the loop from its reset at the fast corner. It takes a
+  milliwatt as standard cells.
+- Twins of the other blocks (the generators of the expected waveforms,
+  the delay, the alignment loops), corners and mismatch
   for the integrator's, and supply pins on the blocks. The integrator's
   layout has been run at the typical corner only, and its wiring leaves it
   less gain than the block has: the timing loop moves further about its

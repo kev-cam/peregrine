@@ -282,8 +282,30 @@ def cmd_check(args):
     from .check import check, format_result
     from .check import load
     from .twin import twin_paths, IN_THE_LINK, ON_A_BENCH
-    twins, late = {}, 0.0
+    twins, late, ticks = {}, 0.0, None
     for t in args.twin or []:
+        if t == "tgen":
+            # Not the twin itself, which is thousands of transistors: the block with its edges
+            # where a run of the twin had them.
+            import json
+            from .twin import tgen_sg13g2
+            name, _, design = load(args.dir)
+            path, subckt = twin_paths(args.dir, name, t, design.spec.process)
+            if not os.path.isfile(os.path.splitext(path)[0] + ".json"):
+                print("pgrin: no twin of %r in %s: run `pgrin twin %s %s` first" % (t, args.dir, args.dir, t),
+                      file=sys.stderr)
+                return 2
+            with open(os.path.splitext(path)[0] + ".json") as f:
+                ticks, what = tgen_sg13g2.record_edges(json.load(f))
+            if ticks is None:
+                print("pgrin: %s" % what, file=sys.stderr)
+                return 2
+            tick = design.tick
+            print("the timing generator's edges as its twin's are (%s): from %s before their places to %s after"
+                  % ("the circuit from its layout" if what == "layout" else "its cells",
+                     eng(-min(min(e) for e in ticks.values()) * tick, "s"),
+                     eng(max(max(e) for e in ticks.values()) * tick, "s")))
+            continue
         if t in ON_A_BENCH:
             print("pgrin: the %s, run on %s own bench by `pgrin twin %s %s`: "
                   "the link check does not take it; --twin takes %s" % (
@@ -321,7 +343,8 @@ def cmd_check(args):
                 twins=twins, keep=args.keep,
                 xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
                 drift=parse_si(args.drift, "s") if args.drift else 0.0,
-                noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern, late=late)
+                noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern, late=late,
+                ticks=ticks)
     print(format_result(res))
     return 0 if res["ok"] else 1
 
@@ -415,29 +438,32 @@ def main(argv=None):
     p.add_argument("--twin", action="append", metavar="BLOCK",
                    help="simulate a block as its twin: a short name (dint, drv) for the twin "
                         "`pgrin twin` wrote, or MODULE=FILE:SUBCKT for any SPICE subckt (may repeat).  "
-                        "With the driver's twin the receiver's clock is moved by the delay measured for it")
+                        "With the driver's twin the receiver's clock is moved by the delay measured for it.  "
+                        "tgen: the timing generator's block with each edge of its outputs where a run of its "
+                        "twin had it (the twin itself is not put in the link)")
     p.add_argument("--keep", action="store_true", help="keep the run directory")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("twin", help="build the transistor twin of a block of a generated IP")
     p.add_argument("dir", help="directory written by `pgrin gen --process ...`")
-    p.add_argument("block", choices=["dint", "drv", "cmp", "tree", "dtree", "pat"],
+    p.add_argument("block", choices=["dint", "drv", "cmp", "tree", "dtree", "pat", "tgen"],
                    help="the block: dint = difference integrator, drv = line driver, cmp = the comparators of a "
                         "lane and the selection among them; and, as the process's standard cells: "
                         "tree = the serializer's multiplexer tree (--ser tree), dtree = the deserializer's "
                         "tree (--des tree), pat = the pattern generator with the serializer's tree it "
-                        "sends through (--pattern, --ser tree)")
+                        "sends through (--pattern, --ser tree), tgen = the timing generator, as a "
+                        "delay-locked loop that makes a symbol's sixteen ticks")
     p.add_argument("--pdk-root", help="where the PDK is (default: $PDK_ROOT)")
     p.add_argument("--layout", action="store_true",
                    help="lay it out, extract the circuit from the layout (layopt: set PGRIN_LAYOPT to the "
                         "directory that holds the package) and run that as well; KLayout, if it is there, writes "
-                        "the GDS and runs the PDK's design rules.  tree, dtree and pat are placed and routed by "
+                        "the GDS and runs the PDK's design rules.  tree, dtree, pat and tgen are placed and routed by "
                         "OpenROAD; drv, cmp and dint are drawn as cells of their own in the standard cells' rows, "
                         "placed by pgrin and wired by OpenROAD; drv and dint are sized again on their layouts, "
                         "dint for the comparators it drives (build cmp first, and again after: a lane is then "
                         "run with the integrators' layout too)")
     p.add_argument("--no-run", action="store_true",
-                   help="for tree, dtree, pat and cmp: write the twin, and its layout with --layout, and run "
+                   help="for tree, dtree, pat, tgen and cmp: write the twin, and its layout with --layout, and run "
                         "nothing; `pgrin twin DIR BLOCK` then makes the runs, here or where the directory is "
                         "copied to ($PGRIN_JOBS of them at once)")
     p.set_defaults(func=cmd_twin)

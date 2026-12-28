@@ -24,8 +24,9 @@ and NAME.json, which says what is in them and what is not.
 
 What they are today is the macro's outside.  The circuits of a whole
 transceiver do not exist yet (pgrin has a lane's serializer, driver,
-integrators, comparators and deserializer as layouts, and nothing of its
-clocks, its timing or its expected waveforms), so the size is an allowance,
+integrators, comparators, deserializer and timing generator as layouts, and
+nothing of its clocks, its timing loops or its expected waveforms), so the
+size is an allowance,
 the Liberty timing is an assumption and not a characterisation, the GDS has
 no circuit in it and the CDL no devices.  NAME.json says so, and so does
 each file in its head.  They are enough to floorplan a chip round the macro
@@ -67,8 +68,8 @@ BOUNDARY = (189, 4)
 # room for the macro's own clock wiring.
 ASSUMED = dict(setup=1.0, hold=0.5, clk_to_q=(0.5, 2.0), cap_in=0.010, cap_clk=0.020, max_load=0.20)
 
-MISSING = ("the clock multiplier from the reference to the bit clock and its ticks",
-           "the timing generator and the alignment loops",
+MISSING = ("the clock multiplier from the reference to the bit clock",
+           "the delay and the alignment loops, and what turns the timing generator's window to where the data is",
            "the generators of the expected waveforms",
            "the references and the bias",
            "what calibrates the comparators",

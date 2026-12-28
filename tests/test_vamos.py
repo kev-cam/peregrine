@@ -99,6 +99,81 @@ class TestLinkOnVamos(unittest.TestCase):
 
 
 @unittest.skipUnless(find_vamos(), "vamos not found")
+class TestTicksOutOfPlaceOnVamos(unittest.TestCase):
+    """The link with its timing generator's edges where a twin of it might
+    have them: the 200 Mb/s link the twin is made for."""
+
+    @classmethod
+    def setUpClass(cls):
+        from peregrine.twin import tgen_sg13g2
+        cls.tgen = tgen_sg13g2
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        cls.ip = os.path.join(cls.tmp, "hobby")
+        cls.design = engine.design_link(LinkSpec(name="hobby", process="sg13g2", rate=200e6, length=2e-3, word=8))
+        write_all(cls.design, cls.ip)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_check(self, **kw):
+        res = check(self.ip, **kw)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        return res
+
+    def timing(self, res):
+        """How far the timing loop rests from where the design has it, as a part of the symbol."""
+        return (res["vph"] - res["vph_expected"]) * self.design.blocks["vcdl"]["k_d"] / self.design.ui
+
+    def test_with_every_edge_in_its_place_it_is_the_link_without(self):
+        plain = self.run_check()
+        self.assertTrue(plain["ok"], format_result(plain))
+        same = self.run_check(ticks={n: (0.0, 0.0) for n in self.tgen.outputs(self.design.spec)})
+        self.assertTrue(same["ok"], format_result(same))
+        self.assertEqual((same["errors"], same["bits"]), (0, plain["bits"]))
+        k_d = self.design.blocks["vcdl"]["k_d"]
+        self.assertLess(abs(same["vph"] - plain["vph"]) * k_d, 0.002 * self.design.ui)
+
+    def test_all_late_together_is_taken_up_by_the_timing_loop(self):
+        # a quarter of a tick, 78 ps: the delay control moves by that much
+        late = self.run_check(ticks={n: (0.25, 0.25) for n in self.tgen.outputs(self.design.spec)})
+        self.assertEqual(late["errors"], 0, format_result(late))
+        k_d = self.design.blocks["vcdl"]["k_d"]
+        self.assertAlmostEqual((late["vph_expected"] - late["vph"]) * k_d, 0.25 * self.design.tick,
+                               delta=0.1 * self.design.tick)
+
+    def test_taps_out_of_place_by_four_tenths_of_a_tick(self):
+        # What a delay line of uneven stages gives: each tap out of its place, and every window's
+        # two edges those of two taps.  The windows that try the data early and late are then the
+        # same windows a tick apart, and the timing loop hardly moves.
+        import random
+        for seed in (1, 2):
+            rnd = random.Random(seed)
+            tap = [0.4 * rnd.uniform(-1.0, 1.0) for _ in range(16)]
+            res = self.run_check(ticks={n: (tap[a % 16], tap[b % 16]) for n, a, b in self.tgen.windows(self.design.spec)})
+            self.assertTrue(res["ok"], format_result(res))
+            self.assertEqual((res["errors"], res["dubious"]), (0, 0))
+            self.assertLess(abs(self.timing(res)), 0.03)
+
+    def test_edges_out_of_place_output_by_output_move_the_timing(self):
+        # Not what a delay line gives, and what its layout has to keep small: each output's edges
+        # out of place on their own, by a tenth of a tick.  The bits are still right, and the
+        # timing loop rests a tenth of a symbol from where it should.
+        import random
+        rnd = random.Random(1)
+        res = self.run_check(ticks={n: (0.1 * rnd.uniform(-1.0, 1.0), 0.1 * rnd.uniform(-1.0, 1.0))
+                                    for n in self.tgen.outputs(self.design.spec)})
+        self.assertEqual(res["errors"], 0, format_result(res))
+        self.assertGreater(abs(self.timing(res)), 0.05)
+
+    def test_a_module_is_not_asked(self):
+        ip = os.path.join(self.tmp, "many")
+        write_all(engine.design_link(LinkSpec(name="many", lanes=4)), ip)
+        with self.assertRaises(ValueError):
+            check(ip, ticks={n: (0.0, 0.0) for n in self.tgen.outputs(self.design.spec)})
+
+
+@unittest.skipUnless(find_vamos(), "vamos not found")
 class TestOtherLinksOnVamos(unittest.TestCase):
     def check_spec(self, **kw):
         tmp = tempfile.mkdtemp(prefix="pgrin-test-")
