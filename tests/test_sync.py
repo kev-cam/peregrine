@@ -1,0 +1,406 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
+"""The alignment loops' twin: holds and two switched-capacitor integrators
+(twin/sync_sg13g2.py).  What it is made of, how its runs are read and what
+the link check does with it need no simulator; the runs on ngspice
+(PDK_ROOT, ngspice, openvaf-r) are some minutes.
+"""
+
+import os
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from peregrine import check as check_mod
+from peregrine import engine
+from peregrine import twin
+from peregrine.emit import write_all
+from peregrine.pdk import sg13g2
+from peregrine.spec import LinkSpec
+from peregrine.twin import ngspice, sync_sg13g2 as sync
+
+HAVE_PDK = bool(os.environ.get("PDK_ROOT")) and os.path.isdir(
+    os.path.join(os.environ.get("PDK_ROOT", ""), sg13g2.PDK, "libs.tech"))
+SIZE = dict(c_p=180e-15, c_g=90e-15, v_p=0.2, v_g=0.21)
+
+
+def link(rate=200e6, **kw):
+    return engine.design_link(LinkSpec(name="tk", process="sg13g2", rate=rate, **kw))
+
+
+class TestNetlist(unittest.TestCase):
+    def setUp(self):
+        self.lines = sync.netlist("tk_sync_sg13g2", SIZE, dialect="ngspice").splitlines()
+        self.c = sync.circuit(SIZE)
+
+    def line(self, start):
+        got = [l for l in self.lines if l.startswith(start + " ")]
+        self.assertEqual(len(got), 1, start)
+        return got[0].split()
+
+    def test_its_ports_are_the_block_s_and_the_symbols_strobe(self):
+        self.assertEqual(sync.PORTS, ("m1", "m0", "s1p", "s1m", "s0p", "s0m", "init", "smp", "vph", "vgn"))
+        self.assertIn(".subckt tk_sync_sg13g2 " + " ".join(sync.PORTS), self.lines)
+        names = [m[0] for m in self.c.mos]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_a_hold_is_a_capacitor_and_one_switch_on_its_strobe(self):
+        for h in sync.HOLDS:
+            self.assertEqual(self.line("xsh" + h)[1:5], ["m" + h[0], "s" + h, "h" + h, "0"])
+            self.assertEqual(self.line("ch" + h), ["ch" + h, "h" + h, "0", "%.6g" % sync.C_HOLD])
+            # and is emptied at the start
+            self.assertEqual(self.line("xsi" + h)[1:4], ["h" + h, "rst", "0"])
+
+    def test_a_loop_s_two_capacitors_and_what_they_are_between(self):
+        # the timing: the falling edges' holds less the rising ones'; the gain: the dither's lower
+        # half's less its upper's.  Each hold is the first of one follower and the second of another,
+        # or of two of a kind
+        self.assertEqual(sync.PAIRS["p"], (("pa", "0p", "1p"), ("pb", "0m", "1m")))
+        self.assertEqual(sync.PAIRS["g"], (("ga", "1m", "1p"), ("gb", "0m", "0p")))
+        for loop, key in (("p", "c_p"), ("g", "c_g")):
+            for name, first, second in sync.PAIRS[loop]:
+                self.assertEqual(self.line("xm1" + name)[1:4], ["h" + first, "mf", "g" + name])
+                self.assertEqual(self.line("xm2" + name)[1:4], ["h" + second, "ms", "g" + name])
+                # one follower for both, its well on its own source
+                self.assertEqual(self.line("xff" + name)[1:5], ["0", "g" + name, "a" + name, "a" + name])
+                # and each hold on a gate that goes nowhere while the follower is on the other
+                self.assertEqual(self.line("xn1" + name)[1:4], ["h" + first, "ms", "j1" + name])
+                self.assertEqual(self.line("xn2" + name)[1:4], ["h" + second, "mf", "j2" + name])
+                for k in "12":
+                    self.assertEqual(self.line("xj%s%s" % (k, name))[1:5], ["vdd", "j%s%s" % (k, name), "vdd", "vdd"])
+                self.assertEqual(self.line("ci" + name), ["ci" + name, "a" + name, "x" + loop, "%.6g" % SIZE[key]])
+
+    def test_a_hold_is_on_as_many_gates_one_half_of_a_round_as_the_other(self):
+        for h in sync.HOLDS:
+            on = {"mf": 0, "ms": 0}
+            for name, kind, d, g, src, b, w, l, ng in self.c.mos:
+                if d == "h" + h and g in on:
+                    on[g] += 1
+                    self.assertEqual((w, l), sync.SWITCH_G[:2])
+            self.assertEqual(on, {"mf": 2, "ms": 2}, h)
+
+    def test_an_integrator_s_capacitor_goes_either_way_round(self):
+        for loop in "pg":
+            x, o, u, w = "x" + loop, "o" + loop, "u" + loop, "w" + loop
+            self.assertEqual(self.line("cf" + loop), ["cf" + loop, u, w, "%.6g" % sync.C_INT[loop]])
+            self.assertEqual(self.line("xia" + loop)[1:4], [x, "fa", u])
+            self.assertEqual(self.line("xic" + loop)[1:4], [w, "fa", o])
+            self.assertEqual(self.line("xib" + loop)[1:4], [x, "fb", w])
+            self.assertEqual(self.line("xid" + loop)[1:4], [u, "fb", o])
+            # nothing else switches on the integrator's input: the amplifier's gate, the two
+            # capacitor switches and the input capacitors
+            on_x = [l.split()[0] for l in self.lines if " %s " % x in l + " "]
+            self.assertEqual(sorted(on_x), sorted(["xa1" + loop, "xia" + loop, "xib" + loop]
+                                                  + ["ci" + n for n, _, _ in sync.PAIRS[loop]]))
+            # the amplifier: the pair into two sinks, then cascodes to a mirror, the input on the
+            # mirror's own side and the reference on the other; and a second stage
+            self.assertEqual(self.line("xa1" + loop)[1:4], ["n" + loop, x, "t" + loop])
+            self.assertEqual(self.line("xa2" + loop)[1:4], ["r" + loop, "vx" + loop, "t" + loop])
+            self.assertEqual(self.line("xa3" + loop)[1:4], ["n" + loop, "nb", "0"])
+            self.assertEqual(self.line("xa4" + loop)[1:4], ["r" + loop, "nb", "0"])
+            self.assertEqual(self.line("xa7" + loop)[1:4], ["d" + loop, "nc", "n" + loop])
+            self.assertEqual(self.line("xa8" + loop)[1:4], ["e" + loop, "nc", "r" + loop])
+            self.assertEqual(self.line("xa9" + loop)[1:4], ["d" + loop, "d" + loop, "vdd"])
+            self.assertEqual(self.line("xa0" + loop)[1:4], ["e" + loop, "d" + loop, "vdd"])
+            self.assertEqual(self.line("xa5" + loop)[1:4], [o, "e" + loop, "0"])
+            # the output goes to the control through a switch and a follower
+            self.assertEqual(self.line("xxo" + loop)[1:4], [o, "sh", "k" + loop])
+            self.assertEqual(self.line("xof" + loop)[1:5], ["0", "k" + loop, sync.PORT[loop], sync.PORT[loop]])
+
+    def test_the_two_lines_of_a_pair_are_made_alike(self):
+        # each rises only when the other has been low for two gates' time: the same gap both ways
+        # and both from the edge of an inverter that drives that one gate and is driven by one that
+        # drives two inverters
+        self.assertEqual(self.line("xtap")[1:3], ["tb0", "t"])
+        self.assertEqual(self.line("xtcp")[1:3], ["tt0", "tb0"])
+        self.assertEqual(self.line("xtep")[1:3], ["tt", "tb0"])
+        self.assertEqual(self.line("xtfp")[1:3], ["tb", "tt0"])
+        self.assertEqual(self.line("xtgp")[1:3], ["tz", "tt0"])
+        for sig, out, other in (("tt", "mf", "ms"), ("tb", "ms", "mf")):
+            self.assertEqual(self.line("x%sd0p" % out)[1:3], [out + "_0", other])
+            self.assertEqual(self.line("x%sd1p" % out)[1:3], [out + "_1", out + "_0"])
+            self.assertEqual({self.line("x%sana" % out)[2], self.line("x%sanb" % out)[2]}, {sig, out + "_1"})
+            # slow edges: a capacitor on the line, and the other line's gate looks for it well down
+            self.assertEqual(self.line("c" + out), ["c" + out, out, "0", "%.6g" % sync.C_SLOW])
+            self.assertIn("w=%.6g" % (4 * sync.GATE_N[0]), self.line("x%sd0n" % out))
+            self.assertIn("w=%.6g" % sync.SWITCH[0], self.line("x%sd0p" % out))
+
+    def test_the_ring_and_the_wait(self):
+        # four flip-flops on the strobe, the last one's inverse back to the first: eight states
+        self.assertEqual(sync.STATES, 8)
+        # the flip-flops' clock is the strobe's inverse: the ring steps when the strobe falls, by
+        # when a hold is off its matcher
+        self.assertEqual(self.line("xkcp")[1:3], ["c", "smp"])
+        self.assertEqual(self.line("xkdp")[1:3], ["cb", "c"])
+        # (a clock that every flip-flop hangs on: inverters of four times the logic's)
+        self.assertIn("w=%.6g" % (sync.GATE_P[0] * sync.CLOCK), self.line("xkcp"))
+        # which way round a round is: one flip-flop turns over as a round begins (the ring's last
+        # falls), the capacitors' switches follow it, and a second takes it half a round later (the
+        # ring's last rises) for the followers
+        self.assertEqual(self.line("xfkt1n")[1], "kb")
+        self.assertEqual(self.line("xfkt1n")[2], "qd")       # (its first gate is open while its clock, the last's inverse, is low)
+        self.assertEqual(self.line("xftt1n")[1], "k")
+        self.assertEqual(self.line("xftt1n")[2], "qdb")
+        for name, d in (("a", "qdb"), ("b", "qa"), ("c", "qb"), ("d", "qc")):
+            self.assertEqual(self.line("xf%st1n" % name)[1], d)
+        # the counter of rounds stops itself: its first stage's clock is the ring's last and not `go`
+        self.assertEqual({self.line("xwkna")[2], self.line("xwknb")[2]}, {"qdb", "go"})
+        self.assertEqual(2 ** (sync.WAIT - 1) * sync.STATES, 256)
+        self.assertEqual(len(self.c.mos), 415)
+
+    def test_when_the_outputs_are_taken(self):
+        # the ring's second high and its fourth low: the third and fourth states of a round, in
+        # the rounds in which the capacitors are the second way round, and all through the wait
+        self.assertEqual(self.line("xohp")[1:3], ["qbb", "qb"])
+        self.assertEqual({self.line("xobna")[2], self.line("xobnb")[2]}, {"qbb", "qd"})
+        self.assertEqual({self.line("xocna")[2], self.line("xocnb")[2]}, {"sh_x", "k"})
+        self.assertEqual({self.line("xodna")[2], self.line("xodnb")[2]}, {"sh_y", "go"})
+        for loop in "pg":
+            self.assertIn("w=%.6g" % sync.SWITCH[0], self.line("xxo" + loop))
+            self.assertEqual(self.line("co" + loop), ["co" + loop, "k" + loop, "0", "%.6g" % sync.C_OUT])
+
+    def test_each_loop_s_reference_is_a_divider_of_its_own(self):
+        for loop in "pg":
+            top, bottom = float(self.line("rrt" + loop)[3]), float(self.line("rrb" + loop)[3])
+            self.assertAlmostEqual(1.2 * bottom / (top + bottom), SIZE["v_" + loop], places=6)
+            self.assertEqual(self.line("rrb" + loop)[1:3], ["vx" + loop, "0"])
+            self.assertEqual(self.line("crf" + loop)[1:3], ["vx" + loop, "0"])
+
+    @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
+    def test_for_the_link_it_carries_its_own_cards(self):
+        text = sync.netlist("tk_sync_sg13g2", SIZE)
+        cards = set(re.findall(r"^\.model (\S+) psp103va$", text, re.M))
+        self.assertTrue(cards and all(c.startswith("sy_sg13_lv_") for c in cards), cards)
+        self.assertEqual(set(re.findall(r"^x\S+ \S+ \S+ \S+ \S+ (\S+) w=", text, re.M)), cards)
+
+
+class TestInTheLink(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pgrin-sync-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        write_all(link(), self.tmp)
+        with open(os.path.join(self.tmp, "vams", "tk_rx.vams")) as f:
+            self.rx = f.read()
+        with open(os.path.join(self.tmp, "vamos", "shells.v")) as f:
+            self.shells = f.read()
+
+    def test_the_receiver_gives_it_the_symbols_strobe(self):
+        rx, shells = sync.in_the_link(self.rx, self.shells, "tk")
+        inst = re.search(r"^  tk_sync u_sync \((.*?)\);\n", rx, re.M | re.S).group(1)
+        conn = dict(re.findall(r"\.(\w+)\(([^()]*)\)", inst))
+        self.assertEqual(sorted(conn), sorted(sync.PORTS))
+        self.assertEqual(conn["smp"], "smp")
+        # and nothing else of the receiver is changed
+        self.assertEqual(rx.replace(".init(init), .smp(smp),", ".init(init),"), self.rx)
+        shell = re.search(r"^module tk_sync \((.*?)\);\n(.*?)^endmodule\n", shells, re.M | re.S)
+        self.assertEqual(shell.group(1).split(", "), list(sync.PORTS))
+        self.assertEqual(re.findall(r"^  output (\w+);$", shell.group(2), re.M), ["vph", "vgn"])
+        self.assertIn("  input smp;\n", shell.group(2))
+        self.assertEqual(shells.count("module "), self.shells.count("module "))
+        with self.assertRaisesRegex(ValueError, "no alignment block"):
+            sync.in_the_link(self.rx.replace("u_sync", "u_other"), self.shells, "tk")
+
+    def test_a_subckt_that_has_the_strobe_among_its_ports(self):
+        path = os.path.join(self.tmp, "x.sp")
+        with open(path, "w") as f:
+            f.write(sync.netlist("tk_sync_sg13g2", SIZE, dialect="ngspice")
+                    + "\n.subckt plain m1 m0 s1p s1m s0p s0m init vph vgn\n.ends\n")
+        self.assertTrue(sync.wants_strobe(path, "tk_sync_sg13g2"))
+        self.assertFalse(sync.wants_strobe(path, "plain"))
+        self.assertFalse(sync.wants_strobe(path, "absent"))
+
+    def test_the_link_check_takes_it(self):
+        self.assertIn("sync", twin.IN_THE_LINK)
+        self.assertIs(twin.generator("sync", "sg13g2"), sync)
+
+
+class TestReadingTheRuns(unittest.TestCase):
+    def three(self, slope):
+        """slope(dp, dg) -> the two controls' volts a symbol."""
+        d = link()
+        sy = d.blocks["sync"]
+        step = (1.0 / d.spec.rate) / sy["c_loop"]
+
+        def simulate(design, twins_dir, sub, size, corner="typical", dp=0.0, dg=0.0, symbols=sync.SYMBOLS, pdk_root=None,
+                     keep=None):
+            return dict(corner=corner, dp=dp, dg=dg, start=(0.59, 0.6), slope=slope(dp, dg), ripple=(1e-4, 2e-4),
+                        model=(sy["gp"] * step * 2 * dp, -sy["gg"] * step * 2 * dg), supply=2e-4, power=2.4e-4)
+
+        with mock.patch.object(sync, "simulate", simulate):
+            return sync._three(d, "/nowhere", "x", SIZE, "typical", None), (sy["gp"] * step, sy["gg"] * step)
+
+    def test_loops_as_the_block_s(self):
+        r, (kp, kg) = self.three(lambda dp, dg: (0.0, 0.0))
+        self.assertEqual(r["offset"], (float("inf"), float("inf")))       # a twin that does not move at all
+        d = link()
+        sy = d.blocks["sync"]
+        step = (1.0 / d.spec.rate) / sy["c_loop"]
+        r, _ = self.three(lambda dp, dg: (sy["gp"] * step * 2 * dp, -sy["gg"] * step * 2 * dg))
+        self.assertAlmostEqual(r["rate"][0], 1.0)
+        self.assertAlmostEqual(r["rate"][1], 1.0)
+        self.assertEqual(r["offset"], (0.0, 0.0))
+        self.assertEqual(r["cross"], (0.0, 0.0))
+        self.assertTrue(sync._good(r))
+
+    def test_a_loop_at_half_the_rate_and_one_that_moves_with_nothing_to_find(self):
+        d = link()
+        sy = d.blocks["sync"]
+        step = (1.0 / d.spec.rate) / sy["c_loop"]
+        # the timing at half the block's rate; the gain's control moving as for 0.3 mV of error
+        r, _ = self.three(lambda dp, dg: (0.5 * sy["gp"] * step * 2 * dp, -sy["gg"] * step * (2 * dg + 0.3e-3)))
+        self.assertAlmostEqual(r["rate"][0], 0.5)
+        self.assertAlmostEqual(r["rate"][1], 1.0)
+        self.assertAlmostEqual(r["offset"][0], 0.0)
+        self.assertAlmostEqual(r["offset"][1], -0.3e-3, delta=1e-9)
+        # a slow loop comes in later and is not failed for it; one that moves by itself as for more
+        # than half a millivolt is, and so is one that goes the wrong way or twice as fast
+        self.assertTrue(sync._good(r))
+        r, _ = self.three(lambda dp, dg: (0.9 * sy["gp"] * step * 2 * dp, -sy["gg"] * step * (2 * dg + 0.7e-3)))
+        self.assertFalse(sync._good(r))
+        r, _ = self.three(lambda dp, dg: (-0.5 * sy["gp"] * step * 2 * dp, -sy["gg"] * step * 2 * dg))
+        self.assertFalse(sync._good(r))
+        r, _ = self.three(lambda dp, dg: (2.0 * sy["gp"] * step * 2 * dp, -sy["gg"] * step * 2 * dg))
+        self.assertFalse(sync._good(r))
+
+    def test_what_one_loop_s_difference_does_to_the_other(self):
+        d = link()
+        sy = d.blocks["sync"]
+        step = (1.0 / d.spec.rate) / sy["c_loop"]
+        r, _ = self.three(lambda dp, dg: (sy["gp"] * step * 2 * (dp + 0.1 * dg), -sy["gg"] * step * 2 * dg))
+        self.assertAlmostEqual(r["cross"][0], 0.1)
+        self.assertAlmostEqual(r["cross"][1], 0.0)
+
+    def test_what_a_record_says(self):
+        d = link()
+        r = dict(corner="typical", start=(0.595, 0.596), rate=(1.01, 0.98), offset=(4e-5, -6e-5), cross=(0.0, 0.0),
+                 ripple=(2e-4, 3e-4), supply=2.3e-4, power=2.76e-4)
+        rec = dict(subckt="tk_sync_sg13g2", size=dict(SIZE, c_hold=sync.C_HOLD, c_int=[150e-15, 250e-15], transistors=415,
+                                                       states=8, wait=256),
+                   measured=dict(rate=200e6, at_rate=r, corners=dict(slow=dict(r, corner="slow")),
+                                 reach=((0.47, 0.72), (0.48, 0.71))))
+        text = sync.summary(rec, d)
+        self.assertIn("holds             four of 60 fF", text)
+        self.assertIn("415 transistors; the loops are let go 256 symbols after the start", text)
+        self.assertIn("integrators       two: 150 fF and 250 fF, with input capacitors of 180 fF (timing) and 90 fF (gain)", text)
+        self.assertIn("the loops move at 1.01 and 0.98 of the block's rates", text)
+        self.assertIn("as for 40 uV and -60 uV of the block's error", text)
+        self.assertIn("slow corner       ss transistors, 1.08 V, 125 C: ", text)
+        self.assertIn("the controls      can go from 470 mV to 720 mV (timing) and from 480 mV to 710 mV (gain)", text)
+
+
+class TestSizing(unittest.TestCase):
+    def size(self, rate_of):
+        """rate_of(size) -> the two loops' rates over the block's."""
+        d = link()
+        sy = d.blocks["sync"]
+        tried = []
+
+        def simulate(design, twins_dir, sub, size, corner="typical", dp=0.0, dg=0.0, symbols=sync.SYMBOLS, pdk_root=None,
+                     keep=None):
+            # each control starts a follower's 0.4 V above its reference
+            return dict(start=(size["v_p"] + 0.4, size["v_g"] + 0.41))
+
+        def three(design, twins_dir, sub, size, corner, pdk_root):
+            tried.append(dict(size))
+            return dict(corner=corner, rate=rate_of(size), offset=(0.0, 0.0), cross=(0.0, 0.0), ripple=(0.0, 0.0),
+                        start=(0.6, 0.6), supply=2e-4, power=2.4e-4)
+
+        with mock.patch.object(sync, "simulate", simulate), mock.patch.object(sync, "_three", three):
+            size, m = sync.size_twin(d, "/nowhere", "x", log=lambda *a: None)
+        return size, m, tried, (sy["vph0"], sy["vgn0"])
+
+    def test_each_reference_puts_its_control_where_the_design_s_loop_rests(self):
+        size, m, tried, want = self.size(lambda z: (1.0, 1.0))
+        self.assertAlmostEqual(size["v_p"] + 0.4, want[0], places=6)
+        self.assertAlmostEqual(size["v_g"] + 0.41, want[1], places=6)
+        self.assertEqual(len(tried), 1)
+
+    def test_capacitors_for_the_block_s_rates(self):
+        # a loop's rate goes as its input capacitor: a second run confirms the size
+        size, m, tried, _ = self.size(lambda z: (0.8 * z["c_p"] / sync.C_IN["p"], 1.25 * z["c_g"] / sync.C_IN["g"]))
+        self.assertAlmostEqual(size["c_p"], sync.C_IN["p"] / 0.8)
+        self.assertAlmostEqual(size["c_g"], sync.C_IN["g"] / 1.25)
+        self.assertEqual(len(tried), 2)
+        # what comes back is the size that was run last, and that run
+        self.assertEqual(tried[-1], size)
+        self.assertAlmostEqual(m["rate"][0], 1.0)
+
+    def test_a_loop_too_slow_for_any_capacitor_is_left_at_the_most(self):
+        size, m, tried, _ = self.size(lambda z: (0.3 * z["c_p"] / sync.C_IN["p"], 1.0))
+        self.assertAlmostEqual(size["c_p"], sync.C_MOST)
+        self.assertEqual(tried[-1], size)
+        self.assertAlmostEqual(m["rate"][0], 0.3 * sync.C_MOST / sync.C_IN["p"])
+
+    def test_a_loop_that_goes_the_wrong_way(self):
+        with self.assertRaisesRegex(ValueError, "the wrong way"):
+            self.size(lambda z: (-0.5, 1.0))
+
+
+@unittest.skipUnless(HAVE_PDK and ngspice.available(), "needs PDK_ROOT, ngspice and openvaf-r")
+class TestSyncOnNgspice(unittest.TestCase):
+    """The twin of a 200 Mb/s link's alignment loops, sized and run at the three corners: a quarter of an hour."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-sync-")
+        cls.d = link()
+        write_all(cls.d, cls.tmp)
+        cls.log = []
+        cls.rec = twin.build(cls.tmp, "sync", log=cls.log.append)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def test_its_loops_are_the_block_s(self):
+        m = self.rec["measured"]
+        self.assertTrue(m["ok"], self.log)
+        a = m["at_rate"]
+        sy = self.d.blocks["sync"]
+        self.assertAlmostEqual(a["start"][0], sy["vph0"], delta=0.01)
+        self.assertAlmostEqual(a["start"][1], sy["vgn0"], delta=0.01)
+        for r in [a] + list(m["corners"].values()):
+            for k in (0, 1):
+                # (this link's block is quicker than the twin's capacitors are let make it)
+                self.assertGreater(r["rate"][k], sync.RATE[0])
+                self.assertLess(r["rate"][k], sync.RATE[1])
+                self.assertLess(abs(r["offset"][k]), sync.OFFSET)
+                self.assertLess(abs(r["cross"][k]), 0.2)
+            self.assertLess(r["power"], 0.5e-3)
+
+    def test_what_is_written(self):
+        with open(os.path.join(self.tmp, "twins", "tk_sync_sg13g2.sp")) as f:
+            text = f.read()
+        self.assertIn(".subckt tk_sync_sg13g2 " + " ".join(sync.PORTS), text)
+        self.assertTrue(sync.wants_strobe(os.path.join(self.tmp, "twins", "tk_sync_sg13g2.sp"), "tk_sync_sg13g2"))
+        self.assertIn("the loops are let go 256 symbols", sync.summary(self.rec, self.d))
+
+
+@unittest.skipUnless(HAVE_PDK and ngspice.available() and check_mod.find_vamos(), "needs PDK_ROOT, ngspice, openvaf-r and vamos")
+class TestSyncInTheLink(unittest.TestCase):
+    """The link with the twin in the alignment block's place, on vamos: the twin's own runs and
+    then some minutes of the link."""
+
+    def test_the_link_passes_with_it(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-sync-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ip = os.path.join(tmp, "tk")
+        d = link(length=2e-3, word=8)
+        write_all(d, ip)
+        twin.build(ip, "sync", log=lambda *a: None)
+        res = check_mod.check(ip, twins={"tk_sync": twin.twin_paths(ip, "tk", "sync", "sg13g2")}, timeout=3600.0)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertTrue(res["ok"], check_mod.format_result(res))
+        self.assertEqual((res["errors"], res["dubious"]), (0, 0))
+        self.assertLess(abs(res["vph"] - res["vph_expected"]) * d.blocks["vcdl"]["k_d"] / d.ui, 0.03)
+        self.assertAlmostEqual(res["vgn"] / res["vgn_expected"], 1.0, delta=0.03)
+
+
+if __name__ == "__main__":
+    unittest.main()

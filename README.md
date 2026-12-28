@@ -450,19 +450,20 @@ block's parameters, measured beside the block on the same inputs, and written
 to `DIR/twins/` with a record of what was measured. `pgrin check DIR --twin
 BLOCK` then runs the link with it.
 
-Nine exist so far. Five are transistors: the difference integrator, the
-line driver, the expected-waveform generators and the delay ahead of the
-timing generator, which the link check takes in their blocks' places, and
-the comparators with the selection among them, which are clocked where the
-blocks are not and run on benches of their own, one of them a lane's whole
-decision path. Four are the
+Ten exist so far. Six are transistors: the difference integrator, the
+line driver, the expected-waveform generators, the delay ahead of the
+timing generator and the alignment loops, which the link check takes in
+their blocks' places, and the comparators with the selection among them,
+which are clocked where the blocks are not and run on benches of their
+own, one of them a lane's whole decision path. Four are the
 process's standard cells, each on a bench of its own: the serializer's
 multiplexer tree, the deserializer's tree, the pattern generator and the
-timing generator, which is a delay-locked loop. All but the generators
-and the delay have a layout (`pgrin twin DIR BLOCK --layout`), and what is
-said of them below is measured on the circuit extracted from it, at 4 Gb/s
-unless it says otherwise; the timing generator's, the generators' and the
-delay's are at 200 Mb/s.
+timing generator, which is a delay-locked loop. All but the generators,
+the delay and the alignment loops have a layout (`pgrin twin DIR BLOCK
+--layout`), and what is said of them below is measured on the circuit
+extracted from it, at 4 Gb/s unless it says otherwise; the timing
+generator's, the generators', the delay's and the alignment loops' are at
+200 Mb/s.
 
 ### Layouts of the transistor twins
 
@@ -2029,6 +2030,174 @@ What this is not:
   check. What finds the window, turning the timing generator's taps or the
   clock, is not built.
 
+### The alignment loops as two switched-capacitor integrators
+
+`pgrin twin DIR sync` writes the block that keeps the timing and the
+amplitude: it holds the mismatch of the matcher that won, apart for rising
+and falling edges and for the two halves of the amplitude dither, and works
+the delay's control by what the falling edges' holds are more than the
+rising ones', and the gain control by what one half's are more than the
+other's.
+
+```sh
+./pgrin twin d2d sync
+./pgrin check d2d --twin sync      # the link with it; the receiver gives it its symbols' strobe
+```
+
+**How small the differences are.** The link's model, run with a voltage
+added to one of the block's two errors, says what the circuit may be off
+by. A millivolt on the timing error moves where the timing rests by a
+hundredth of a symbol, and five fail the check; a millivolt on the
+amplitude error moves the gain by 1.7%. Pairs of transistors each looking
+at its own hold are millivolts apart, and so are the switches of an
+ordinary sample-and-hold. So the block is not built as the model is
+written, a transconductor on four holds: it is two switched-capacitor
+integrators in which whatever is the same from one round to the next is
+made to cancel.
+
+**Holds.** Four capacitors of 60 fF, each put on its matcher's output by
+its strobe through one small NMOS switch. The matcher's output is a
+capacitor of 20 fF itself, so a hold comes a quarter of the way to each new
+value: all four alike, which is all the loops ask.
+
+**Differences.** Each loop has two input capacitors. One plate of each is
+on the loop's integrator's input, for good; the other is driven by a PMOS
+source follower whose gate two switches put on one hold or on another.
+Once in a round of eight symbols every follower goes over to its other
+hold, and what goes into the integrator is the capacitor times what its
+follower's output moved by: the difference of two holds, with nothing in it
+of the follower's own offset, since both come through the one follower, nor
+of the amplifier's, whose input does not move.
+
+**Integrators.** A follower goes from its first hold to its second in one
+round and back in the next, so the difference goes in one round and its
+opposite the next; between the two the integrating capacitor is turned
+over, input end for output end, and the differences add up on it. What
+does not change sign from round to round does not add up: what the
+switches leave on the amplifier's input when they open, the amplifier's
+offset, the followers' offsets.
+
+**Output.** One way round, the amplifier's output is its reference and
+what has been added up; the other way round, the reference less that. A
+switch takes it, in the rounds of the first kind, to the gate of a PMOS
+source follower that drives the control; what that follower is up from its
+gate is inside the loop. The integrators work at 0.2 V, where NMOS switches
+work at any corner, and the follower puts the controls at half the supply.
+
+**Sequence.** A ring of four flip-flops on the symbols' strobe counts the
+eight symbols; two more say which way round a round is. The block has no
+such input, so the link check gives the twin the receiver's strobe. A
+counter holds the loops where they start for 256 symbols while the holds
+fill. In all it is 415 transistors, 334 of them the twelve flip-flops and
+their gates.
+
+Each loop's reference is sized so that its control starts where the
+design's loop rests, and the input capacitors so that each loop moves its
+control, for a given error, as fast as the block does: 262 fF on an
+integrating capacitor of 150 fF for the timing, 189 fF on 250 fF for the
+gain. On ngspice, on a
+bench in which each matcher's output is a 20 fF capacitor charged anew each
+symbol and there is one edge of each kind in ten symbols (a run is 520
+symbols and five minutes):
+
+| 200 Mb/s | typical | slow (ss, 1.08 V, 125 C) | fast (ff, 1.32 V, -40 C) |
+|---|---|---|---|
+| a loop's rate over the block's: timing, gain | 0.99, 1.02 | 0.83, 1.01 | 0.93, 0.97 |
+| with nothing to find, the controls move as for an error of | -0.06 mV, +0.11 mV | -0.11 mV, +0.03 mV | +0.20 mV, -0.04 mV |
+| the controls about their lines | within 1.4 mV and 1.0 mV | 1.7 mV, 0.4 mV | 1.6 mV, 1.2 mV |
+| supply | 282 uA: 338 uW | 284 uW | 411 uW |
+
+One loop's difference does nothing to the other's control. The timing
+control can go from 0.44 V to 0.76 V and the gain's from 0.43 V to 0.80 V:
+the integrators' outputs are as far below their references in one round as
+above them in the next, and the references are 0.2 V from ground.
+
+**In the link** (`pgrin check d2d --twin sync`) every bit is right and none
+tagged; the timing is 0.7% of a symbol from where the design has it and
+the gain control 0.3% below, the timing's control moving over 0.1% of a
+symbol. The loops are held for the first 256 symbols of the run's 900 and
+are still coming in at its end: in a run of 1800 symbols (`--symbols 1800
+--settle 1300 --nodes read`) the timing rests 0.51% of a symbol from the
+design's and the gain control on it. The link of blocks rests 0.48% and
+0.05% from them in the same run, so the twin's loops come to rest within
+0.03% of a symbol and 0.05% of where the blocks' do. Where their templates
+fit, the matchers of rising and of falling edges read 0.5 mV apart at the
+instant the check reads them, which is the instant the twin's holds take
+them; with the blocks they read alike.
+
+With every twin the link takes in it at once (the driver, the four
+integrators, the generators, the delay and the alignment loops) and the
+timing generator's edges as its layout has them, every bit is right and
+none tagged: the timing 0.6% of a symbol from the design's and the gain
+control 0.4% above it. What is still a block in that run is the
+comparators, the timing generator's logic and the line. (It is an hour and
+a quarter of simulation. With every node of the twins kept it writes 24 GB
+of waveforms, and with `--nodes read`, as this run was made, 0.6 GB;
+`PGRIN_RUNS` names the directory such runs are made in, if not the
+temporary one.)
+
+A link's block may be quicker than the twin is let be. For the tests'
+one-way 200 Mb/s link the loops move at 0.14 and 0.62 of the block's rates
+with the input capacitors at the 400 fF that is the most they are made;
+its link passes with the twin too, every bit right, the loops coming in
+later.
+
+What it took, each found on ngspice:
+
+- **An ordinary switched-capacitor integrator is millivolts off.** The
+  first version let go of its capacitor, put the amplifier's output on its
+  input, moved the followers, and put the capacitor back. The switches on
+  the input leave some 0.3 fC there each time, which on input capacitors
+  of 150 fF is 2 mV of difference, always the same way. Hence the
+  capacitor turned over: nothing is switched on the input but that, and
+  what it leaves changes sign with it.
+- **An amplifier of little gain forgets.** Turning the capacitor over
+  takes the output from one side of the reference to the other, and the
+  input moves by that over the gain, taking charge back. With a pair
+  straight into a mirror and a second stage the integrators lost what they
+  held, the faster the larger their input capacitors, and at the slow
+  corner the timing's moved at 0.08 of the block's rate. The first stage
+  is folded now, its mirror behind cascodes.
+- **A follower's gate carries charge from hold to hold.** A hold is
+  refreshed by 20 fF once in eight symbols or so, and ten electrons a
+  round carried one way are a tenth of a millivolt between two holds.
+  With the two lines that work the switches overlapping one way and not
+  the other, the holds were 20 mV apart; with unequal gaps, 5 mV; with
+  edges from gates of two kinds, 1 mV. They are made by one kind of gate
+  with one load each, and their edges are slowed.
+- **Two followers on one hold lift it.** Two of the four holds are the
+  first hold of two followers, or the second of two, and stood 5 mV higher
+  while both were on them. Every hold has a second switch, to a gate that
+  goes nowhere, for each follower it serves, closed while that follower is
+  away.
+- **Nothing may move while a hold is being taken.** The ring first stepped
+  on the strobe's rising edge, which is when the holds' switches close:
+  what the ring set off reached the holds through the followers' gates and
+  a part of it stayed. It steps on the falling edge.
+- **When the outputs are taken.** After the followers move, the outputs
+  are 7 mV out for a moment; and a switch that opens as the capacitor is
+  turned over, which it does in every other round, leaves half a millivolt
+  of error that does not cancel. They are taken between the two.
+- **The holds have to fill first.** Let go at once, the integrators ran to
+  the ends of their ranges on four holds part filled.
+
+What this is not:
+
+- **Run with transistors that are not alike.** The table is of a circuit
+  whose pairs are equal. What its residue is made of, a hold refreshed by
+  20 fF against the charge of switches of the least size, says what
+  mismatch will do: by the usual figures for such switches, a few
+  attocoulombs a round between two holds, some tenths of a millivolt on a
+  hold and about half a millivolt on a loop's error, half a hundredth of a
+  symbol. That is an estimate, and has not been run.
+- **Laid out.** The capacitors are 4.5 pF in all, ideal elements here, and
+  the supply and one bias current are ideal sources inside the twin.
+- **Quiet without edges.** The holds are refreshed by the data's edges;
+  with none, the loops go on adding up what the holds last had, as the
+  block's do.
+- **Wide.** The controls go 0.15 V either side of where they start, which
+  is 0.3 ns of the delay and a quarter of the gain; the block's go further.
+
 ## Both directions on one line
 
 `--bidir` puts both directions on the one line at once: each end drives it
@@ -2184,7 +2353,7 @@ in it, one and both.
 | Timing generator | cells, a delay-locked loop; laid out for this rate | from its layout makes the ticks at the three corners, edges within 0.6, 1.0 and 0.5 of a tick (0.5, 0.8 and 0.3 as cells); locks from reset as cells; 1.6 mW; with the layout's edges and the generators' twin below the link passes at the three corners (as the generators' blocks are written, at the fast one only) |
 | Expected-waveform generators, four | transistors, one circuit for the four: a buffer, two strings of resistors, switches; no layout | in the link in the four blocks' place, and with the timing generator's edges at the three corners; its outputs within 1.6% of the blocks' at the three corners; 0.14 mW |
 | The delay ahead of the timing generator | transistors: a ramp and a comparator behind a follower; no layout | in the link; 2.08 ns a volt of the control as the block, at the three corners; its edge 0.6 ns later than the block's, which the receiver's clock is given; 0.16 mW |
-| The alignment loops | none | |
+| The alignment loops | transistors: four holds and two switched-capacitor integrators whose capacitors are turned over each round, on a ring of flip-flops; no layout | in the link, every bit right, its loops at rest within 0.03% of a symbol and 0.05% of where the blocks' are; off by 0.03 to 0.20 mV of the block's error at the three corners with transistors alike, about half a millivolt more by estimate with them not; 0.34 mW |
 | Replica of the end's own drive | none | the engine's bound: 2% and 0.02 UI off |
 | Clock from the 25 MHz reference | none | |
 | Bias currents, the supply at the swing, the comparators' reference | ideal sources inside the twins | |
@@ -2295,7 +2464,23 @@ three-lane module that trains its trims or keeps its own timing. `pgrin check` h
 into a run directory on disk (under `~/.cache/pgrin` where the temporary
 directory is kept in memory, as `/tmp` often is), and reads from it only the
 columns it needs. An earlier version read the whole file into memory, 24 GB
-for such a module.
+for such a module. With every transistor twin in a lane the file is 24 GB
+on disk too, every node of them being kept: set `PGRIN_RUNS` to a directory
+on a disk with room, and the runs are made there (a slow one does).
+
+`pgrin check --nodes read` (or `PGRIN_NODES=read`) has a run keep the nets
+the checks read and those between the logic and the circuit, and no
+others: 0.6 GB for that lane of twins, and the end-to-end tests in half
+the time (29 minutes against 56, side by side on one machine). It is not what the check does unasked,
+because the figures are then not quite the same. VACASK takes slightly
+different time steps for another list of what to save (7537 against 7541
+of them for one of its own examples, `demo/sc`, told to save its default
+and told to save one node). A link of blocks comes out the same to
+four digits either way. One with the four integrators' twins in it, whose
+timing control is still moving over 0.8% of a symbol when the run ends,
+comes out 1.6% of a symbol from the design's timing one way and 1.2% the
+other, every bit right both ways. A figure of a link with twins in it is
+good to some tenths of a percent of a symbol, then, and no better.
 
 Run the tests with `python3 -m unittest discover -s tests`. The end-to-end
 tests are skipped when vamos is not found, the twin tests when `PDK_ROOT` is
@@ -2974,9 +3159,10 @@ which `pgrin twin` puts in the `twins` directory).
   run on the version before the outputs' gates were changed, as cells; the
   layout's circuit has been run with the line held only. It takes 1.3 mW
   as standard cells and 1.6 mW from its layout.
-- A twin of the alignment loops, layouts and runs with mismatch for the
-  generators' and the delay's, the delay's own noise, corners and mismatch
-  for the integrator's, and supply pins on the blocks. The integrator's
+- Layouts and runs with mismatch for the generators', the delay's and the
+  alignment loops' twins (the last is where mismatch matters most: see its
+  section), the delay's own noise, corners and mismatch for the
+  integrator's, and supply pins on the blocks. The integrator's
   layout has been run at the typical corner only, and its wiring leaves it
   less gain than the block has: the timing loop moves further about its
   lock with it (see its section).

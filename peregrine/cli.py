@@ -349,7 +349,7 @@ def cmd_check(args):
                 xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
                 drift=parse_si(args.drift, "s") if args.drift else 0.0,
                 noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern, late=late, early=early,
-                ticks=ticks, levels=args.levels)
+                ticks=ticks, levels=args.levels, nodes=args.nodes)
     print(format_result(res))
     return 0 if res["ok"] else 1
 
@@ -441,7 +441,7 @@ def main(argv=None):
                    help="send the IP's own test pattern (an IP generated with --pattern) in place of the "
                         "testbench's words, and check the bits as that")
     p.add_argument("--twin", action="append", metavar="BLOCK",
-                   help="simulate a block as its twin: a short name (dint, drv, pred, vcdl) for the twin "
+                   help="simulate a block as its twin: a short name (dint, drv, pred, vcdl, sync) for the twin "
                         "`pgrin twin` wrote, or MODULE=FILE:SUBCKT for any SPICE subckt (may repeat).  "
                         "With the driver's twin the receiver's clock is moved by the delay measured for it.  "
                         "pred: the one twin of all the expected-waveform generators, in their place.  "
@@ -453,15 +453,22 @@ def main(argv=None):
                         "their levels, as the blocks are written (default), or their mean, as a string of "
                         "resistors with a switch a phase would (with --twin tgen, whose phases overlap once a symbol)")
     p.add_argument("--keep", action="store_true", help="keep the run directory")
+    p.add_argument("--nodes", choices=("all", "read"),
+                   help="what the run's waveform file has: every node (default, or what $PGRIN_NODES says), or "
+                        "the nets the checks read "
+                        "and no others, a tenth to a twentieth of the file with transistor twins in the link "
+                        "(24 GB with all of them and every node); the simulator's time steps are not quite the "
+                        "same for another list of what to save, and a figure of a link with twins can differ "
+                        "by some tenths of a percent of a symbol")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("twin", help="build the transistor twin of a block of a generated IP")
     p.add_argument("dir", help="directory written by `pgrin gen --process ...`")
-    p.add_argument("block", choices=["dint", "drv", "cmp", "pred", "vcdl", "tree", "dtree", "pat", "tgen"],
+    p.add_argument("block", choices=["dint", "drv", "cmp", "pred", "vcdl", "sync", "tree", "dtree", "pat", "tgen"],
                    help="the block: dint = difference integrator, drv = line driver, cmp = the comparators of a "
                         "lane and the selection among them, pred = the expected-waveform generators, all of a "
-                        "link's as one circuit, vcdl = the delay ahead of the timing generator; and, as the "
-                        "process's standard cells: "
+                        "link's as one circuit, vcdl = the delay ahead of the timing generator, sync = the alignment "
+                        "loops, as two switched-capacitor integrators; and, as the process's standard cells: "
                         "tree = the serializer's multiplexer tree (--ser tree), dtree = the deserializer's "
                         "tree (--des tree), pat = the pattern generator with the serializer's tree it "
                         "sends through (--pattern, --ser tree), tgen = the timing generator, as a "

@@ -79,6 +79,7 @@ class TestRawFile(unittest.TestCase):
         home = tempfile.mkdtemp(prefix="pgrin-test-")
         self.addCleanup(__import__("shutil").rmtree, home, True)
         with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": home}):
+            os.environ.pop("PGRIN_RUNS", None)
             with mock.patch.object(check, "in_memory", return_value=True):
                 d = check.run_directory("pgrin-check-")
             self.assertEqual(os.path.dirname(d), os.path.join(home, "pgrin"))
@@ -86,6 +87,51 @@ class TestRawFile(unittest.TestCase):
                 d2 = check.run_directory("pgrin-check-")
             self.addCleanup(__import__("shutil").rmtree, d2, True)
             self.assertEqual(os.path.dirname(d2), tempfile.gettempdir())
+            # and where $PGRIN_RUNS says, whatever the temporary directory is
+            runs = os.path.join(home, "big", "runs")
+            with mock.patch.dict(os.environ, {"PGRIN_RUNS": runs}):
+                d3 = check.run_directory("pgrin-check-")
+            self.assertEqual(os.path.dirname(d3), runs)
+            self.assertTrue(os.path.isdir(d3))
+
+    def test_a_run_can_be_told_to_keep_the_nets_the_checks_read(self):
+        from peregrine import check
+        here = os.path.dirname(os.path.abspath(__file__))
+        with self.assertRaisesRegex(ValueError, "nodes is"):
+            check.check(here, nodes="some")
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"PGRIN_NODES": "few"}):
+            with self.assertRaisesRegex(ValueError, "nodes is .*'few'"):
+                check.check(here)
+        lane = engine.design_link(LinkSpec(name="k"))
+        nets = check._reads(lane, False)
+        text = check.kept_nodes(nets)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), len(set(lines)))
+        # each ending the checks look a net up by is asked for, by the testbench's name for it
+        for want in ("*.u_sync.vph", "*.u_pred00.vgn", "*.u_pred.vgn", "*.u_sync.vgn", "*.u_chan.b",
+                     "*.u_dint00.en", "*.u_cmp0.p", "*.u_cmp0.n", "*.u_dint00.tpl", "*.u_dint01.tpl"):
+            self.assertIn("probe_waveform_voltage %s" % want, lines)
+        # and nothing inside a block: a block's instance and one of its ports end every name
+        for line in lines:
+            self.assertRegex(line, r"^probe_waveform_voltage \*\.u_[a-z0-9]+\.[a-z0-9]+$")
+        # what the matchers are read from is all there
+        sfx, en, pad, outs, tpls = check._matcher_nets(lane)
+        for net in [en, pad] + list(outs.values()) + list(tpls.values()) + list(check._alignment_nets(False)):
+            self.assertIn(net, nets)
+        self.assertEqual(len(sfx), 2 * len(lane.contexts))
+        # a module: the first lane's matchers, every lane's line, the shared controls
+        module = engine.design_link(LinkSpec(name="k", channel="ucie-a", xtalk_db=-23.0, lanes=3))
+        text = check.kept_nodes(check._reads(module, True))
+        for want in ("*.vph", "*.vgn", "*.u_dint00.en", "*.u_nz0.b", "*.u_asmp.m1", "*.u_asmp.m0"):
+            self.assertIn("probe_waveform_voltage %s\n" % want, text)
+        from peregrine.emit.module import lane_lines
+        for line in lane_lines(module.spec):
+            self.assertIn("probe_waveform_voltage *.u_chan.b%d\n" % line, text)
+        # names as vamos has them: the last block and its port, whatever they are in
+        self.assertEqual(check.kept_nodes([("u_lane2_u_dint10_tpl",), ("u_mis0_i01", "u_lane0_u_cmp0_n")]),
+                         "probe_waveform_voltage *.u_dint10.tpl\nprobe_waveform_voltage *.u_mis0.i01\n"
+                         "probe_waveform_voltage *.u_cmp0.n\n")
 
     def test_another_kind_of_file_goes_to_the_reader_that_reads_all(self):
         from peregrine import rawfile

@@ -92,6 +92,29 @@ class TestLinkOnVamos(unittest.TestCase):
         self.assertRegex(deck, r"(?m)^xv_u_chan \(.*\) chan_rlc$")
         self.assertLess(res["line_rms"], 0.01 * s.swing)
 
+    def test_with_only_the_nets_the_checks_read_kept(self):
+        from peregrine import rawfile
+        both = {}
+        for nodes in ("all", "read"):
+            res = self.run_check(nodes=nodes, keep=True)
+            self.assertTrue(res["ok"], format_result(res))
+            raw = rawfile.read(os.path.join(res["dir"], "vamos", "merlin.raw"))
+            both[nodes] = (res, raw.names(), os.path.getsize(os.path.join(res["dir"], "vamos", "merlin.raw")))
+        (a, all_names, all_size), (r, read_names, read_size) = both["all"], both["read"]
+        # the nets the checks read and those between the logic and the circuit; nothing inside a block
+        self.assertLess(len(read_names), 0.5 * len(all_names))
+        self.assertLess(read_size, 0.5 * all_size)
+        self.assertTrue(set(read_names) <= set(all_names))
+        self.assertFalse([n for n in read_names if ":" in n])
+        self.assertTrue([n for n in all_names if ":" in n])
+        # and the same link: the simulator's steps are not quite the same, the figures are
+        self.assertEqual((r["errors"], r["bits"]), (a["errors"], a["bits"]))
+        k_d = self.design.blocks["vcdl"]["k_d"]
+        self.assertLess(abs(r["vph"] - a["vph"]) * k_d, 0.002 * self.design.ui)
+        self.assertLess(abs(r["vgn"] / a["vgn"] - 1.0), 0.002)
+        self.assertLess(abs(r["line_rms"] - a["line_rms"]), 0.001 * self.design.spec.swing)
+        self.assertLess(abs(r["matchers"]["gain"] - a["matchers"]["gain"]), 0.005)
+
     def test_a_missing_twin_fails(self):
         res = self.run_check(twins={"merlin_chan": (os.path.join(self.tmp, "none.sp"), "nosuch")},
                              symbols=100, settle=50)
@@ -308,6 +331,15 @@ class TestModuleOnVamos(unittest.TestCase):
         self.assertLess(abs(res["vgn"] / res["vgn_expected"] - 1.0), 0.01)
         # Every lane's line, with the other lanes' crosstalk in it.
         self.assertGreater(res["xtalk_rms"], 0.01 * d.spec.swing)
+        self.assertLess(res["line_rms"], 0.25 * res["xtalk_rms"])
+
+    def test_a_module_with_only_the_nets_the_checks_read_kept(self):
+        tmp, d = self.gen(name="osprey", lanes=3, lane_skew=0.07, mm_offset=3e-3, mm_gain=0.02)
+        res = self.run_check(tmp, nodes="read")
+        self.assertEqual([x["errors"] for x in res["lanes"]], [0, 0, 0])
+        k_d = d.blocks["vcdl"]["k_d"]
+        self.assertLess(abs(res["vph"] - res["vph_expected"]) * k_d, 0.015 * d.ui)
+        self.assertLess(abs(res["vgn"] / res["vgn_expected"] - 1.0), 0.01)
         self.assertLess(res["line_rms"], 0.25 * res["xtalk_rms"])
 
     def test_a_lane_alone_takes_the_whole_of_its_own_offset(self):

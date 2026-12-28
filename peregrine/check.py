@@ -57,8 +57,15 @@ def run_directory(prefix):
     A run's raw file is large: about 1 GB for a lane and 6 GB for a
     three-lane module that trains its trims.  Where the temporary directory
     is kept in memory (/tmp often is) that much memory would go with it, so
-    the run goes under the user's cache directory there.
+    the run goes under the user's cache directory there.  With every twin in
+    a link and every node of them kept it is tens of gigabytes: $PGRIN_RUNS
+    names a directory to make the runs in instead (a large, slow disk does:
+    the file is written once and read a column at a time).
     """
+    base = os.environ.get("PGRIN_RUNS")
+    if base:
+        os.makedirs(base, exist_ok=True)
+        return tempfile.mkdtemp(prefix=prefix, dir=base)
     base = tempfile.gettempdir()
     if in_memory(base):
         base = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "pgrin")
@@ -126,7 +133,7 @@ def mean_levels(text):
 
 def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, keep=False,
           timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False, late=0.0, ticks=None,
-          levels="sum", early=0.0):
+          levels="sum", early=0.0, nodes=None):
     """Run the link testbench of an IP and compare it with the design.
 
     symbols, settle: symbols to send, and how many of them pass before errors
@@ -151,7 +158,20 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
     twins: {block: (spice file, subckt)}: simulate a block as that subckt.
         `<name>_pred` is the expected-waveform generators' twin, which stands
         for all of the link's `_pred` blocks together: the receiver is given
-        that one block in their place.  A lane alone only.
+        that one block in their place.  A lane alone only.  A subckt for
+        `<name>_sync` that has the symbols' strobe among its ports (smp), as
+        the alignment loops' twin has, is given the receiver's.
+    keep: keep the run directory (a failed run's is kept anyway).
+    nodes: what the run's raw file has; by default what $PGRIN_NODES says,
+        or all.  "all": every node.  "read": the nets the checks read and
+        those between the logic and the circuit, and no others: a tenth of
+        the file or less where blocks are simulated as their transistor
+        twins, whose nodes are nearly all of a run's.  VACASK's time steps
+        are not quite the same for another list of what to save (some
+        thousandths more or fewer of them), so a figure can differ from
+        the other way's: not in four digits for a link of blocks, by some
+        of what a control moves over where a twin has it still moving at
+        the end of the run.
     pattern: the words are the IP's own test pattern's (--pattern) and not
         the testbench's: a lane alone has that in its testbench.
     late: seconds the line comes later than the behavioral driver's would,
@@ -176,6 +196,10 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
     timeout: seconds of wall-clock time the simulation may take.
     Returns a dict; res["ok"] is the verdict.
     """
+    if nodes is None:
+        nodes = os.environ.get("PGRIN_NODES") or "all"
+    if nodes not in ("all", "read"):
+        raise ValueError("nodes is \"all\" or \"read\", not %r" % (nodes,))
     name, record, design = load(ip_dir)
     s, b = design.spec, design.blocks
     module = b.get("module")
@@ -293,10 +317,32 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                     f.write(shell)
                 _edit(ctl, r"^(choose [^\n]*;)$", "\\1\nuse_spice -cell %s:%s;" % (block, subckt))
             else:
+                if block == name + "_sync":
+                    # A twin of the alignment loops that counts symbols has the symbols' strobe
+                    # among its ports, which the block has not: the receiver gives it its own.
+                    from .twin import sync_sg13g2
+                    if sync_sg13g2.wants_strobe(path, subckt):
+                        if module:
+                            raise ValueError("%s is a module: the alignment loops' twin is tried in a lane alone" % name)
+                        rx_file = os.path.join(work, "vams", "%s_rx.vams" % name)
+                        shells_file = os.path.join(hdir, "shells.v")
+                        with open(rx_file) as f, open(shells_file) as g:
+                            text, shells = sync_sg13g2.in_the_link(f.read(), g.read(), name)
+                        with open(rx_file, "w") as f:
+                            f.write(text)
+                        with open(shells_file, "w") as f:
+                            f.write(shells)
                 _edit(ctl, r"^use_spice -cell %s:\w+;$" % re.escape(block),
                       "use_spice -cell %s:%s;" % (block, subckt))
             # After the title line, which SPICE does not parse.
             _edit(cells, r"\A([^\n]*\n)", '\\1.include "%s"\n' % os.path.abspath(path))
+        if nodes == "read":
+            # The run keeps the nets the checks read.  All of them, it is a
+            # gigabyte for a lane of blocks and 24 GB for one of transistor
+            # twins, which are nearly all nodes inside the twins.
+            with open(os.path.join(hdir, "kept.cfg"), "w") as f:
+                f.write(kept_nodes(_reads(design, module)))
+            _edit(ctl, r"^choose xa cells\.sp ", "choose xa cells.sp -c kept.cfg ")
         cmd = [os.path.join(hdir, "run.sh"), "+define+PGRIN_NSYM=%d" % symbols,
                "+define+PGRIN_SETTLE=%d" % settle,
                "+define+PGRIN_SKEW_FS=%d" % int(round((skew + late - early) * 1e15))]
@@ -408,7 +454,7 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         if not os.path.exists(raw):
             verdict("waveforms", False, "could not read %s" % raw)
             return res
-        # A column at a time: the run saved every node, and the checks read few.
+        # A column at a time: the run may have saved every node, and the checks read few.
         r = rawfile.read(raw, fallback=_rawfile_reader(vamos))
         names = r.names()
         t = r.column("time")
@@ -420,11 +466,10 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                 c = [n for n in names if n.endswith(suffix) and "flow" not in n]
                 if len(c) == 1:
                     return r.column(c[0])
-            raise ValueError("node *%s: %d matches in the rawfile" % (suffixes[0], len(c)))
+            raise ValueError("node *%s: %d matches in the rawfile%s" % (
+                suffixes[0], len(c), " (the run kept only the nets of _reads() in check.py)" if nodes == "read" else ""))
 
-        # In a module the alignment controls are nets the lanes share, named
-        # after one of the blocks on them.
-        vph_node, vgn_node = (("_vph",), ("_vgn",)) if module else (("sync_vph",), ("pred00_vgn", "pred_vgn", "sync_vgn"))
+        vph_node, vgn_node = _alignment_nets(module)
 
         ui = design.ui
         last = t > t[-1] - 100 * ui
@@ -567,17 +612,13 @@ def _repair_verdicts(design, out, res, verdict, counted, count, noise, bits, per
                 eng(noise, "V"), data, raw, want_raw, left, want_left, repairs))
 
 
-def _matchers(design, t, col, windows=200, lane=None):
-    """Compare the integrators with the waveforms they integrate.
-
-    Over the last `windows` symbols: a line fitted through output against
-    ideal (gain, offset, rms residue), and the mean reading of the matcher
-    whose template fits, for rising edges minus falling edges.  `lane` is a
-    lane of a module (None: a lane alone).
+def _matcher_nets(design, lane=None):
+    """The nets _matchers() reads for a lane (None: a lane alone): (the
+    integrators' names, the enable, the pad, each integrator's output, each
+    one's template).  A net is given as col() in check() takes it: the
+    endings its name in the raw file may have, the first found being read.
     """
     s = design.spec
-    ui, tick = design.ui, design.tick
-    k_int = design.blocks["dint"]["k_int"]
     sfx = ["%d%d" % (c, a) for c in design.contexts for a in (0, 1)]
     r_key, f_key = ("01", "10") if s.history else ("01", "00")
     if lane is None:
@@ -594,13 +635,72 @@ def _matchers(design, t, col, windows=200, lane=None):
                 else (pre + "cmp%s_%s" % (x[0], "p" if x[1] == "0" else "n"),)
                 + ((pre + "asmp_m1",) if x == r_key else (pre + "asmp_m0",) if x == f_key else ())
                 for x in sfx}
-    en = col(pre + "dint00_en")
+    return sfx, (pre + "dint00_en",), pad, outs, {x: (pre + "dint%s_tpl" % x,) for x in sfx}
+
+
+def _alignment_nets(module):
+    """The nets the alignment controls are read from: (timing, gain), each
+    as col() takes it.  In a module they are nets the lanes share, named
+    after one of the blocks on them; a lane's gain control has its name
+    from whichever block stands for the generators or the loops."""
+    return (("_vph",), ("_vgn",)) if module else (("sync_vph",), ("pred00_vgn", "pred_vgn", "sync_vgn"))
+
+
+def _reads(design, module):
+    """Every net the checks read from a run's raw file, each as col() takes it."""
+    sfx, en, pad, outs, tpls = _matcher_nets(design, 0 if module else None)
+    nets = list(_alignment_nets(module)) + [en, pad] + [outs[x] for x in sfx] + [tpls[x] for x in sfx]
+    if module:
+        from .emit.module import lane_lines
+        nets += [("chan_b%d" % line,) for line in lane_lines(design.spec)]
+    else:
+        nets.append(("chan_b",))
+    return nets
+
+
+def kept_nodes(nets):
+    """What a run is told to keep, as lines of the configuration vamos takes
+    with `choose xa ... -c FILE`: the nets the checks read and no others
+    (vamos adds every net between the logic and the circuit).
+
+    A net's name in the raw file ends with the instance of a block on it and
+    that block's port, joined by '_' (u_rx_u_sync_vph); vamos is asked for it
+    by the name the testbench has for it, which ends '.u_sync.vph', whatever
+    comes before.  Nothing inside a block is asked for: with a transistor
+    twin for a block that is nearly all of a run's nodes.
+    """
+    seen, lines = set(), []
+    for net in nets:
+        for ending in net:
+            inst, _, port = ending.rpartition("_")
+            inst = inst.rpartition("_")[2]
+            pattern = "*.u_%s.%s" % (inst, port) if inst else "*.%s" % port
+            if pattern not in seen:
+                seen.add(pattern)
+                lines.append("probe_waveform_voltage %s\n" % pattern)
+    return "".join(lines)
+
+
+def _matchers(design, t, col, windows=200, lane=None):
+    """Compare the integrators with the waveforms they integrate.
+
+    Over the last `windows` symbols: a line fitted through output against
+    ideal (gain, offset, rms residue), and the mean reading of the matcher
+    whose template fits, for rising edges minus falling edges.  `lane` is a
+    lane of a module (None: a lane alone).
+    """
+    s = design.spec
+    ui, tick = design.ui, design.tick
+    k_int = design.blocks["dint"]["k_int"]
+    r_key, f_key = ("01", "10") if s.history else ("01", "00")
+    sfx, en, pad, outs, tpls = _matcher_nets(design, lane)
+    en = col(*en)
     rise = np.nonzero((en[1:] > 0.5 * s.vdd) & (en[:-1] <= 0.5 * s.vdd))[0]
     starts = t[rise] - s.reset_ticks * tick
     starts = starts[starts + ui < t[-1]][-windows:]
     rx = col(*pad)
     out = {x: col(*outs[x]) for x in sfx}
-    tpl = {x: col(pre + "dint%s_tpl" % x) for x in sfx}
+    tpl = {x: col(*tpls[x]) for x in sfx}
     ideal = {x: [] for x in sfx}
     got = {x: [] for x in sfx}
     for w0 in starts:
