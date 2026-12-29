@@ -652,6 +652,32 @@ class TestPassives(unittest.TestCase):
         self.assertAlmostEqual(rows.rppd_value(0.5e-6, 1.55e-6), 936.44, places=1)
         self.assertAlmostEqual(rows.rppd_value(1e-6, 0.5e-6), 260.0 * 0.5 / 1.006 + 70.0, places=6)
 
+    def test_two_resistors_or_capacitors_are_not_alike_by_the_pdk_s_figures(self):
+        # a piece 2 um by 1 um: the sheet 2% over the root of two square microns, the width 6 nm over
+        # the root of a micron of length, the length 6 nm over the root of two microns of width; its
+        # ends, a fifth of it, go with the width alone
+        body = (260.0 * 1.0 / 2.006) / rows.rppd_value(2e-6, 1e-6)
+        want = ((body * 0.02) ** 2 / 2.0 + (body * 6e-3) ** 2 / 2.0 + (6e-3 / 2.0) ** 2) ** 0.5
+        self.assertAlmostEqual(rows.rppd_spread(2e-6, 1e-6), want, places=12)
+        self.assertAlmostEqual(want, 0.0120, places=4)
+        # so many in series: less as the root of their number; a larger piece: less too
+        self.assertAlmostEqual(rows.rppd_spread(2e-6, 1e-6, 16), want / 4.0, places=12)
+        self.assertLess(rows.rppd_spread(4e-6, 2e-6), 0.55 * want)
+        # a capacitor: a hundredth for a square micron (1.5 fF), less as the root of its area
+        self.assertAlmostEqual(rows.mim_spread(1.5e-15), 0.01, places=12)
+        self.assertAlmostEqual(rows.mim_spread(60e-15), 0.01 / 40.0 ** 0.5, places=12)
+
+    @unittest.skipUnless(os.environ.get("PDK_ROOT"), "needs PDK_ROOT")
+    def test_those_figures_are_the_pdk_s(self):
+        models = os.path.join(os.environ["PDK_ROOT"], "ihp-sg13g2", "libs.tech", "ngspice", "models")
+        with open(os.path.join(models, "cornerRES.lib")) as f:
+            text = f.read()
+        text = text[text.index(".LIB res_typ_mismatch"):text.index(".ENDL res_typ_mismatch")]
+        got = {k: float(v) for k, v in re.findall(r"\.param\s+(\w+)\s*=\s*([-+.\deE]+)", text)}
+        self.assertEqual((got["rsh_rppd_mm"], got["dw_rppd_mm"], got["dl_rppd_mm"]), rows.RPPD_MM)
+        with open(os.path.join(models, "capacitors_mod_mismatch.lib")) as f:
+            self.assertIn("cap_carea_mm='agauss(1, %g, " % rows.MIM_MM, f.read())
+
     def test_a_capacitor_is_sized_for_its_value(self):
         # 1.5 fF a square micrometre and 40 aF a micrometre of edge; no wider than a row has room for
         self.assertAlmostEqual(rows.mim_value(2300, 11280), 40e-15, delta=0.01e-15)

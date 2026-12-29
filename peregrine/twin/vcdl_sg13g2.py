@@ -40,6 +40,15 @@ receiver's clock that much earlier, as finding the window would.
 Size.  The capacitor is sized by simulation: so large that the delay grows
 with the control, where the design's loop rests, as the block's does.
 
+Parts that are not alike.  spread() runs the twin with every transistor
+and capacitor given an error of its own, by the PDK's models of them.  The
+pair, the mirror and the follower are each millivolts from where they
+would be, and the edge comes tens of picoseconds sooner or later for it,
+at every control alike: the timing loop takes that up, as it takes up the
+comparator's own time, with its control some millivolts from where the
+design has it.  How the delay grows with the control, which is the ramp's
+current over its capacitor, is a few parts in a hundred off.
+
 The twin is the netlist only: it has no layout yet.  Its supply and the
 three bias currents are ideal sources inside it, as in the other twins, and
 its capacitors are ideal elements.
@@ -55,7 +64,7 @@ import numpy as np
 from .. import license_lines
 from ..pdk import sg13g2
 from ..spec import eng
-from . import ngspice, twin_paths
+from . import ngspice, rows, twin_paths
 from .stdcell_sg13g2 import CORNERS
 
 PROCESS = "sg13g2"
@@ -86,6 +95,8 @@ HALF = 0.075                  # V either side of a control at which the delay's 
 CYCLES = 6                    # of a run of the bench
 SLOPE = 0.5                   # of the block's: how far the slope may be from it where the twin is said to work
 WIDTH = 150e-12               # s: the least the output has to be high for
+DRAWS = 32                    # twins with parts that are not alike, at each corner (0: none)
+OWN = "vcdl."                 # before a part's name where its errors are drawn: another twin's parts have others
 
 
 def transistors():
@@ -113,22 +124,31 @@ def transistors():
     return out
 
 
-def netlist(sub, size, note="", dialect="vamos", cards=None, vdd=None):
+def netlist(sub, size, note="", dialect="vamos", cards=None, vdd=None, seed=None):
     """The twin as a SPICE file.  size: dict(c: farads of the ramp's
     capacitor).  dialect "vamos" has a model card for each geometry, worked
     out from the PDK's files (`cards`, an sg13g2.Cards, which the file then
     carries); "ngspice" the PDK's own device wrappers.  vdd: the supply
-    inside it, if not the process's."""
+    inside it, if not the process's.  seed: every transistor and capacitor
+    is off by an error of its own, drawn with it: a transistor's as the
+    PDK's models of two that are not alike have them
+    (sg13g2.mos_errors()), a capacitor's by the PDK's figure for one of its
+    size (rows.mim_spread()).  The same seed is the same twin in either
+    dialect."""
     if dialect == "vamos" and cards is None:
         cards = sg13g2.Cards(tag=CARD_TAG)
+
+    def cap(name, c):
+        return c if seed is None else c * (1.0 + rows.mim_spread(c) * float(sg13g2.own(seed, OWN + name, 1)[0]))
 
     def dev(t):
         name, kind, d, g, s_, w, l, ng = t
         nodes = ["0" if x == "vss" else x for x in (d, g, s_, "vdd" if kind == "p" else "vss")]
         card = "sg13_lv_%smos" % kind
+        own = None if seed is None else sg13g2.mos_errors(kind, w, l, seed, OWN + name)
         if dialect == "ngspice":
-            return "x%s %s %s %s %s %s w=%.6g l=%.6g ng=%d m=1" % ((name,) + tuple(nodes) + (card, w, l, ng))
-        return cards.mos(name, nodes[0], nodes[1], nodes[2], nodes[3], card, w, l, ng, 1)
+            return sg13g2.mos_line(name, nodes[0], nodes[1], nodes[2], nodes[3], card, w, l, ng, 1, own)
+        return cards.mos(name, nodes[0], nodes[1], nodes[2], nodes[3], card, w, l, ng, 1, own=own)
 
     by = {x[0]: x for x in transistors()}
     head = [
@@ -146,11 +166,11 @@ def netlist(sub, size, note="", dialect="vamos", cards=None, vdd=None):
         "* the ramp: a current into a capacitor while the clock is high, which is emptied while it is low",
         "ir vbp 0 dc %.6g" % (RAMP_I / RAMP_BIAS),
         dev(by["mbp"]), dev(by["msp"]), dev(by["ip"]), dev(by["in"]), dev(by["mr"]),
-        "cx x 0 %.6g" % size["c"],
+        "cx x 0 %.6g" % cap("cx", size["c"]),
         "* the follower: the control as the comparator sees it (vcb)",
         "if vdd nbf dc %.6g" % FOLLOW_I,
         dev(by["fb"]), dev(by["ft"]), dev(by["f1"]), dev(by["f2"]), dev(by["f3"]), dev(by["f4"]),
-        "ch vcb 0 %.6g" % C_HOLD,
+        "ch vcb 0 %.6g" % cap("ch", C_HOLD),
         "* the comparator: the output rises when the ramp passes the control",
         "it vdd nbn dc %.6g" % (TAIL_I / TAIL_BIAS),
         dev(by["mbn"]), dev(by["mt"]), dev(by["m1"]), dev(by["m2"]), dev(by["m3"]), dev(by["m4"]),
@@ -171,7 +191,7 @@ def _crossings(t, v, level, rising):
     return t[k] + (level - a[k]) / (b[k] - a[k]) * (t[k + 1] - t[k])
 
 
-def simulate(design, twins_dir, sub, size, vctl, corner="typical", pdk_root=None, c_ctl=None):
+def simulate(design, twins_dir, sub, size, vctl, corner="typical", pdk_root=None, c_ctl=None, seed=None):
     """A run of the twin on ngspice at a corner of the PDK, the control held
     at vctl and the clock the link's, high for half the symbol: dict(vctl,
     delay: from the clock's rising edge to the output's (s; None if the
@@ -179,12 +199,14 @@ def simulate(design, twins_dir, sub, size, vctl, corner="typical", pdk_root=None
     stays high (s), supply (A), power (W)).  c_ctl: the control is not a
     source but a capacitor of so many farads left at vctl, as the timing
     loop's is; the result then has moves: volts between the control's
-    lowest and its highest over the run's last cycles."""
+    lowest and its highest over the run's last cycles.  seed: every
+    transistor and capacitor has an error of its own, drawn with it
+    (netlist(): the same seed is the same twin)."""
     lib, v_rel, temp = CORNERS[corner]
     vdd = sg13g2.VDD * v_rel
     ui = 1.0 / design.spec.rate
     ramp = design.t_ctl
-    deck = [netlist(sub, size, dialect="ngspice", vdd=vdd),
+    deck = [netlist(sub, size, dialect="ngspice", vdd=vdd, seed=seed),
             "vclk c0 0 pulse(0 %g %.9g %.9g %.9g %.9g %.9g)" % (vdd, ui - ramp / 2, ramp, ramp, ui / 2 - ramp, ui),
             "rc c0 clk %g" % CTL_R, "xq clk vctl out %s" % sub, "cl out 0 %g" % LOAD]
     deck += (["vctl vc0 0 %g" % vctl, "rctl vc0 vctl 1e9", "cctl vctl 0 %g" % c_ctl] if c_ctl
@@ -208,12 +230,12 @@ def simulate(design, twins_dir, sub, size, vctl, corner="typical", pdk_root=None
     return res
 
 
-def slope(design, twins_dir, sub, size, vctl, corner="typical", pdk_root=None):
+def slope(design, twins_dir, sub, size, vctl, corner="typical", pdk_root=None, seed=None):
     """(the delay at vctl, how it grows with the control there in s/V, the
     run at vctl): the slope from runs HALF either side; None where the
-    output does not come."""
+    output does not come.  seed: see simulate()."""
     with ThreadPoolExecutor(3) as pool:
-        lo, mid, hi = pool.map(lambda v: simulate(design, twins_dir, sub, size, v, corner, pdk_root),
+        lo, mid, hi = pool.map(lambda v: simulate(design, twins_dir, sub, size, v, corner, pdk_root, seed=seed),
                                (vctl - HALF, vctl, vctl + HALF))
     if None in (lo["delay"], mid["delay"], hi["delay"]):
         return mid["delay"], None, mid
@@ -239,6 +261,43 @@ def size_twin(design, twins_dir, sub, log=print, pdk_root=None):
     return size, d, k
 
 
+def spread(design, twins_dir, sub, size, corner="typical", draws=None, pdk_root=None):
+    """The twin over `draws` of it (DRAWS if not given) in each of which
+    every transistor and capacitor has an error of its own, by the PDK's
+    models of parts that are not alike, at a corner: dict(corner, draws:
+    those that gave an edge at each control tried, lost: those that did
+    not, delay: (the mean, the sigma, the least, the most) of the delay
+    with the control where the design's loop rests (s), slope: the same of
+    how it grows with the control there (s/V), high: the least the output
+    stays high (s))."""
+    draws = DRAWS if draws is None else draws
+    v0 = design.blocks["sync"]["vph0"]
+    with ThreadPoolExecutor(min(draws, _jobs())) as pool:
+        got = list(pool.map(lambda seed: slope(design, twins_dir, sub, size, v0, corner, pdk_root, seed=seed),
+                            range(1001, 1001 + draws)))
+    have = [(d, k, mid["high"]) for d, k, mid in got if k is not None and mid["high"] is not None]
+    if len(have) < max(2, draws // 2):
+        raise ValueError("the delay's twin gave no edge with its parts' errors drawn (%d of %d draws did)"
+                         % (len(have), draws))
+
+    def four(x):
+        x = np.array(x)
+        return (float(x.mean()), float(x.std(ddof=1)), float(x.min()), float(x.max()))
+
+    return dict(corner=corner, draws=len(have), lost=draws - len(have), delay=four([x[0] for x in have]),
+                slope=four([x[1] for x in have]), high=float(min(x[2] for x in have)))
+
+
+def _jobs():
+    """How many draws may go at once (each is three runs of ngspice):
+    $PGRIN_JOBS, or the machine's processors, over three."""
+    try:
+        most = int(os.environ.get("PGRIN_JOBS", "") or (os.cpu_count() or 2))
+    except ValueError:
+        most = 2
+    return max(1, most // 3)
+
+
 def measure(design, twins_dir, sub, size, pdk_root=None, log=print):
     """The twin's runs: dict(at_rate: at the typical corner dict(delay,
     slope, extra: what the delay is more than the block's with the control
@@ -247,7 +306,10 @@ def measure(design, twins_dir, sub, size, pdk_root=None, log=print):
     curve: [(control, delay or None, high)], works: (the lowest, the highest) control of the
     longest run of those tried over which the output comes, stays high
     WIDTH at least, and the delay grows within SLOPE of the block's),
-    corners: {slow, fast: the same but the curve}, ok)."""
+    corners: {slow, fast: the same but the curve}, drawn: {corner:
+    spread() there}, ok).  ok: as the block at the three corners, and with
+    the parts' errors drawn every twin gives its edge, high for WIDTH at
+    least, the delay growing within SLOPE of the block's."""
     k_d, v0 = design.blocks["vcdl"]["k_d"], design.blocks["sync"]["vph0"]
 
     def at(corner, grid):
@@ -282,10 +344,31 @@ def measure(design, twins_dir, sub, size, pdk_root=None, log=print):
         out["corners"][corner] = at(corner, [g for g in grid if g <= sg13g2.VDD * CORNERS[corner][1] - 0.1])
     for r in [out["at_rate"]] + [out["corners"][c] for c in ("slow", "fast")]:
         log("  %s corner: %s" % (r["corner"], _brief(r, design)))
+    out["drawn"] = {}
+    if DRAWS:
+        log("  %d twins at each corner, every transistor and capacitor with an error of its own from the PDK's models"
+            % DRAWS)
+        for corner in ("typical", "slow", "fast"):
+            out["drawn"][corner] = d = spread(design, twins_dir, sub, size, corner, pdk_root=pdk_root)
+            log("  %s corner: %s" % (corner, _drawn(d, design)))
     out["ok"] = bool(all(r["slope"] is not None and abs(r["slope"] / k_d - 1.0) <= SLOPE and r["works"]
                          and r["works"][0] <= v0 <= r["works"][1]
-                         for r in [out["at_rate"]] + list(out["corners"].values())))
+                         for r in [out["at_rate"]] + list(out["corners"].values()))
+                     and all(not d["lost"] and d["high"] >= WIDTH
+                             and all(abs(k / k_d - 1.0) <= SLOPE for k in d["slope"][2:])
+                             for d in out["drawn"].values()))
     return out
+
+
+def _drawn(d, design):
+    k_d = design.blocks["vcdl"]["k_d"]
+    ui = 1.0 / design.spec.rate
+    return ("the edge %s rms about %s (%.1f%% of a symbol; %s of the control), from %s to %s; %s a volt, %.1f%% rms, "
+            "from %s to %s; over %d twins%s" % (
+                eng(d["delay"][1], "s"), eng(d["delay"][0], "s"), 100.0 * d["delay"][1] / ui, eng(d["delay"][1] / k_d, "V"),
+                eng(d["delay"][2], "s"), eng(d["delay"][3], "s"), eng(d["slope"][0], "s"),
+                100.0 * d["slope"][1] / d["slope"][0], eng(d["slope"][2], "s"), eng(d["slope"][3], "s"), d["draws"],
+                "; %d more gave no edge" % d["lost"] if d["lost"] else ""))
 
 
 def _brief(r, design):
@@ -340,6 +423,13 @@ def build(ip_dir, name, design, pdk_root=None, log=print):
     return record
 
 
+def redraw(record, design, seed, cards):
+    """The twin of a record as a file for the link, with every part's error
+    drawn with `seed`: the twin simulate() runs with that seed."""
+    return netlist(record["subckt"], dict(c=record["size"]["c"]), "* Every part's error drawn, with seed %d." % seed,
+                   cards=cards, seed=seed)
+
+
 def summary(record, design):
     """What a twin's record says, as text."""
     z, m = record["size"], record["measured"]
@@ -358,8 +448,15 @@ def summary(record, design):
                 _brief(r, design)))
     lines.append("  the control       as a capacitor of %s, the loop's: it moves over %s in a symbol" % (
         eng(a["c_loop"], "F"), eng(a["moves"], "V")))
+    drawn = m.get("drawn") or {}
+    for corner in ("typical", "slow", "fast"):
+        if corner in drawn:
+            lines.append("  %-17s %s%s" % (
+                "not alike" if corner == "typical" else "  %s corner" % corner,
+                "transistors and capacitors with errors of their own, from the PDK's models: "
+                if corner == "typical" else "", _drawn(drawn[corner], design)))
     lines.append("  in the link       the receiver's clock %s earlier, as finding the window would give it"
                  % (eng(a["extra"], "s") if a["extra"] is not None else "?"))
-    lines.append("  not in that       its own noise (the edge's jitter), a layout and its wires, the bias currents "
-                 "and the supply as circuits")
+    lines.append("  not in that       %sits own noise (the edge's jitter), a layout and its wires, the bias currents "
+                 "and the supply as circuits" % ("" if drawn else "parts that are not alike, "))
     return "\n".join(lines)

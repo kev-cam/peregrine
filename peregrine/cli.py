@@ -323,6 +323,13 @@ def cmd_check(args):
                 print("pgrin: no twin of %r in %s: run `pgrin twin %s %s` first"
                       % (t, os.path.join(args.dir, "twins"), args.dir, t), file=sys.stderr)
                 return 2
+            if args.drawn is not None:
+                from .twin import drawn
+                try:
+                    path, subckt = drawn(args.dir, t, args.drawn)
+                    print("the %s twin with every part's error drawn, seed %d: %s" % (t, args.drawn, path))
+                except ValueError:
+                    print("the %s twin as it is drawn: its generator draws no errors" % t)
             twins["%s_%s" % (name, t)] = (path, subckt)
             if t == "drv":
                 # The twin's line comes later than the block's: the receiver's
@@ -345,7 +352,7 @@ def cmd_check(args):
     res = check(args.dir, symbols=args.symbols, settle=args.settle,
                 skew=parse_si(args.skew, "s") if args.skew else 0.0,
                 swing=parse_si(args.swing, "V") if args.swing else None,
-                twins=twins, keep=args.keep,
+                twins=twins, keep=args.keep, timeout=args.timeout,
                 xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
                 drift=parse_si(args.drift, "s") if args.drift else 0.0,
                 noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern, late=late, early=early,
@@ -448,11 +455,19 @@ def main(argv=None):
                         "vcdl: the delay's twin, the receiver's clock earlier by what it adds to the block's delay.  "
                         "tgen: the timing generator's block with each edge of its outputs where a run of its "
                         "twin had it (the twin itself is not put in the link)")
+    p.add_argument("--drawn", type=int, metavar="SEED",
+                   help="with --twin pred, vcdl or sync: the twin with every transistor, resistor and capacitor "
+                        "off by an error of its own, drawn with this seed by the PDK's models of parts that are "
+                        "not alike (the twin that the bench of `pgrin twin` ran with that seed: its draws are "
+                        "1001 and on).  The file is written beside the twin's")
     p.add_argument("--levels", choices=("sum", "mean"), default="sum",
                    help="what an expected-waveform generator gives while two of its phases are high: the sum of "
                         "their levels, as the blocks are written (default), or their mean, as a string of "
                         "resistors with a switch a phase would (with --twin tgen, whose phases overlap once a symbol)")
     p.add_argument("--keep", action="store_true", help="keep the run directory")
+    p.add_argument("--timeout", type=float, default=900.0, metavar="SECONDS",
+                   help="how long the simulation may take before it is stopped (default 900): a link with "
+                        "transistor twins in it and more symbols than the default takes longer")
     p.add_argument("--nodes", choices=("all", "read"),
                    help="what the run's waveform file has: every node (default, or what $PGRIN_NODES says), or "
                         "the nets the checks read "

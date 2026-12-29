@@ -760,6 +760,30 @@ def rppd_value(w, l):
     return RPPD_SHEET * l / (w + RPPD_DW) + 2.0 * RPPD_END / w
 
 
+def rppd_length(r, w):
+    """Metres of a piece w wide (m) of r ohms, by the PDK's model."""
+    return (r - 2.0 * RPPD_END / w) * (w + RPPD_DW) / RPPD_SHEET
+
+
+# Two pieces that are not alike, by the PDK's model (res_typ_mismatch): a sigma of the sheet's
+# resistance in percent for a square micron, of the width in microns for a piece a micron long
+# and of the length in microns for a piece a micron wide.
+RPPD_MM = (2.0, 6e-3, 6e-3)
+
+
+def rppd_spread(w, l, units=1):
+    """Sigma of what `units` pieces in series, each w wide and l long (m),
+    are from their value, as a share of it: the PDK's model of pieces that
+    are not alike.  The sheet's error is less as the square root of a
+    piece's area, the width's as that of its length and the length's as
+    that of its width; the resistance at the ends goes with the width."""
+    wu, lu = w * 1e6, l * 1e6
+    body = RPPD_SHEET * l / (w + RPPD_DW) / rppd_value(w, l)
+    sheet, width, length = RPPD_MM
+    one = ((body * 0.01 * sheet) ** 2 / (wu * lu) + (body * length / lu) ** 2 / wu + (width / wu) ** 2 / lu) ** 0.5
+    return one / units ** 0.5
+
+
 # The PDK's capacitor between Metal5 and TopMetal1 (cmim), as its generator draws one.
 MIM_MIN = 1140              # MIM.a: the insulator's least width
 MIM_PLATE = 600             # MIM.c: Metal5 past the insulator
@@ -774,6 +798,16 @@ MIM_AREA, MIM_EDGE = 1.5e-3, 40e-12        # F/m2 and F/m of its edge: the PDK's
 def mim_value(w, l):
     """Farads of a capacitor w by l (nm), by the PDK's model."""
     return MIM_AREA * w * l * 1e-18 + MIM_EDGE * 2.0 * (w + l) * 1e-9
+
+
+MIM_MM = 0.01               # two that are not alike, by the PDK's model (cap_cmim): sigma, as a share, for a square micron
+
+
+def mim_spread(c):
+    """Sigma of what a capacitor of c farads is from its value, as a share
+    of it, by the PDK's model of capacitors that are not alike: MIM_MM for
+    a square micron, and less as the square root of the area."""
+    return MIM_MM / (c / MIM_AREA * 1e12) ** 0.5
 
 
 def mim_size(c, across=2300):

@@ -66,6 +66,34 @@ def twin_paths(ip_dir, name, block, process):
     return os.path.join(ip_dir, "twins", sub + ".sp"), sub
 
 
+def drawn(ip_dir, block, seed, pdk_root=None):
+    """The twin `pgrin twin` wrote for a block, written again for the link
+    with every part's error drawn with `seed` (its generator's redraw()):
+    (file, subckt), the file beside the twin's.  The subckt's name is the
+    twin's, so the link takes the one or the other.  ValueError for a twin
+    that was not written, or whose generator draws no errors."""
+    import json
+    from ..pdk import sg13g2
+    name, _, design = load(ip_dir)
+    process = design.spec.process
+    reg = _registry()
+    module = reg.get(block, {}).get(process)
+    if module is None or not hasattr(module, "redraw"):
+        raise ValueError("no twin of %r whose parts' errors can be drawn (have: %s)" % (
+            block, ", ".join(sorted(b for b in reg if any(hasattr(m, "redraw") for m in reg[b].values())))))
+    path, sub = twin_paths(ip_dir, name, block, process)
+    stem = os.path.splitext(path)[0]
+    if not os.path.isfile(stem + ".json"):
+        raise ValueError("no twin of %r in %s: run `pgrin twin %s %s` first" % (
+            block, os.path.join(ip_dir, "twins"), ip_dir, block))
+    with open(stem + ".json") as f:
+        record = json.load(f)
+    out = "%s_drawn%d.sp" % (stem, seed)
+    with open(out, "w") as f:
+        f.write(module.redraw(record, design, seed, sg13g2.Cards(pdk_root, tag=module.CARD_TAG)))
+    return out, sub
+
+
 def build(ip_dir, block, pdk_root=None, log=print, layout=False, run=True):
     """Size, write and characterize the twin of one block of an IP.
 

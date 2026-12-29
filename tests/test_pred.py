@@ -27,7 +27,7 @@ from peregrine.emit import write_all
 from peregrine.emit.vams import matcher_names
 from peregrine.pdk import sg13g2
 from peregrine.spec import LinkSpec
-from peregrine.twin import ngspice, pred_sg13g2 as pred, tgen_sg13g2 as tgen
+from peregrine.twin import ngspice, pred_sg13g2 as pred, rows, tgen_sg13g2 as tgen
 
 HAVE_PDK = bool(os.environ.get("PDK_ROOT")) and os.path.isdir(
     os.path.join(os.environ.get("PDK_ROOT", ""), sg13g2.PDK, "libs.tech"))
@@ -144,6 +144,54 @@ class TestNetlist(unittest.TestCase):
         self.assertIn("vdd vdd 0 1.2", self.lines)
         self.assertIn("vdd vdd 0 1.08", pred.netlist("x", self.d, dialect="ngspice", vdd=1.08).splitlines())
 
+    def test_with_a_seed_its_resistors_and_capacitors_are_not_what_they_were_drawn_to_be(self):
+        def parts(seed):
+            net = pred.netlist("tk_pred_sg13g2", self.d, dialect="ngspice", seed=seed)
+            return ({k: float(v) for k, v in re.findall(r"^([rc][a-z]\w*) \S+ \S+ (\S+)$", net, re.M)},
+                    [l for l in net.splitlines() if not re.match(r"[rc][a-z]\w* |x", l)])
+
+        drawn, rest = parts(None)
+        units = {n: k for n, _, _, k in pred.strings(self.p)}
+        self.assertEqual(sorted(drawn), sorted(list(units) + ["cc", "ct"]))
+        for n, k in units.items():
+            self.assertAlmostEqual(drawn[n], k * pred.UNIT, delta=1e-5 * drawn[n])
+        a, rest_a = parts(1001)
+        self.assertEqual(a, parts(1001)[0])
+        self.assertNotEqual(a, parts(1002)[0])
+        # a piece of so many units: the PDK's figure for one, 1.2%, over the root of their number
+        one = rows.rppd_spread(pred.RES_W, pred.RES_L)
+        self.assertAlmostEqual(one, 0.012, delta=0.0005)
+        for n, k in units.items():
+            self.assertNotEqual(a[n], drawn[n])
+            self.assertLess(abs(a[n] / drawn[n] - 1.0), 5 * one / k ** 0.5, n)
+        self.assertLess(abs(a["ct"] / pred.C_TOP - 1.0), 5 * rows.mim_spread(pred.C_TOP))
+        # the bias current and the supply are as they are
+        self.assertEqual(rest_a, rest)
+
+    def test_with_a_seed_every_transistor_has_errors_of_its_own(self):
+        mos = lambda **kw: {l.split()[0][1:]: l for l in
+                            pred.netlist("tk_pred_sg13g2", self.d, dialect="ngspice", **kw).splitlines() if l.startswith("x")}
+        plain, a = mos(), mos(seed=1001)
+        self.assertEqual(len(plain), len(pred.transistors(self.p, self.d.blocks["pred"]["vgn_unit"])))
+        self.assertTrue(all("own_" not in l for l in plain.values()))
+        self.assertEqual(a, mos(seed=1001))
+        self.assertNotEqual(a, mos(seed=1002))
+        for t in pred.transistors(self.p, self.d.blocks["pred"]["vgn_unit"]):
+            name, kind, w, length, ng = t[0], t[1], t[5], t[6], t[7]
+            f = plain[name].split()
+            self.assertEqual(a[name], sg13g2.mos_line(name, f[1], f[2], f[3], f[4], f[5], w, length, ng, 1,
+                                                      sg13g2.mos_errors(kind, w, length, 1001, "pred." + name)))
+
+    @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
+    def test_the_link_s_file_has_the_same_errors(self):
+        a = pred.netlist("tk_pred_sg13g2", self.d, dialect="ngspice", seed=1001)
+        v = pred.netlist("tk_pred_sg13g2", self.d, seed=1001)
+        own = dict(x.split("=") for x in re.search(r"^xm1 .*$", a, re.M).group(0).split()[10:])
+        got = dict(x.split("=") for x in re.search(r"^xm1 .*$", v, re.M).group(0).split()[6:])
+        self.assertEqual((float(got["delvto"]), float(got["factuo"])), (float(own["own_vt"]), float(own["own_uo"])))
+        self.assertEqual(re.findall(r"^r[ud]\d+ .*$", a, re.M), re.findall(r"^r[ud]\d+ .*$", v, re.M))
+        self.assertNotIn("delvto", pred.netlist("tk_pred_sg13g2", self.d))
+
     @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
     def test_for_the_link_it_carries_its_own_cards(self):
         text = pred.netlist("tk_pred_sg13g2", self.d)
@@ -256,8 +304,12 @@ class TestReadingARun(unittest.TestCase):
         ideal = pred.windows(d)
         symbols = pred.STEP_SYMBOLS if kw.get("step") else pred.SYMBOLS
 
+        seen = kw.pop("seen", None)
+
         def waves(deck, signals, tstep, tstop, cache, pdk_root=None, **more):
             self.assertEqual(more.get("threads"), 1)
+            if seen is not None:
+                seen.update(more, deck=deck)
             t = np.arange(0.0, tstop, tick / 40.0)
             out = []
             for sfx, cls, codes in p["matchers"]:
@@ -284,6 +336,8 @@ class TestReadingARun(unittest.TestCase):
         self.assertAlmostEqual(r["supply"], 100e-6, delta=1e-9)
         self.assertAlmostEqual(r["power"], 120e-6, delta=1e-9)
         self.assertAlmostEqual(r["short"], 0.0, delta=1e-6)
+        for o in r["outputs"].values():
+            self.assertAlmostEqual(o["own"], 0.0, delta=1e-3)
 
     def test_one_output_a_tenth_low(self):
         r, p = self.run_with(lambda sfx, high, level, eps: level * (1 + eps * (1 if high else -1)) * (0.9 if sfx == "11" else 1))
@@ -293,6 +347,14 @@ class TestReadingARun(unittest.TestCase):
         self.assertGreater(r["outputs"]["11"]["high"], -0.11)
         self.assertAlmostEqual(r["outputs"]["00"]["high"], 0.0, delta=1e-3)
         self.assertAlmostEqual(r["outputs"]["01"]["low"], 0.0, delta=1e-3)
+        # all together they are then half of that low, and against that this one is low and the other
+        # of the two that have the highest level high (one generator's levels are all none, and one's little)
+        self.assertAlmostEqual(r["scale"], 0.95, delta=0.002)
+        self.assertAlmostEqual(r["outputs"]["11"]["own"], -0.05, delta=0.002)
+        self.assertAlmostEqual(r["outputs"]["01"]["own"], 0.05, delta=0.002)
+        self.assertEqual(r["outputs"]["00"]["own"], 0.0)
+        self.assertGreater(r["outputs"]["10"]["own"], 0.0)
+        self.assertAlmostEqual(sum(o["own"] for o in r["outputs"].values()), 0.0, delta=1e-9)
 
     def test_a_dither_of_half_the_size(self):
         r, p = self.run_with(lambda sfx, high, level, eps: level * (1 + 0.5 * eps * (1 if high else -1)))
@@ -303,6 +365,25 @@ class TestReadingARun(unittest.TestCase):
         r, p = self.run_with(lambda sfx, high, level, eps: 0.99 * level * (1 + eps * (1 if high else -1)))
         self.assertTrue(r["ok"])
         self.assertAlmostEqual(r["scale"], 0.99, delta=1e-3)
+        # and none is then anywhere but with the others
+        self.assertLess(min(o["high"] for o in r["outputs"].values()), -0.005)
+        for o in r["outputs"].values():
+            self.assertAlmostEqual(o["own"], 0.0, delta=1e-3)
+
+    def test_a_run_with_the_parts_errors_drawn(self):
+        seen = {}
+        self.run_with(lambda sfx, high, level, eps: level, seen=seen, corner="slow", seed=1003)
+        # the corner as it is, and the errors in the deck: the transistors', the resistors', the capacitors'
+        self.assertEqual(seen["corner"], "mos_ss")
+        self.assertIsNone(seen.get("seed"))
+        self.assertEqual([l for l in seen["deck"].splitlines() if l.startswith(("ru", "rd", "c", "x"))][:60],
+                         [l for l in pred.netlist("tk_pred_sg13g2", link(), dialect="ngspice", vdd=1.08, seed=1003).splitlines()
+                          if l.startswith(("ru", "rd", "c", "x"))][:60])
+        self.assertGreater(seen["deck"].count(" pg_lv_"), 40)
+        seen = {}
+        self.run_with(lambda sfx, high, level, eps: level, seen=seen, corner="slow")
+        self.assertEqual(seen["corner"], "mos_ss")
+        self.assertNotIn(" pg_lv_", seen["deck"])
 
     def test_a_step_of_the_gain_control(self):
         r, p = self.run_with(lambda sfx, high, level, eps: level * (1 + eps * (1 if high else -1)), step=0.03)
@@ -311,8 +392,11 @@ class TestReadingARun(unittest.TestCase):
         self.assertEqual(r["settled"], 0.0)
 
 
-class TestMeasuring(unittest.TestCase):
-    def measure(self, bad=(), ticks=None):
+class _Measure:
+    def measure(self, bad=(), ticks=None, draws=0, drawn=None):
+        """measure() with simulate() by what is given here.  drawn: for a
+        seed and a corner, (scale, own, top, dither) of that twin, or None
+        for one that does not run."""
         d = link()
         tmp = tempfile.mkdtemp(prefix="pgrin-pred-")
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -321,15 +405,27 @@ class TestMeasuring(unittest.TestCase):
                 json.dump(ticks, f)
         calls = []
 
-        def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, step=0.0, pdk_root=None):
+        def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, step=0.0, pdk_root=None, seed=None):
+            if seed is not None:
+                own = drawn(seed, corner)
+                if own is None:
+                    raise ValueError("ngspice gave nothing")
+                return dict(ok=True, outputs={"00": dict(high=0.01, low=-0.01, worst=0.01, own=0.002 + own[1]),
+                                              "11": dict(high=0.01, low=-0.01, worst=0.01, own=-0.002 - own[1])},
+                            scale=own[0], top=own[2], dither=own[3], power=1e-4)
             calls.append((corner, bool(edges), step))
             ok = (corner, bool(edges)) not in bad
-            return dict(ok=ok, outputs={"00": dict(high=0.01, low=-0.01, worst=0.01)}, scale=0.99, dither=0.039,
-                        power=1e-4, top_after=(0.59, 0.63, 0.625), settled=1e-8)
+            return dict(ok=ok, outputs={"00": dict(high=0.01, low=-0.01, worst=0.01, own=0.002),
+                                        "11": dict(high=0.01, low=-0.01, worst=0.01, own=-0.002)},
+                        scale=0.99, dither=0.039, top=0.595, power=1e-4, top_after=(0.59, 0.63, 0.625), settled=1e-8)
 
         log = []
-        with mock.patch.object(pred, "simulate", simulate), mock.patch.object(pred, "follows", lambda *a, **k: (0.4, 0.9)):
+        with mock.patch.object(pred, "simulate", simulate), mock.patch.object(pred, "follows", lambda *a, **k: (0.4, 0.9)), \
+                mock.patch.object(pred, "DRAWS", draws):
             return pred.measure(d, tmp, "tk_pred_sg13g2", "tk", log=log.append), calls, log
+
+
+class TestMeasuring(_Measure, unittest.TestCase):
 
     def test_three_corners_a_step_and_the_range(self):
         m, calls, log = self.measure()
@@ -371,7 +467,77 @@ class TestMeasuring(unittest.TestCase):
         self.assertIn("followed within 1% from 400 mV to 900 mV", text)
         self.assertIn("a step of it      of 30 mV", text)
         self.assertNotIn("with the ticks", text)
+        # no draws were made
+        self.assertEqual(m["drawn"], {})
+        self.assertNotIn("  not alike  ", text)
+        self.assertIn("not in that       parts that are not alike, a layout", text)
         self.assertIn("not run", pred.summary(dict(rec, measured=None), d))
+
+
+class TestPartsNotAlike(_Measure, unittest.TestCase):
+    """measure() with draws: twins whose parts have errors of their own."""
+
+    OWN = {1001: (0.97, -0.003, 0.585, 0.0395), 1002: (0.99, -0.001, 0.592, 0.0390),
+           1003: (1.01, 0.001, 0.598, 0.0392), 1004: (1.03, 0.003, 0.605, 0.0388)}
+
+    def test_all_the_outputs_together_and_one_against_the_others(self):
+        m, calls, log = self.measure(draws=4, drawn=lambda seed, corner: self.OWN[seed])
+        self.assertTrue(m["ok"])
+        self.assertEqual(sorted(m["drawn"]), ["fast", "slow", "typical"])
+        for corner, r in m["drawn"].items():
+            self.assertEqual((r["corner"], r["draws"], r["lost"]), (corner, 4, 0))
+            mean, sigma, least, most = r["scale"]
+            self.assertAlmostEqual(mean, 1.0)
+            self.assertAlmostEqual(sigma, (0.002 / 3) ** 0.5)
+            self.assertEqual((least, most), (0.97, 1.03))
+            # an output against where the twin as drawn has it: 1 and 3 thousandths either way
+            self.assertAlmostEqual(r["own"][0], (0.00002 / 4) ** 0.5)
+            self.assertAlmostEqual(r["own"][1], 0.003)
+            self.assertAlmostEqual(r["top"], float(np.std([0.585, 0.592, 0.598, 0.605], ddof=1)))
+            self.assertEqual(r["dither"], (0.0388, 0.0395))
+        # the runs of the twin as drawn are as without draws
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(log), 7)
+        self.assertIn("4 twins at each corner, every transistor, resistor and capacitor with an error of its own", log[3])
+        self.assertEqual(log[4], "  typical corner: all the outputs together 2.6% rms about +0.0% of the block's, from -3.0% to "
+                                 "+3.0% (the strings' top 8.524 mV rms); one against the others 0.22% of the highest level "
+                                 "rms, at the most 0.30%; the dither +-3.88% to +-3.95%; over 4 twins")
+        m["at_rate"].update(top=0.595, vgn=0.596, short=2e-4, supply=1e-4, vdd=1.2, temp=27.0)
+        for c, v in (("slow", 1.08), ("fast", 1.32)):
+            m["corners"][c].update(vdd=v, temp=125.0)
+        d = link()
+        p = pred.plan(d)
+        text = pred.summary(dict(subckt="tk_pred_sg13g2", measured=m, size=dict(
+            matchers=[list(x) for x in p["matchers"]], used=p["used"], up=p["up"], down=p["down"], unit=pred.UNIT,
+            c_loop=pred.C_LOOP, c_top=pred.C_TOP, output_device=[38e-6, 0.5e-6, 38])), d)
+        self.assertIn("  not alike         transistors, resistors and capacitors with errors of their own, from the "
+                      "PDK's models: all the outputs together 2.6% rms", text)
+        self.assertIn("\n    slow corner     all the outputs together ", text)
+        self.assertIn("\n    fast corner     all the outputs together ", text)
+        self.assertIn("not in that       a layout", text)
+
+    def test_a_twin_that_does_not_run(self):
+        m, calls, log = self.measure(draws=4, drawn=lambda seed, corner: None if (seed, corner) == (1002, "fast")
+                                     else self.OWN[seed])
+        self.assertFalse(m["ok"])
+        self.assertEqual((m["drawn"]["fast"]["draws"], m["drawn"]["fast"]["lost"]), (3, 1))
+        self.assertIn("over 3 twins; 1 more did not run", log[6])
+        with self.assertRaisesRegex(ValueError, r"did not run with its parts' errors drawn \(1 of 4 draws did\)"):
+            self.measure(draws=4, drawn=lambda seed, corner: self.OWN[seed] if seed == 1001 else None)
+
+    def test_what_the_gain_loop_takes_up_and_what_it_does_not(self):
+        def but(seed, **new):
+            return lambda s, corner: tuple(new.get(k, v) for k, v in zip(("scale", "own", "top", "dither"), self.OWN[s])) \
+                if s == seed else self.OWN[s]
+
+        # all the outputs together 8% low: the gain loop's; 12%: not
+        self.assertTrue(self.measure(draws=4, drawn=but(1001, scale=0.92))[0]["ok"])
+        self.assertFalse(self.measure(draws=4, drawn=but(1001, scale=0.88))[0]["ok"])
+        # one output 2% of the highest level from the others: within what an output may be off; 4%: not
+        self.assertTrue(self.measure(draws=4, drawn=but(1003, own=0.02))[0]["ok"])
+        self.assertFalse(self.measure(draws=4, drawn=but(1003, own=0.04))[0]["ok"])
+        # a dither of half the size
+        self.assertFalse(self.measure(draws=4, drawn=but(1004, dither=0.02))[0]["ok"])
 
 
 @unittest.skipUnless(HAVE_PDK and ngspice.available(), "needs PDK_ROOT, ngspice and openvaf-r")
@@ -384,11 +550,31 @@ class TestPredOnNgspice(unittest.TestCase):
         cls.d = link()
         write_all(cls.d, cls.tmp)
         cls.log = []
-        cls.rec = twin.build(cls.tmp, "pred", log=cls.log.append)
+        with mock.patch.object(pred, "DRAWS", 8):
+            cls.rec = twin.build(cls.tmp, "pred", log=cls.log.append)
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, True)
+
+    def test_with_parts_that_are_not_alike(self):
+        m = self.rec["measured"]
+        self.assertEqual(sorted(m["drawn"]), ["fast", "slow", "typical"])
+        for corner, r in m["drawn"].items():
+            self.assertEqual((r["draws"], r["lost"]), (8, 0), corner)
+            # the buffer's pair and mirror, millivolts from balance: all the levels together a part in a hundred
+            self.assertGreater(r["scale"][1], 0.002)
+            self.assertLess(r["scale"][1], 0.03)
+            self.assertGreater(r["top"], 1e-3)
+            self.assertLess(r["top"], 15e-3)
+            # one output against another, the resistors': under a thousandth of the highest level here,
+            # where the two generators that have levels to speak of have the same ones
+            self.assertGreater(r["own"][0], 0.00002)
+            self.assertLess(r["own"][0], 0.005)
+            self.assertLess(r["own"][1], 0.015)
+            for x in r["dither"]:
+                self.assertAlmostEqual(x, 0.04, delta=pred.DITHER * 0.04)
+        self.assertIn("  not alike  ", pred.summary(self.rec, self.d))
 
     def test_its_outputs_are_the_block_s_at_three_corners(self):
         m = self.rec["measured"]
@@ -436,7 +622,8 @@ class TestPredInTheLink(unittest.TestCase):
         cls.ip = os.path.join(cls.tmp, "tk")
         cls.d = link(length=2e-3, word=8)
         write_all(cls.d, cls.ip)
-        twin.build(cls.ip, "pred", log=lambda *a: None)
+        with mock.patch.object(pred, "DRAWS", 0):
+            twin.build(cls.ip, "pred", log=lambda *a: None)
         cls.twins = {"tk_pred": twin.twin_paths(cls.ip, "tk", "pred", "sg13g2")}
 
     @classmethod

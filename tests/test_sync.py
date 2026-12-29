@@ -7,6 +7,8 @@ the link check does with it need no simulator; the runs on ngspice
 (PDK_ROOT, ngspice, openvaf-r) are some minutes.
 """
 
+import io
+import json
 import os
 import re
 import shutil
@@ -25,7 +27,7 @@ from peregrine import twin
 from peregrine.emit import write_all
 from peregrine.pdk import sg13g2
 from peregrine.spec import LinkSpec
-from peregrine.twin import ngspice, sync_sg13g2 as sync
+from peregrine.twin import ngspice, rows, sync_sg13g2 as sync
 
 HAVE_PDK = bool(os.environ.get("PDK_ROOT")) and os.path.isdir(
     os.path.join(os.environ.get("PDK_ROOT", ""), sg13g2.PDK, "libs.tech"))
@@ -221,6 +223,97 @@ class TestInTheLink(unittest.TestCase):
         self.assertIn("sync", twin.IN_THE_LINK)
         self.assertIs(twin.generator("sync", "sg13g2"), sync)
 
+    def record(self, block="sync", size=None):
+        os.makedirs(os.path.join(self.tmp, "twins"), exist_ok=True)
+        sub = "tk_%s_sg13g2" % block
+        with open(os.path.join(self.tmp, "twins", sub + ".json"), "w") as f:
+            json.dump(dict(block=block, subckt=sub, size=dict(SIZE, c_hold=6e-14) if size is None else size), f)
+        return sub
+
+    @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
+    def test_a_twin_with_its_parts_errors_drawn_for_the_link(self):
+        with self.assertRaisesRegex(ValueError, "run `pgrin twin .* sync` first"):
+            twin.drawn(self.tmp, "sync", 1005)
+        sub = self.record()
+        path, name = twin.drawn(self.tmp, "sync", 1005)
+        self.assertEqual((path, name), (os.path.join(self.tmp, "twins", "tk_sync_sg13g2_drawn1005.sp"), sub))
+        with open(path) as f:
+            text = f.read()
+        # the twin of the record's size with that seed's errors, under the twin's own name
+        self.assertEqual(text, sync.netlist(sub, SIZE, "* Every part's error drawn, with seed 1005.",
+                                            cards=sg13g2.Cards(tag=sync.CARD_TAG), seed=1005))
+        self.assertIn(".subckt tk_sync_sg13g2 ", text)
+        self.assertEqual(text.count(" delvto="), 415)
+        self.assertTrue(sync.wants_strobe(path, sub))
+        # another seed is another file, and the twin's own is left as it is
+        self.assertNotEqual(twin.drawn(self.tmp, "sync", 1006)[0], path)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.tmp, "twins"))),
+                         ["tk_sync_sg13g2.json", "tk_sync_sg13g2_drawn1005.sp", "tk_sync_sg13g2_drawn1006.sp"])
+        # the delay's and the generators' too; the integrator's generator draws none
+        self.record("vcdl", dict(c=8e-14))
+        self.record("pred", {})
+        for block, count in (("vcdl", 21), ("pred", None)):
+            path, name = twin.drawn(self.tmp, block, 1005)
+            with open(path) as f:
+                text = f.read()
+            self.assertIn(".subckt tk_%s_sg13g2 " % block, text)
+            self.assertEqual(text.count(" delvto="), text.count("\nx"))
+            if count:
+                self.assertEqual(text.count(" delvto="), count)
+        with self.assertRaisesRegex(ValueError, r"can be drawn \(have: pred, sync, vcdl\)"):
+            twin.drawn(self.tmp, "dint", 1005)
+
+    @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
+    def test_a_start_that_the_simulator_does_not_find_is_said(self):
+        class Ran:
+            returncode, pid = 1, 0
+
+            def __init__(self, *args, **kw):
+                pass
+
+            def communicate(self, timeout=None):
+                return "vamos: tools\n** Fatal: VACASK initialize failed for netlist /x/vamos.sim\n", None
+
+        with mock.patch.object(check_mod, "find_vamos", return_value="/bin/true"), \
+                mock.patch.object(check_mod.subprocess, "Popen", Ran):
+            res = check_mod.check(self.tmp)
+        self.addCleanup(shutil.rmtree, res["dir"], True)        # a run that fails is kept
+        self.assertFalse(res["ok"])
+        said = check_mod.format_result(res)
+        self.assertIn("VACASK initialize failed for netlist /x/vamos.sim", said)
+        self.assertIn("operating point at the start was not found", said)
+        # and another failure is left as it is
+        Ran.communicate = lambda self, timeout=None: ("vamos: error: no such file\n", None)
+        with mock.patch.object(check_mod, "find_vamos", return_value="/bin/true"), \
+                mock.patch.object(check_mod.subprocess, "Popen", Ran):
+            res = check_mod.check(self.tmp)
+        self.addCleanup(shutil.rmtree, res["dir"], True)
+        self.assertNotIn("operating point", check_mod.format_result(res))
+        self.assertIn("no such file", check_mod.format_result(res))
+
+    def test_the_check_is_given_the_drawn_twin(self):
+        from peregrine import cli
+        sub = self.record()
+        with open(os.path.join(self.tmp, "twins", sub + ".sp"), "w") as f:
+            f.write(sync.netlist(sub, SIZE))
+        asked = {}
+
+        def check(ip, **kw):
+            asked.update(kw)
+            return dict(ok=True)
+
+        with mock.patch("peregrine.check.check", check), mock.patch("peregrine.check.format_result", lambda r: "ok"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(cli.main(["check", self.tmp, "--twin", "sync", "--drawn", "1007"]), 0)
+            self.assertEqual(asked["twins"], {"tk_sync": (os.path.join(self.tmp, "twins", "tk_sync_sg13g2_drawn1007.sp"), sub)})
+            self.assertIn("the sync twin with every part's error drawn, seed 1007", out.getvalue())
+            self.assertEqual(cli.main(["check", self.tmp, "--twin", "sync"]), 0)
+            self.assertEqual(asked["twins"], {"tk_sync": (os.path.join(self.tmp, "twins", "tk_sync_sg13g2.sp"), sub)})
+            self.assertEqual(asked["timeout"], 900.0)
+            # a long run of a link with twins is given the time it takes
+            self.assertEqual(cli.main(["check", self.tmp, "--twin", "sync", "--symbols", "1800", "--timeout", "3600"]), 0)
+            self.assertEqual((asked["timeout"], asked["symbols"]), (3600.0, 1800))
+
 
 class TestReadingTheRuns(unittest.TestCase):
     def three(self, slope):
@@ -254,7 +347,8 @@ class TestReadingTheRuns(unittest.TestCase):
         d = link()
         sy = d.blocks["sync"]
         step = (1.0 / d.spec.rate) / sy["c_loop"]
-        # the timing at half the block's rate; the gain's control moving as for 0.3 mV of error
+        # the timing at half the block's rate; the gain's control moving as for 0.3 mV of error,
+        # which is a loop that stands still with its error 0.3 mV the other way
         r, _ = self.three(lambda dp, dg: (0.5 * sy["gp"] * step * 2 * dp, -sy["gg"] * step * (2 * dg + 0.3e-3)))
         self.assertAlmostEqual(r["rate"][0], 0.5)
         self.assertAlmostEqual(r["rate"][1], 1.0)
@@ -291,22 +385,22 @@ class TestReadingTheRuns(unittest.TestCase):
         self.assertIn("415 transistors; the loops are let go 256 symbols after the start", text)
         self.assertIn("integrators       two: 150 fF and 250 fF, with input capacitors of 180 fF (timing) and 90 fF (gain)", text)
         self.assertIn("the loops move at 1.01 and 0.98 of the block's rates", text)
-        self.assertIn("as for 40 uV and -60 uV of the block's error", text)
+        self.assertIn("they stand still at 40 uV and -60 uV of the block's error", text)
         self.assertIn("slow corner       ss transistors, 1.08 V, 125 C: ", text)
         self.assertIn("the controls      can go from 470 mV to 720 mV (timing) and from 480 mV to 710 mV (gain)", text)
         # a record without the draws says so; one with them says what they gave
-        self.assertIn("not in that       transistors that are not alike, a layout,", text)
+        self.assertIn("not in that       parts that are not alike, a layout, the bias current", text)
         self.assertNotIn("rms (timing)", text)
         dr = dict(corner="typical", draws=32, lost=0, mean=(2e-4, -1e-4), sigma=(7.5e-4, 6.9e-4), worst=(2.3e-3, 1.3e-3),
                   start=(4.6e-3, 4.4e-3), each=[])
         rec["measured"]["drawn"] = dict(typical=dr, fast=dict(dr, corner="fast", draws=30, lost=2, sigma=(8.9e-4, 8.3e-4)))
         text = sync.summary(rec, d)
-        self.assertIn("  not alike         transistors with errors of their own, from the PDK's models: with nothing to find the "
-                      "loops move as for 750 uV rms (timing) and 690 uV rms (gain) of the block's error, at the most 2.3 mV "
-                      "and 1.3 mV, over 32 twins\n", text)
-        self.assertIn("    fast corner     with nothing to find the loops move as for 890 uV rms (timing) and 830 uV rms (gain)", text)
+        self.assertIn("  not alike         transistors, capacitors and resistors with errors of their own, from the PDK's models: "
+                      "the loops stand still at 750 uV rms (timing) and 690 uV rms (gain) of the block's error, at the most "
+                      "2.3 mV and 1.3 mV, over 32 twins\n", text)
+        self.assertIn("    fast corner     the loops stand still at 890 uV rms (timing) and 830 uV rms (gain)", text)
         self.assertIn("over 30 twins; 2 more did not run", text)
-        self.assertIn("not in that       a layout, capacitors and resistors that are not alike", text)
+        self.assertIn("not in that       a layout, the bias current and the supply as circuits", text)
 
 
 class TestSizing(unittest.TestCase):
@@ -374,22 +468,98 @@ class TestTransistorsNotAlike(unittest.TestCase):
         self.assertEqual(part["ofg"], "outputs")
         self.assertEqual(part["fat1n"], "logic")
 
-    def test_errors_in_some_of_the_parts_only(self):
-        # as it is written every transistor is left to the corner; with parts named, the others are told to be exact
-        self.assertNotIn("mm_ok", sync.netlist("x", SIZE, dialect="ngspice"))
-        lines = [l for l in sync.netlist("x", SIZE, dialect="ngspice", drawn=("holds", "turn")).splitlines()
-                 if l.startswith("x")]
-        self.assertEqual(len(lines), 415)
-        part = sync.parts()
-        for l in lines:
-            self.assertEqual(l.endswith(" mm_ok=0"), part[l.split()[0][1:]] not in ("holds", "turn"), l)
-        self.assertEqual(sum(not l.endswith(" mm_ok=0") for l in lines), 16)
-        with self.assertRaisesRegex(ValueError, "drawn"):
-            sync.netlist("x", SIZE, dialect="ngspice", drawn=("hold",))
-        with self.assertRaisesRegex(ValueError, "drawn"):
-            sync.netlist("x", SIZE, drawn=("holds",))
+    def mos(self, **kw):
+        return {l.split()[0][1:]: l for l in sync.netlist("x", SIZE, dialect="ngspice", **kw).splitlines()
+                if l.startswith("x")}
 
-    def test_a_drawn_run_is_at_the_corner_s_section_of_errors(self):
+    def test_with_a_seed_every_transistor_has_errors_of_its_own(self):
+        # as it is written: the PDK's own wrappers, and nothing drawn
+        plain = self.mos()
+        self.assertEqual(len(plain), 415)
+        self.assertTrue(all(" sg13_lv_" in l and "own_" not in l for l in plain.values()))
+        a = self.mos(seed=1001)
+        self.assertEqual(a, self.mos(seed=1001))
+        self.assertNotEqual(a, self.mos(seed=1002))
+        for name, l in a.items():
+            f = plain[name].split()
+            kind = f[5][len("sg13_lv_")]
+            w, length = float(f[6][2:]), float(f[7][2:])
+            # the wrapper that takes its errors, the geometry as drawn, and the errors the PDK's figures give
+            self.assertEqual(l.split()[:10], f[:5] + ["pg_lv_%smos" % kind] + f[6:])
+            self.assertEqual(l, sg13g2.mos_line(name, f[1], f[2], f[3], f[4], f[5], w, length, int(f[8][3:]), 1,
+                                                sg13g2.mos_errors(kind, w, length, 1001, "sync." + name)), name)
+        # a switch on a follower's gate, 0.15 um by 0.13 um: its threshold is tens of millivolts off
+        vt = [float(re.search(r"own_vt=(\S+)", a[n]).group(1)) for n, p in sync.parts().items() if p == "gates"
+              and " pg_lv_nmos " in a[n]]
+        self.assertEqual(len(vt), 16)
+        self.assertGreater(np.std(vt), 0.012)
+        self.assertLess(np.std(vt), 0.05)
+
+    def test_errors_in_some_of_the_parts_only(self):
+        plain, a = self.mos(), self.mos(seed=1001)
+        some = self.mos(seed=1001, drawn=("holds", "turn"))
+        part = sync.parts()
+        # those parts' transistors have the errors they have when all are drawn; the others are as written
+        for name, l in some.items():
+            self.assertEqual(l, a[name] if part[name] in ("holds", "turn") else plain[name], name)
+        self.assertEqual(sum(" pg_lv_" in l for l in some.values()), 16)
+        with self.assertRaisesRegex(ValueError, "drawn"):
+            sync.netlist("x", SIZE, dialect="ngspice", seed=1001, drawn=("hold",))
+
+    @unittest.skipUnless(HAVE_PDK, "PDK_ROOT does not point at the IHP SG13G2 PDK")
+    def test_the_link_s_file_has_the_same_errors(self):
+        a = self.mos(seed=1001)
+        text = sync.netlist("x", SIZE, seed=1001)
+        link_s = {l.split()[0][1:]: l for l in text.splitlines() if l.startswith("x")}
+        self.assertEqual(sorted(link_s), sorted(a))
+        for name in ("m1pa", "sh1p", "a1g", "fat1n"):
+            f = a[name].split()
+            own = [float(x.split("=")[1]) for x in f[10:]]
+            got = dict(x.split("=") for x in link_s[name].split()[6:])
+            self.assertAlmostEqual(float(got["w"]), float(f[6][2:]) + own[0], delta=1e-15)
+            self.assertAlmostEqual(float(got["l"]), float(f[7][2:]) + own[1], delta=1e-15)
+            self.assertEqual((float(got["delvto"]), float(got["factuo"])), (own[2], own[3]))
+        # the cards are those of the geometries as drawn: no more of them than without a seed
+        self.assertEqual(text.count(".model "), sync.netlist("x", SIZE).count(".model "))
+        # and the capacitors
+        cap = lambda t: re.search(r"^ch1p h1p 0 (\S+)$", t, re.M).group(1)
+        self.assertEqual(cap(text), cap(sync.netlist("x", SIZE, dialect="ngspice", seed=1001)))
+        self.assertNotIn("delvto", sync.netlist("x", SIZE))
+
+    def test_with_a_seed_its_capacitors_and_resistors_are_not_what_they_were_drawn_to_be(self):
+        def passive(**kw):
+            net = sync.netlist("x", SIZE, dialect="ngspice", **kw)
+            return ({k: float(v) for k, v in re.findall(r"^([cr]\w+) \S+ \S+ (\S+)$", net, re.M)},
+                    [l for l in net.splitlines() if not re.match(r"[cr]\w+ \S+ \S+ \S+$", l)])
+
+        exact, rest = passive()
+        # four holds, four input capacitors, two integrators', and what else there is; the two dividers
+        self.assertEqual(sum(k.startswith("c") for k in exact), 18)
+        self.assertEqual(sorted(k for k in exact if k.startswith("r")), ["rrbg", "rrbp", "rrtg", "rrtp", "rzg", "rzp"])
+        a, rest_a = passive(seed=1001)
+        self.assertEqual(a, passive(seed=1001)[0])
+        self.assertNotEqual(a, passive(seed=1002)[0])
+        for k, v in exact.items():
+            self.assertNotEqual(a[k], v, k)
+            # a capacitor: a hundredth for a square micron; a resistor: a piece of polysilicon half a micron wide
+            sigma = rows.mim_spread(v) if k.startswith("c") else rows.rppd_spread(0.5e-6, rows.rppd_length(v, 0.5e-6))
+            self.assertLess(abs(a[k] / v - 1.0), 5 * sigma, k)
+        self.assertAlmostEqual(rows.mim_spread(exact["ch1p"]), 0.0016, delta=0.0001)        # a hold of 60 fF
+        self.assertAlmostEqual(rows.rppd_spread(0.5e-6, rows.rppd_length(exact["rrbp"], 0.5e-6)), 0.0022, delta=0.0002)
+        # one kind only: the others as they are drawn, and that kind's errors the same as with both
+        c_only, rest_c = passive(seed=1001, drawn=("capacitors",))
+        r_only, _ = passive(seed=1001, drawn=("resistors",))
+        for k, v in exact.items():
+            self.assertEqual(c_only[k], a[k] if k.startswith("c") else v, k)
+            self.assertEqual(r_only[k], a[k] if k.startswith("r") else v, k)
+        # and the transistors then as written
+        self.assertEqual(rest_c, rest)
+        self.assertNotEqual(rest_a, rest)
+        # with transistors' parts named, the passive ones are exact unless named too
+        self.assertEqual(passive(seed=1001, drawn=("gates",))[0], exact)
+        self.assertEqual(passive(seed=1001, drawn=("gates", "capacitors"))[0], c_only)
+
+    def test_a_drawn_run_is_at_its_corner_with_the_errors_in_its_deck(self):
         d = link()
         asked = []
 
@@ -401,10 +571,22 @@ class TestTransistorsNotAlike(unittest.TestCase):
         with mock.patch.object(ngspice, "waves", waves):
             sync.simulate(d, "/nowhere", "x", SIZE, symbols=40)
             sync.simulate(d, "/nowhere", "x", SIZE, "slow", symbols=40, seed=1003, drawn=("gates",))
-        self.assertEqual((asked[0][0]["corner"], asked[0][0]["seed"]), ("mos_tt", None))
-        self.assertNotIn("mm_ok", asked[0][1])
-        self.assertEqual((asked[1][0]["corner"], asked[1][0]["seed"]), ("mos_ss_mismatch", 1003))
-        self.assertEqual(asked[1][1].count(" mm_ok=0"), 415 - 24)
+        # the corner is the PDK's plain one either way: the errors are in the deck, not the simulator's to draw
+        self.assertEqual(asked[0][0]["corner"], "mos_tt")
+        self.assertNotIn(" pg_lv_", asked[0][1])
+        self.assertEqual(asked[1][0]["corner"], "mos_ss")
+        self.assertIsNone(asked[1][0].get("seed"))
+        self.assertEqual(asked[1][1].count(" pg_lv_"), 24)
+        self.assertEqual(asked[1][1].count(" sg13_lv_"), 415 - 24)
+        # the capacitors and the resistors are drawn with the run's seed, where they are not left out
+        hold = lambda net: re.search(r"^ch1p h1p 0 (\S+)$", net, re.M).group(1)
+        self.assertEqual(hold(asked[0][1]), "6e-14")
+        self.assertEqual(hold(asked[1][1]), "6e-14")
+        with mock.patch.object(ngspice, "waves", waves):
+            sync.simulate(d, "/nowhere", "x", SIZE, "slow", symbols=40, seed=1003)
+        self.assertEqual(asked[2][1].count(" pg_lv_"), 415)
+        self.assertNotEqual(hold(asked[2][1]), "6e-14")
+        self.assertEqual(hold(asked[2][1]), hold(sync.netlist("x", SIZE, dialect="ngspice", seed=1003)))
 
     def spread(self, slope, draws=6, **kw):
         """slope(seed) -> the two controls' volts a symbol with nothing to find, or None for a run that fails."""
@@ -429,7 +611,7 @@ class TestTransistorsNotAlike(unittest.TestCase):
         d = link()
         sy = d.blocks["sync"]
         step = (1.0 / d.spec.rate) / sy["c_loop"]
-        # a twin at half the block's rate (timing) and twice it (gain) that moves as for these errors
+        # a twin at half the block's rate (timing) and twice it (gain) whose loops stand still at these errors
         errs = {1001: (1e-3, 0.0), 1002: (-1e-3, 2e-3), 1003: (3e-3, -2e-3), 1004: (-3e-3, 0.0)}
         r, _, seen = self.spread(lambda seed: (-0.5 * sy["gp"] * step * errs[seed][0], 2.0 * sy["gg"] * step * errs[seed][1]),
                                  draws=4)
@@ -470,7 +652,7 @@ class TestTransistorsNotAlike(unittest.TestCase):
         self.assertEqual(sorted(m["drawn"]), ["fast", "slow", "typical"])
         self.assertTrue(m["ok"])
         self.assertTrue(any("32 twins at each corner" in l for l in log))
-        self.assertTrue(any("fast corner: with nothing to find the loops move as for 700 uV rms (timing)" in l for l in log))
+        self.assertTrue(any("fast corner: the loops stand still at 700 uV rms (timing)" in l for l in log))
         # one loop's offset too widely spread at one corner, and the twin is not good
         m, _, _ = self.measured(lambda corner: (0.7e-3, 1.6e-3 if corner == "slow" else 0.8e-3))
         self.assertFalse(m["ok"])

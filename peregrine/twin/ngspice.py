@@ -166,7 +166,9 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None
     ngspice has it (as batch() does).  threads: how many ngspice evaluates
     devices with, if not $PGRIN_NGSPICE_THREADS or its own choice.  seed:
     what the errors of the transistors of a *_mismatch corner are drawn
-    from (as batch() has it).
+    from (as batch() has it).  A netlist in which transistors have their
+    errors given (sg13g2.mos_line()) is given the wrappers that take them
+    (sg13g2.own_wrappers()), at any corner.
     """
     if timeout is None:
         try:
@@ -183,9 +185,11 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None
             # Only what is asked for is kept: a circuit extracted from a layout has
             # thousands of nodes, and their waveforms are gigabytes.
             f.write("* pgrin: a twin on ngspice with the PDK's library\n"
-                    ".lib cornerMOSlv.lib %s\n.temp %g\n%s%s\n.save %s\n.end\n"
+                    ".lib cornerMOSlv.lib %s\n.temp %g\n%s%s%s\n.save %s\n.end\n"
                     % (corner, sg13g2.TEMP if temp is None else temp,
-                       ".options klu\n" if large and has_klu() else "", netlist, " ".join(signals)))
+                       ".options klu\n" if large and has_klu() else "",
+                       sg13g2.own_wrappers(pdk_root) + "\n" if any(" %s " % n in netlist for n in sg13g2.OWN.values())
+                       else "", netlist, " ".join(signals)))
         with open(os.path.join(work, "run.sp"), "w") as f:
             f.write("* run\n.control\n%s%s%s\nsource deck.cir\ntran %.6g %.6g\nwrdata out.txt %s\nquit\n.endc\n.end\n"
                     % (_threads(threads), "setseed %d\n" % seed if seed is not None else "",

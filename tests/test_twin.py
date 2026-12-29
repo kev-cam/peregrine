@@ -373,6 +373,85 @@ class TestPdk(unittest.TestCase):
         self.assertNotEqual(a.split()[5], c.split()[5])
         self.assertEqual(cards.text().count(".model "), 2)
 
+    def test_a_transistor_s_errors_are_drawn_as_the_pdk_draws_them(self):
+        # the figures are the PDK's
+        models = os.path.join(sg13g2.pdk_root(), sg13g2.PDK, "libs.tech", "ngspice", "models")
+        with open(os.path.join(models, "sg13g2_moslv_mismatch.lib")) as f:
+            got = {k: float(v) for k, v in re.findall(r"^\.param\s+(\w+)\s*=\s*([-+.\deE]+)", f.read(), re.M)}
+        for kind in "np":
+            self.assertEqual(sg13g2.MOS_MM[kind], tuple(got["sg13g2_lv_%smos_%s_mm" % (kind, k)]
+                                                        for k in ("delvto", "factuo", "dw", "dl")))
+        # and so is how they go with the size: its wrapper has the threshold's and the gain's over the
+        # root of the gate's area in square microns, and the width's and the length's as they are
+        with open(os.path.join(models, "sg13g2_moslv_mod_mismatch.lib")) as f:
+            text = f.read()
+        self.assertIn("delvto='agauss(0, sg13g2_lv_nmos_delvto_mm/sqrt(m*l*w*1e12), (mm_ok != 1 ? 0 : 1))'", text)
+        self.assertIn("factuo='agauss(1, sg13g2_lv_pmos_factuo_mm/sqrt(m*l*w*1e12), (mm_ok != 1 ? 0 : 1))'", text)
+        self.assertIn("w='agauss(w, sg13g2_lv_nmos_dw_mm, (mm_ok != 1 ? 0 : 1))'", text)
+        self.assertIn("l='agauss(l, sg13g2_lv_pmos_dl_mm, (mm_ok != 1 ? 0 : 1))'", text)
+        # a switch of the least size: 28 mV of threshold, 3.6% of gain, 4 nm and 2 nm
+        e = np.array([sg13g2.mos_errors("n", 0.15e-6, 0.13e-6, 7, "t%d" % k) for k in range(4000)])
+        want = (4e-9, 2e-9, 3.9e-3 / (0.15 * 0.13) ** 0.5, 5e-3 / (0.15 * 0.13) ** 0.5)
+        for k in range(4):
+            self.assertAlmostEqual(e[:, k].std() / want[k], 1.0, delta=0.05)
+            self.assertAlmostEqual(e[:, k].mean(), 1.0 if k == 3 else 0.0, delta=0.06 * want[k])
+        self.assertAlmostEqual(want[2], 0.0279, places=4)
+        # a device of 4 um by 0.5 um, PMOS: 1.6 mV
+        e = np.array([sg13g2.mos_errors("p", 4e-6, 0.5e-6, 7, "t%d" % k)[2] for k in range(4000)])
+        self.assertAlmostEqual(e.std(), 2.2e-3 / 2.0 ** 0.5, delta=0.1e-3)
+        # a part's errors are its own for the seed, whatever else is drawn and in whatever order
+        a = sg13g2.mos_errors("n", 1e-6, 0.13e-6, 1001, "sync.m1pa")
+        self.assertEqual(a, sg13g2.mos_errors("n", 1e-6, 0.13e-6, 1001, "sync.m1pa"))
+        self.assertNotEqual(a, sg13g2.mos_errors("n", 1e-6, 0.13e-6, 1002, "sync.m1pa"))
+        self.assertNotEqual(a, sg13g2.mos_errors("n", 1e-6, 0.13e-6, 1001, "sync.m2pa"))
+        self.assertNotEqual(a, sg13g2.mos_errors("n", 1e-6, 0.13e-6, 1001, "pred.m1pa"))
+
+    def test_a_transistor_with_its_errors_given(self):
+        own = (4e-9, -2e-9, 0.0125, 0.97)
+        # for ngspice: the wrapper that takes them, the geometry as it was drawn
+        self.assertEqual(sg13g2.mos_line("a", "d", "g", "s", "b", "sg13_lv_nmos", 2e-6, 0.13e-6, 2),
+                         "xa d g s b sg13_lv_nmos w=2e-06 l=1.3e-07 ng=2 m=1")
+        self.assertEqual(sg13g2.mos_line("a", "d", "g", "s", "b", "sg13_lv_pmos", 2e-6, 0.13e-6, 2, own=own),
+                         "xa d g s b pg_lv_pmos w=2e-06 l=1.3e-07 ng=2 m=1 own_w=4e-09 own_l=-2e-09 own_vt=0.0125 own_uo=0.97")
+        cards = sg13g2.Cards()
+        self.assertEqual(cards.mos("a", "d", "g", "s", "b", "sg13_lv_pmos", 2e-6, 0.13e-6, 2, dialect="ngspice", own=own),
+                         sg13g2.mos_line("a", "d", "g", "s", "b", "sg13_lv_pmos", 2e-6, 0.13e-6, 2, own=own))
+        # for VACASK: the card and the junctions of the geometry as drawn, as in the PDK's wrapper; the
+        # width and the length it has, the threshold's shift and the gain's factor on the instance
+        plain = cards.mos("a", "d", "g", "s", "b", "sg13_lv_pmos", 2e-6, 0.13e-6, 2).split()
+        mine = cards.mos("a", "d", "g", "s", "b", "sg13_lv_pmos", 2e-6, 0.13e-6, 2, own=own).split()
+        self.assertEqual(mine[:6], plain[:6])
+        self.assertEqual(plain[6:8], ["w=2e-06", "l=1.3e-07"])
+        self.assertEqual(mine[6:8], ["w=2.004e-06", "l=1.28e-07"])
+        self.assertEqual(mine[8:len(plain)], plain[8:])
+        self.assertEqual(mine[len(plain):], ["delvto=0.0125", "factuo=0.97"])
+        self.assertEqual(cards.text().count(".model "), 1)
+
+    def test_the_wrappers_that_are_given_the_errors_are_the_pdk_s_but_for_them(self):
+        text = sg13g2.own_wrappers()
+        self.assertEqual(re.findall(r"^\.subckt (\S+) d g s b$", text, re.M), ["pg_lv_nmos", "pg_lv_pmos"])
+        self.assertNotIn("agauss", text)
+        self.assertEqual(text.count("own_w=0 own_l=0 own_vt=0 own_uo=1 "), 2)
+        with open(os.path.join(sg13g2.pdk_root(), sg13g2.PDK, "libs.tech", "ngspice", "models",
+                               "sg13g2_moslv_mod_mismatch.lib")) as f:
+            pdk = f.read()
+        pdk = pdk[pdk.index(".subckt sg13_lv_nmos"):pdk.index(".subckt nmoscl_2")]
+        # every line of them is the PDK's, but the subckts' names, the four parameters and the four expressions
+        theirs = set(pdk.splitlines())
+        new = [l for l in text.splitlines() if l not in theirs]
+        self.assertEqual(sorted(set(l.strip() for l in new)), sorted([
+            ".subckt pg_lv_nmos d g s b", ".subckt pg_lv_pmos d g s b",
+            "+ own_w=0 own_l=0 own_vt=0 own_uo=1 w=0.35u l=0.34u ng=1 m=1 mm_ok=1 as=0 ad=0 pd=0 ps=0 trise=0 z1=0.34e-6 "
+            "z2=0.38e-6 wmin=0.15e-6 rfmode=0 pre_layout=1",
+            "+ own_w=0 own_l=0 own_vt=0 own_uo=1 w=0.35u l=0.28u ng=1 m=1 mm_ok=1 as=0 ad=0 pd=0 ps=0 trise=0 z1=0.34e-6 "
+            "z2=0.38e-6 wmin=0.15e-6 rfmode=0 pre_layout=1",
+            "+ w='w+own_w'", "+ l='l+own_l'", "+ delvto='own_vt'", "+ factuo='own_uo'"]))
+        # (and those two lines of parameters are the PDK's with the four ahead)
+        for l in new:
+            if l.startswith("+ own_w=0"):
+                self.assertIn("+ " + l[len("+ own_w=0 own_l=0 own_vt=0 own_uo=1 "):], theirs)
+        self.assertEqual(text.count("delvto='own_vt'"), 12)
+
     def test_junctions_are_the_wrapper_s(self):
         # one finger: both ends z1 long; three fingers share two diffusions
         for got, want in zip(sg13g2.junctions(1e-6, 1), (0.34e-12, 0.34e-12, 2.68e-6, 2.68e-6)):
@@ -430,6 +509,59 @@ class TestModelsAgainstNgspice(unittest.TestCase):
             got = waves.at(":o%d" % k, 390e-12)
             self.assertLess(ref[k], -0.05, (w, ng))
             self.assertAlmostEqual(got / ref[k], 1.0, delta=0.02, msg="w=%g ng=%d: %g against %g" % (w, ng, got, ref[k]))
+
+
+    def test_transistors_with_errors_given_are_the_same_on_both(self):
+        # The same errors given to the PDK's wrappers on ngspice and, on the instance, to pgrin's
+        # cards on VACASK: a current into a resistor, and for the NMOS a switch opening onto 26 fF.
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        va = os.path.join(tmp, "psp103_sg13g2.va")
+        with open(va, "w") as f:
+            f.write(sg13g2.psp_single_file())
+        # (kind, w, l, fingers, its errors: width, length, threshold, gain)
+        cases = [("n", 0.15e-6, 0.13e-6, 1, None), ("n", 0.15e-6, 0.13e-6, 1, (4e-9, -2e-9, 0.02, 0.97)),
+                 ("n", 0.15e-6, 0.13e-6, 1, (-6e-9, 3e-9, -0.03, 1.04)), ("n", 2e-6, 0.5e-6, 2, (5e-9, 2e-9, 0.004, 1.01)),
+                 ("p", 2e-6, 0.5e-6, 2, None), ("p", 2e-6, 0.5e-6, 2, (-4e-9, 2e-9, -0.003, 0.99))]
+        cards = sg13g2.Cards()
+
+        def body(dialect):
+            lines = ["vg g0 0 pwl(0 1.2 200p 1.2 203.9p 0)", "rg g0 g 20", "vdd vdd 0 1.2", "vb b 0 0.7", "vpb pb 0 0.5"]
+            for k, (kind, w, l, ng, own) in enumerate(cases):
+                card = "sg13_lv_%smos" % kind
+                if kind == "n":
+                    lines += [cards.mos("s%d" % k, "o%d" % k, "g", "0", "0", card, w, l, ng, 1, dialect, own=own),
+                              "c%d o%d 0 26f" % (k, k), "rl%d o%d 0 1e12" % (k, k),
+                              cards.mos("i%d" % k, "i%d" % k, "b", "0", "0", card, w, l, ng, 1, dialect, own=own),
+                              "ri%d vdd i%d 20k" % (k, k)]
+                else:
+                    lines += [cards.mos("i%d" % k, "i%d" % k, "pb", "vdd", "vdd", card, w, l, ng, 1, dialect, own=own),
+                              "ri%d i%d 0 20k" % (k, k)]
+            return "\n".join(lines)
+
+        nodes = ["o%d" % k for k, c in enumerate(cases) if c[0] == "n"] + ["i%d" % k for k in range(len(cases))]
+        t, ws = ngspice.waves(body("ngspice"), ["v(%s)" % n for n in nodes], 0.2e-12, 400e-12, os.path.join(tmp, "osdi"))
+        ref = {n: float(w[-1]) for n, w in zip(nodes, ws)}
+        vamos_body = body("vamos")
+        cells = ("* errors given\n%s\n.subckt inj en flag\ne1 flag 0 en 0 1\n%s\n.ends\n"
+                 ".temp 27\n.tran 0.2p 400p\n.end\n" % (cards.text(va), vamos_body))
+        tb = ("`timescale 1fs/1fs\nmodule tb;\n  reg en = 0; wire flag;\n  inj u1 (.en(en), .flag(flag));\n"
+              "  initial #399000 $finish;\nendmodule\n")
+        waves = bench.run({"cells.sp": cells, "tb.v": tb,
+                           "vcsAD.init": "choose xa cells.sp -o blk;\nd2a hiv=1.2 lov=0 node=*;\n"}, "tb", "blk")
+        for n in nodes:
+            got, k = waves.at(":" + n, 398e-12), int(n[1:])
+            if n[0] == "i":
+                # a current: to five figures
+                self.assertAlmostEqual(got / ref[n], 1.0, delta=1e-5, msg="%s: %g against %g" % (cases[k], got, ref[n]))
+            else:
+                # what a switch leaves: as without errors, within a hundredth
+                self.assertLess(ref[n], -0.003)
+                self.assertAlmostEqual(got / ref[n], 1.0, delta=0.01, msg="%s: %g against %g" % (cases[k], got, ref[n]))
+        # and the errors do something: the same device with them gives another current
+        self.assertGreater(abs(ref["i1"] / ref["i0"] - 1.0), 0.03)
+        self.assertGreater(abs(ref["i2"] / ref["i0"] - 1.0), 0.05)
+        self.assertGreater(abs(ref["i5"] / ref["i4"] - 1.0), 0.001)
 
 
 class TestNgspiceDeck(unittest.TestCase):
@@ -499,6 +631,37 @@ class TestNgspiceDeck(unittest.TestCase):
             ngspice.waves("r1 a 0 1k", ["v(a)"], 1e-12, 1e-9, tmp, tmp)
             self.assertNotIn("setseed", seen["run.sp"])
             self.assertIn(".lib cornerMOSlv.lib mos_tt\n", seen["deck.cir"])
+
+    def test_a_deck_with_transistors_whose_errors_are_given_has_the_wrappers_that_take_them(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, sg13g2.PDK, "libs.tech"))
+        seen = {}
+
+        class Ran:
+            pid = 0
+
+            def __init__(self, argv, cwd=None, **_):
+                with open(os.path.join(cwd, "deck.cir")) as f:
+                    seen["deck"] = f.read()
+                with open(os.path.join(cwd, "out.txt"), "w") as f:
+                    f.write("".join("%g %g\n" % (k * 1e-10, k) for k in range(11)))
+
+            def communicate(self, timeout=None):
+                return "", None
+
+        line = sg13g2.mos_line("m1", "a", "g", "0", "0", "sg13_lv_nmos", 1e-6, 0.13e-6, own=(1e-9, 0.0, 0.003, 1.01))
+        with mock.patch.object(ngspice, "compile_models", lambda *a: []), \
+                mock.patch.object(ngspice.subprocess, "Popen", Ran), \
+                mock.patch.object(sg13g2, "own_wrappers", lambda root=None: ".subckt pg_lv_nmos d g s b\n.ends"):
+            ngspice.waves("r1 a 0 1k\n" + line, ["v(a)"], 1e-12, 1e-9, tmp, tmp, corner="mos_ss")
+            # at the corner asked for, ahead of the circuit
+            self.assertIn(".lib cornerMOSlv.lib mos_ss\n", seen["deck"])
+            self.assertEqual(seen["deck"].count(".subckt pg_lv_nmos d g s b"), 1)
+            self.assertLess(seen["deck"].index(".subckt pg_lv_nmos"), seen["deck"].index("r1 a 0 1k"))
+            ngspice.waves("r1 a 0 1k\n" + sg13g2.mos_line("m1", "a", "g", "0", "0", "sg13_lv_nmos", 1e-6, 0.13e-6),
+                          ["v(a)"], 1e-12, 1e-9, tmp, tmp)
+            self.assertNotIn("pg_lv_nmos", seen["deck"])
 
     def test_whether_ngspice_has_klu_is_read_from_its_version(self):
         said = lambda text: mock.patch.object(

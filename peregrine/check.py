@@ -374,6 +374,11 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         m = re.search(r"^PGRIN bits=(\d+) errors=(\d+) dubious=(\d+) ones=(\d+)$", out, re.M)
         if proc.returncode != 0 or not m:
             tail = "\n".join(l[:200] for l in out.strip().splitlines()[-8:])
+            if "VACASK initialize failed" in out:
+                # (the simulator says no more than that through vamos)
+                tail += ("\nThe circuit's operating point at the start was not found.  A VACASK before its commit "
+                         "9996da4 loses it for some circuits, among them one in sixteen of the alignment loops' "
+                         "twins with their parts' errors drawn (--drawn).")
             verdict("simulation", False, "vamos exit %d, no result line:\n%s" % (proc.returncode, tail))
             return res
         bits, errors, dubious, ones = (int(x) for x in m.groups())

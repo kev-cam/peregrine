@@ -14,6 +14,9 @@ it when ngspice is there).
 
 import os
 import re
+import zlib
+
+import numpy as np
 
 PDK = "ihp-sg13g2"
 VDD = 1.2                       # low-voltage MOS supply, V
@@ -21,6 +24,12 @@ L_MIN = {"n": 0.13e-6, "p": 0.13e-6}
 W_MIN = 0.15e-6
 # card name -> (PDK model name, the PDK's wrapper subckt)
 MOS = {"sg13_lv_nmos": "sg13g2_lv_nmos_psp", "sg13_lv_pmos": "sg13g2_lv_pmos_psp"}
+# Two transistors that are not alike, by the PDK's model (sg13g2_moslv_mismatch.lib): the sigma of the
+# threshold (V) and of the gain (a share), each for a square micron of gate, and of the width and the
+# length (m).
+MOS_MM = {"n": (3.9e-3, 5e-3, 4e-9, 2e-9), "p": (2.2e-3, 3.3e-3, 4e-9, 2e-9)}
+# card name -> the wrapper that is given a transistor's errors (own_wrappers())
+OWN = {"sg13_lv_nmos": "pg_lv_nmos", "sg13_lv_pmos": "pg_lv_pmos"}
 
 
 def pdk_root(root=None):
@@ -67,6 +76,66 @@ def psp_single_file(root=None):
     if n != 1:
         raise ValueError("%s: module PSP103VA not found" % psp_source(root))
     return text
+
+
+def own(seed, name, n):
+    """`n` numbers of a standard normal distribution that are this part's
+    own for this seed: the same whatever else is drawn with it."""
+    return np.random.default_rng([seed, zlib.crc32(name.encode())]).standard_normal(n)
+
+
+def mos_errors(kind, w, l, seed, name):
+    """What one transistor ("n" or "p", w wide in all and l long, m) is from
+    what it was drawn to be: (m its width is more, m its length, V its
+    threshold, the factor on its gain), drawn as the PDK's device wrapper
+    with mismatch draws them: the threshold's and the gain's sigma are for
+    a square micron of gate, and less as the square root of its area."""
+    vt, uo, dw, dl = MOS_MM[kind]
+    g = own(seed, name, 4)
+    area = (w * l * 1e12) ** 0.5
+    return (float(dw * g[0]), float(dl * g[1]), float(vt / area * g[2]), float(1.0 + uo / area * g[3]))
+
+
+def mos_line(name, d, g, s, b, card, w, l, ng=1, mult=1, own=None):
+    """One transistor as a line for ngspice with the PDK's library: the
+    PDK's own wrapper, or, with its errors given (own: see mos_errors()),
+    the wrapper that takes them (own_wrappers())."""
+    line = "x%s %s %s %s %s %s w=%.6g l=%.6g ng=%d m=%d" % (name, d, g, s, b, card if own is None else OWN[card],
+                                                         w, l, ng, mult)
+    return line if own is None else line + " own_w=%.6g own_l=%.6g own_vt=%.6g own_uo=%.9g" % tuple(own)
+
+
+_WRAPPERS = {}
+
+
+def own_wrappers(root=None):
+    """The PDK's two device wrappers as subckts that are given a
+    transistor's errors (own_w, own_l: m; own_vt: V; own_uo: a factor)
+    where the PDK's file with mismatch has the simulator draw them: text
+    for a deck that has the PDK's corner.  It is made from the PDK's file
+    each time, and is the PDK's but for those four expressions."""
+    base = os.path.join(pdk_root(root), PDK, "libs.tech", "ngspice", "models")
+    if base not in _WRAPPERS:
+        with open(os.path.join(base, "sg13g2_moslv_mod_mismatch.lib")) as f:
+            text = f.read()
+        out = []
+        for card, mine in sorted(OWN.items()):
+            m = re.search(r"^\.subckt %s d g s b\n.*?^\.ends[^\n]*\n" % card, text, re.M | re.S)
+            if not m:
+                raise ValueError("%s not found in the PDK's sg13g2_moslv_mod_mismatch.lib" % card)
+            sub, n = re.subn(r"^\.subckt %s d g s b\n\+ " % card,
+                             ".subckt %s d g s b\n+ own_w=0 own_l=0 own_vt=0 own_uo=1 " % mine, m.group(0), flags=re.M)
+            counts = [n]
+            for old, new in ((r"w='agauss\(w, [^']*'", "w='w+own_w'"), (r"l='agauss\(l, [^']*'", "l='l+own_l'"),
+                             (r"delvto='agauss\(0, [^']*'", "delvto='own_vt'"),
+                             (r"factuo='agauss\(1, [^']*'", "factuo='own_uo'")):
+                sub, n = re.subn(old, new, sub)
+                counts.append(n)
+            if counts[0] != 1 or min(counts[1:]) < 1 or len(set(counts[1:])) != 1 or "agauss" in sub:
+                raise ValueError("%s in the PDK's sg13g2_moslv_mod_mismatch.lib is not as pgrin knows it" % card)
+            out.append(sub)
+        _WRAPPERS[base] = "\n".join(out)
+    return _WRAPPERS[base]
 
 
 def _params(text):
@@ -155,18 +224,25 @@ class Cards:
             self._cards[name] = self.params(card, w, l, ng)
         return name
 
-    def mos(self, name, d, g, s, b, card, w, l, ng=1, mult=1, dialect="vamos"):
+    def mos(self, name, d, g, s, b, card, w, l, ng=1, mult=1, dialect="vamos", own=None):
         """One transistor as a netlist line.
 
         dialect "vamos": an instance of this geometry's card, with the
         junction areas and perimeters the PDK's wrapper would give it.
         dialect "ngspice": the PDK's own wrapper subckt, for its own library.
+        own: its errors (mos_errors()).  The card and the junctions are
+        then still those of the geometry it was drawn to, as in the PDK's
+        wrapper, and the model is given the width and the length it has,
+        its threshold's shift and its gain's factor.
         """
         if dialect == "ngspice":
-            return "x%s %s %s %s %s %s w=%.6g l=%.6g ng=%d m=%d" % (name, d, g, s, b, card, w, l, ng, mult)
+            return mos_line(name, d, g, s, b, card, w, l, ng, mult, own)
         a_s, a_d, p_s, p_d = junctions(w, ng)
-        return ("x%s %s %s %s %s %s w=%.6g l=%.6g nf=%d mult=%d as=%.6g ad=%.6g ps=%.6g pd=%.6g ngcon=2"
-                % (name, d, g, s, b, self.name(card, w, l, ng), w, l, ng, mult, a_s, a_d, p_s, p_d))
+        dw, dl, vt, uo = own or (0.0, 0.0, 0.0, 1.0)
+        return ("x%s %s %s %s %s %s w=%.12g l=%.12g nf=%d mult=%d as=%.6g ad=%.6g ps=%.6g pd=%.6g ngcon=2%s"
+                % (name, d, g, s, b, self.name(card, w, l, ng), float("%.6g" % w) + float("%.6g" % dw),
+                   float("%.6g" % l) + float("%.6g" % dl), ng, mult, a_s, a_d, p_s, p_d,
+                   "" if own is None else " delvto=%.6g factuo=%.9g" % (vt, uo)))
 
     def text(self, va_file=None):
         """`.hdl` and every card made so far, as the top of a SPICE file."""

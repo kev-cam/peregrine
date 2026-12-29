@@ -71,9 +71,10 @@ steps when the strobe falls: a hold is on its matcher while the strobe is
 high, and must not be shaken then.  The capacitors are turned over as a
 round begins, the outputs taken in its third and fourth symbols, and the
 followers moved at its middle.  The block has no such input: the link
-check gives the receiver's strobe to the twin.  A counter of thirty-two rounds holds the loops as they start while
-the holds fill: a hold comes a quarter of the way to its matcher at each
-strobe, and four holds part filled are tens of millivolts apart.
+check gives the receiver's strobe to the twin.  A counter of thirty-two
+rounds holds the loops as they start while the holds fill: a hold comes a
+quarter of the way to its matcher at each strobe, and four holds part
+filled are tens of millivolts apart.
 
 Start.  While init is high the holds are emptied; from then until the
 counter is full the integrators' capacitors are short and the output
@@ -84,15 +85,21 @@ design's loop rests.
 Size.  The input capacitors are sized by simulation, so that with the
 holds a given amount apart the controls move, a symbol, as the block's do.
 
-Transistors that are not alike.  spread() runs the twin with every
-transistor given an error of its own from the PDK's mismatch models, and a
-build does it for DRAWS twins at each corner.  What the followers, the
-amplifiers and the outputs are off by cancels as it does when they are
-alike (microvolts of the block's error); what is left is the charge of the
-switches, which no two leave alike: most from the least of them, which put
-a follower's gate on a hold and carry a little from hold to hold each
-round, then the holds' own, then the four on an integrator's capacitor.
-In all some three quarters of a millivolt rms on each loop's error.
+Parts that are not alike.  spread() runs the twin with every transistor,
+capacitor and resistor given an error of its own, and a build does it for
+DRAWS twins at each corner.  The errors are drawn here, each part's from
+the seed and its own name (sg13g2.mos_errors(), rows.mim_spread(),
+rows.rppd_spread(): the PDK's figures), and written into the netlist, so
+that a seed is one twin on either simulator and redraw() gives the link the
+twin a bench run had (`pgrin check --twin sync --drawn SEED`).  What the
+followers, the amplifiers and the outputs are off by cancels as it does
+when they are alike (microvolts of the block's error), and the capacitors'
+and the resistors' errors leave a hundredth of a millivolt.  What is left
+is the charge of the switches, which no two leave alike: most from the
+least of them, which put a follower's gate on a hold and carry a little
+from hold to hold each round, then the holds' own, then the four on an
+integrator's capacitor.  In all some eight tenths of a millivolt rms on
+each loop's error.
 
 The twin is the netlist only: it has no layout yet.  Its supply and its
 bias current are ideal sources inside it, as in the other twins, and its
@@ -110,7 +117,7 @@ import numpy as np
 from .. import license_lines
 from ..pdk import sg13g2
 from ..spec import eng
-from . import ngspice, twin_paths
+from . import ngspice, rows, twin_paths
 from .stdcell_sg13g2 import CORNERS
 
 PROCESS = "sg13g2"
@@ -138,6 +145,7 @@ C_SLOW = 40e-15
 C_OUT = 300e-15               # F on an output follower's gate: what its switch leaves there is a millivolt
 C_REF = 1e-12                 # F on a reference
 R_REF = 100e3                 # ohm from a reference to ground: the divider's lower resistor
+RES_W = 0.5e-6                # m: how wide the resistors are taken to be drawn, of the PDK's polysilicon (for their errors)
 V_REF = 0.2                   # V: a reference before it is sized
 I_BIAS = 8e-6                 # A: the bias branch; every other current is so many of it
 TAIL, SECOND = 2, 4           # an amplifier's pair and its second stage, in bias currents
@@ -369,7 +377,9 @@ def circuit(size):
 
 
 PORTS = ("m1", "m0", "s1p", "s1m", "s0p", "s0m", "init", "smp", "vph", "vgn")
-PARTS = ("holds", "gates", "followers", "amplifiers", "turn", "outputs", "logic")
+PARTS = ("holds", "gates", "followers", "amplifiers", "turn", "outputs", "logic")     # of the transistors
+PASSIVE = ("capacitors", "resistors")
+OWN = "sync."                 # before a part's name where its errors are drawn: another twin's parts have others
 
 
 def parts():
@@ -391,21 +401,43 @@ def parts():
     return {t[0]: of.get(t[0], "logic") for t in circuit(dict(c_p=C_IN["p"], c_g=C_IN["g"], v_p=V_REF, v_g=V_REF)).mos}
 
 
-def netlist(sub, size, note="", dialect="vamos", cards=None, vdd=None, drawn=None):
+def _not_alike(lines, seed, kinds):
+    """The circuit's lines with each capacitor ("capacitors" in kinds) and
+    each resistor ("resistors") off by an error of its own, drawn with
+    `seed` by the PDK's figures: a capacitor's for one of its value
+    (rows.mim_spread()), a resistor's for a piece of polysilicon RES_W wide
+    of its value (rows.rppd_spread()).  A part's error is its own for the
+    seed, whatever else is drawn."""
+    out = []
+    for line in lines:
+        f = line.split()
+        if line[0] in "cr" and len(f) == 4 and {"c": "capacitors", "r": "resistors"}[line[0]] in kinds:
+            v = float(f[3])
+            sigma = rows.mim_spread(v) if line[0] == "c" else rows.rppd_spread(RES_W, rows.rppd_length(v, RES_W))
+            line = "%s %s %s %.6g" % (f[0], f[1], f[2], v * (1.0 + sigma * float(sg13g2.own(seed, OWN + f[0], 1)[0])))
+        out.append(line)
+    return out
+
+
+def netlist(sub, size, note="", dialect="vamos", cards=None, vdd=None, drawn=None, seed=None):
     """The twin as a SPICE file.  size: see circuit().  dialect "vamos" has
     a model card for each geometry, worked out from the PDK's files
     (`cards`, an sg13g2.Cards, which the file then carries); "ngspice" the
     PDK's own device wrappers.  vdd: the supply inside it, if not the
     process's.  Its ports are the block's and the symbols' strobe (smp).
-    drawn: those of PARTS whose transistors have errors of their own at a
-    corner of the PDK that gives them (all, if not given; "ngspice" only)."""
+    seed: every transistor, capacitor and resistor is off by an error of
+    its own, drawn with it: a transistor's as the PDK's models of two that
+    are not alike have them (sg13g2.mos_errors()), a capacitor's and a
+    resistor's by the PDK's figures (_not_alike()).  The same seed is the
+    same twin in either dialect.  drawn: only the transistors of those of
+    PARTS, and those of PASSIVE."""
     if dialect == "vamos" and cards is None:
         cards = sg13g2.Cards(tag=CARD_TAG)
     c = circuit(size)
-    if drawn is not None:
-        if dialect != "ngspice" or any(x not in PARTS for x in drawn):
-            raise ValueError("drawn: some of %s, on ngspice" % ", ".join(PARTS))
-        part = parts()
+    if drawn is not None and any(x not in PARTS + PASSIVE for x in drawn):
+        raise ValueError("drawn: some of %s" % ", ".join(PARTS + PASSIVE))
+    part = parts() if seed is not None and drawn is not None else None
+    other = c.other if seed is None else _not_alike(c.other, seed, PASSIVE if drawn is None else drawn)
 
     def node(x):
         return "0" if x == "vss" else x
@@ -414,10 +446,11 @@ def netlist(sub, size, note="", dialect="vamos", cards=None, vdd=None, drawn=Non
         name, kind, d, g, s_, b, w, l, ng = t
         nodes = [node(x) for x in (d, g, s_, b)]
         card = "sg13_lv_%smos" % kind
+        own = (sg13g2.mos_errors(kind, w, l, seed, OWN + name)
+               if seed is not None and (part is None or part[name] in drawn) else None)
         if dialect == "ngspice":
-            return "x%s %s %s %s %s %s w=%.6g l=%.6g ng=%d m=1%s" % (
-                (name,) + tuple(nodes) + (card, w, l, ng, "" if drawn is None or part[name] in drawn else " mm_ok=0"))
-        return cards.mos(name, nodes[0], nodes[1], nodes[2], nodes[3], card, w, l, ng, 1)
+            return sg13g2.mos_line(name, nodes[0], nodes[1], nodes[2], nodes[3], card, w, l, ng, 1, own)
+        return cards.mos(name, nodes[0], nodes[1], nodes[2], nodes[3], card, w, l, ng, 1, own=own)
 
     head = [
         "* %s -- transistor twin of the alignment loops, IHP SG13G2" % sub,
@@ -429,7 +462,7 @@ def netlist(sub, size, note="", dialect="vamos", cards=None, vdd=None, drawn=Non
         "* the twin, and the resistors and capacitors are ideal elements.",
     ]
     lines = [".subckt %s %s" % (sub, " ".join(PORTS)), "vdd vdd 0 %.4g" % (sg13g2.VDD if vdd is None else vdd)]
-    lines += c.other + [dev(t) for t in c.mos] + [".ends", ""]
+    lines += other + [dev(t) for t in c.mos] + [".ends", ""]
     if dialect == "vamos":
         head += ["*", "* IHP SG13G2 low-voltage MOS models, typical corner, from the PDK's files.",
                  "* The parameter values are the IHP Open PDK's: Copyright 2023 IHP PDK Authors,",
@@ -456,8 +489,8 @@ def simulate(design, twins_dir, sub, size, corner="typical", dp=0.0, dg=0.0, sym
     model: what the block's would for those dp and dg, ripple: what each is
     from its own line there at the most (V), supply (A), power (W)).
     keep: a dict that is given the waveforms (t, vph, vgn).  seed: every
-    transistor has an error of its own, drawn with it from the PDK's
-    mismatch models; drawn: or only those of some of PARTS."""
+    transistor, capacitor and resistor has an error of its own, drawn with
+    it (netlist()); drawn: or only those of some of PARTS and PASSIVE."""
     s = design.spec
     lib, v_rel, temp = CORNERS[corner]
     vdd = sg13g2.VDD * v_rel
@@ -477,7 +510,7 @@ def simulate(design, twins_dir, sub, size, corner="typical", dp=0.0, dg=0.0, sym
         return "pwl(" + " ".join(pts) + ")"
 
     smp = [k * ui + (s.ticks - 1) * tick for k in range(symbols + 1)]
-    deck = [netlist(sub, size, dialect="ngspice", vdd=vdd, drawn=drawn),
+    deck = [netlist(sub, size, dialect="ngspice", vdd=vdd, drawn=drawn, seed=seed),
             ".model pgsw sw vt=%g vh=0.05 ron=2e3 roff=1e13" % (vdd / 2),
             "vsmp smp0 0 " + pulses(smp, tick), "rsmp smp0 smp %g" % CTL_R,
             "vinit init0 0 pwl(0 %g %.9g %g %.9g 0)" % (vdd, start * ui, vdd, start * ui + ramp), "rinit init0 init %g" % CTL_R,
@@ -501,8 +534,7 @@ def simulate(design, twins_dir, sub, size, corner="typical", dp=0.0, dg=0.0, sym
     deck.append("xq %s %s" % (" ".join(PORTS), sub))
     t, (vph, vgn, i_vdd) = ngspice.waves("\n".join(deck), ["v(vph)", "v(vgn)", "i(v.xq.vdd)"], ui / 100.0, t_end,
                                          os.path.join(twins_dir, "ngspice-osdi"), pdk_root,
-                                         corner=lib + ("_mismatch" if seed is not None else ""), temp=temp,
-                                         threads=1, seed=seed)
+                                         corner=lib, temp=temp, threads=1)
     if keep is not None:
         keep.update(t=t, vph=vph, vgn=vgn)
     first = (t > 2 * ui) & (t < (start - 1) * ui)
@@ -536,7 +568,7 @@ RATE = (0.05, 1.5)
 OFFSET = 0.5e-3               # V on the block's error: the most the twin may be off by with nothing to find
 RIPPLE = 3e-3                 # V: the most a control may move about its line
 START = 40                    # symbols of the short run that reads the controls at the start
-DRAWS = 32                    # twins drawn, at each corner, for what transistors that are not alike do
+DRAWS = 32                    # twins drawn, at each corner, for what parts that are not alike do
 DRAWN = 1.5e-3                # V on the block's error: the most the sigma of a loop's offset over them may be
 
 
@@ -554,9 +586,11 @@ def _three(design, twins_dir, sub, size, corner, pdk_root):
     above its lower: what the three runs say of the two loops at a corner.
 
     dict(corner, start, rate: (timing, gain) each loop's volts a symbol for
-    a volt of its error, over the block's; offset: (timing, gain) what each
-    loop moves by with nothing to find, as volts of the block's error (the
-    sum of the four holds with their signs); cross: what the other loop's
+    a volt of its error, over the block's; offset: (timing, gain) the
+    block's error (the sum of the four holds with their signs, V) at which
+    each loop stands still: with nothing to find a loop moves as for as
+    much the other way, and a link's loop comes to rest with its error
+    there; cross: what the other loop's
     difference moves each by, as a part of what its own does; ripple,
     supply, power)."""
     with ThreadPoolExecutor(_jobs(3)) as pool:
@@ -621,16 +655,18 @@ def _far(design, twins_dir, sub, size, corner, sign, pdk_root):
 
 def spread(design, twins_dir, sub, size, at, draws=None, pdk_root=None, only=None):
     """The loops with nothing to find, over `draws` twins (DRAWS if not
-    given) each of whose transistors has an error of its own from the PDK's
-    mismatch models; the capacitors and the resistors are as they are.  at:
-    _three() of the twin with its transistors alike, at the corner the
-    draws are made at.
+    given) each of whose transistors, capacitors and resistors has an error
+    of its own by the PDK's models of parts that are not alike.  at:
+    _three() of the twin with its parts alike, at the corner the draws are
+    made at.
 
     dict(corner, draws: those that ran, lost: those that did not, mean,
-    sigma, worst: (timing, gain) of what a loop moves by, as volts of the
-    block's error at the rate of the twin with its transistors alike,
-    start: (timing, gain) the sigma of where the controls start (V), each:
-    [(timing, gain) or None]).  only: the errors in those of PARTS alone."""
+    sigma, worst: (timing, gain) of the block's error at which a loop
+    stands still (_three()'s offset), by the rate of the twin with its
+    parts alike, start:
+    (timing, gain) the sigma of where the controls start (V), each:
+    [(timing, gain) or None]).  only: the errors in those of PARTS and
+    PASSIVE alone."""
     draws = DRAWS if draws is None else draws
     sync = design.blocks["sync"]
     step = design.tick * design.spec.ticks / sync["c_loop"]
@@ -647,7 +683,7 @@ def spread(design, twins_dir, sub, size, at, draws=None, pdk_root=None, only=Non
         got = list(pool.map(one, range(1001, 1001 + draws)))
     have = [x for x in got if x is not None]
     if len(have) < max(2, draws // 2):
-        raise ValueError("the alignment loops' twin did not run with its transistors' errors drawn (%d of %d draws did)"
+        raise ValueError("the alignment loops' twin did not run with its parts' errors drawn (%d of %d draws did)"
                          % (len(have), draws))
     v, v0 = np.array([x[0] for x in have]), np.array([x[1] for x in have])
     return dict(corner=at["corner"], draws=len(have), lost=draws - len(have),
@@ -674,7 +710,8 @@ def measure(design, twins_dir, sub, size, typical=None, pdk_root=None, log=print
         log("  %s corner: %s" % (r["corner"], _brief(r)))
     out["drawn"] = {}
     if DRAWS:
-        log("  %d twins at each corner, every transistor with an error of its own from the PDK's models" % DRAWS)
+        log("  %d twins at each corner, every transistor, capacitor and resistor with an error of its own from the "
+            "PDK's models" % DRAWS)
         for r in [out["at_rate"]] + [out["corners"][c] for c in ("slow", "fast")]:
             out["drawn"][r["corner"]] = d = spread(design, twins_dir, sub, size, r, pdk_root=pdk_root)
             log("  %s corner: %s" % (r["corner"], _drawn(d)))
@@ -689,14 +726,14 @@ def _good(r):
 
 
 def _brief(r):
-    return ("the loops move at %.2f and %.2f of the block's rates; with nothing to find they move as for %s and %s "
+    return ("the loops move at %.2f and %.2f of the block's rates; they stand still at %s and %s "
             "of the block's error; the controls within %s and %s of their lines; %s" % (
                 r["rate"][0], r["rate"][1], eng(r["offset"][0], "V"), eng(r["offset"][1], "V"),
                 eng(r["ripple"][0], "V"), eng(r["ripple"][1], "V"), eng(r["power"], "W")))
 
 
 def _drawn(d):
-    return ("with nothing to find the loops move as for %s rms (timing) and %s rms (gain) of the block's error, at the "
+    return ("the loops stand still at %s rms (timing) and %s rms (gain) of the block's error, at the "
             "most %s and %s, over %d twins%s" % (
                 eng(d["sigma"][0], "V"), eng(d["sigma"][1], "V"), eng(d["worst"][0], "V"), eng(d["worst"][1], "V"),
                 d["draws"], "; %d more did not run" % d["lost"] if d["lost"] else ""))
@@ -763,6 +800,13 @@ def build(ip_dir, name, design, pdk_root=None, log=print):
     return record
 
 
+def redraw(record, design, seed, cards):
+    """The twin of a record as a file for the link, with every part's error
+    drawn with `seed`: the twin simulate() runs with that seed."""
+    size = {k: record["size"][k] for k in ("c_p", "c_g", "v_p", "v_g")}
+    return netlist(record["subckt"], size, "* Every part's error drawn, with seed %d." % seed, cards=cards, seed=seed)
+
+
 def summary(record, design):
     """What a twin's record says, as text."""
     z, m = record["size"], record["measured"]
@@ -792,8 +836,8 @@ def summary(record, design):
         d = (m.get("drawn") or {}).get(corner)
         if d:
             lines.append("  %-17s %s" % ("not alike" if corner == "typical" else "  %s corner" % corner,
-                                         ("transistors with errors of their own, from the PDK's models: "
-                                          if corner == "typical" else "") + _drawn(d)))
-    lines.append("  not in that       %sa layout, capacitors and resistors that are not alike, the bias current and "
-                 "the supply as circuits" % ("" if m.get("drawn") else "transistors that are not alike, "))
+                                         ("transistors, capacitors and resistors with errors of their own, from "
+                                          "the PDK's models: " if corner == "typical" else "") + _drawn(d)))
+    lines.append("  not in that       %sa layout, the bias current and the supply as circuits"
+                 % ("" if m.get("drawn") else "parts that are not alike, "))
     return "\n".join(lines)

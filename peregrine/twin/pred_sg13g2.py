@@ -43,6 +43,15 @@ are a part in a few hundred from their values, all alike; so is what is
 left of the buffer's error.  The link's amplitude loop works on the gain
 control until the waveforms fit, and takes that up.
 
+Parts that are not alike.  spread() runs the twin with every transistor,
+resistor and capacitor given an error of its own, by the PDK's models of
+them.  The pair and the mirror are millivolts from balance, and the
+strings' top is that far from the gain control: all the levels together,
+which the gain loop takes up.  What it cannot take up is one level against
+another, and that is the resistors': a piece of a string is a part in a
+hundred from its value, and a tap some thousandths of the highest level
+from its place.
+
 The twin is the netlist only: it has no layout yet.  Its supply and the
 pair's bias current are ideal sources inside it, as in the other twins,
 and its resistors and capacitors are ideal elements of the values they
@@ -87,6 +96,9 @@ TICK = 220e-12
 OFF = 0.03                    # of the highest level: the most an output may be from the block's, a window's mean
 DITHER = 0.25                 # of eps: the most the dither may be from the block's
 SYMBOLS = 10                  # of a run of the bench
+DRAWS = 32                    # twins with parts that are not alike, at each corner (0: none)
+TOGETHER = 0.10               # the most all the outputs together may then be from the block's: the gain loop takes it up
+OWN = "pred."                 # before a part's name where its errors are drawn: another twin's parts have others
 STEP_AT, STEP_SYMBOLS = 6, 26 # a run in which the gain control steps: when, and how long the run is
 
 
@@ -177,24 +189,33 @@ def strings(p):
     return out
 
 
-def netlist(sub, design, note="", dialect="vamos", cards=None, vdd=None):
+def netlist(sub, design, note="", dialect="vamos", cards=None, vdd=None, seed=None):
     """The twin as a SPICE file.  dialect "vamos" has a model card for each
     geometry, worked out from the PDK's files (`cards`, an sg13g2.Cards,
     which the file then carries); "ngspice" the PDK's own device wrappers,
     for a run against the PDK's library.  vdd: the supply inside it, if not
-    the process's."""
+    the process's.  seed: every transistor, each piece of a string and each
+    capacitor is off by an error of its own, drawn with it: a transistor's
+    as the PDK's models of two that are not alike have them
+    (sg13g2.mos_errors()), the others' by the PDK's figures for parts of
+    their size (rows.rppd_spread(), rows.mim_spread()).  The same seed is
+    the same twin in either dialect."""
     p = plan(design)
     vgn = design.blocks["pred"]["vgn_unit"]
     if dialect == "vamos" and cards is None:
         cards = sg13g2.Cards(tag=CARD_TAG)
 
+    def off(name, sigma):
+        return 1.0 if seed is None else 1.0 + sigma * float(sg13g2.own(seed, OWN + name, 1)[0])
+
     def dev(t):
         name, kind, d, g, s_, w, l, ng = t
         nodes = ["0" if x == "vss" else x for x in (d, g, s_, "vdd" if kind == "p" else "vss")]
         card = "sg13_lv_%smos" % kind
+        own = None if seed is None else sg13g2.mos_errors(kind, w, l, seed, OWN + name)
         if dialect == "ngspice":
-            return "x%s %s %s %s %s %s w=%.6g l=%.6g ng=%d m=1" % ((name,) + tuple(nodes) + (card, w, l, ng))
-        return cards.mos(name, nodes[0], nodes[1], nodes[2], nodes[3], card, w, l, ng, 1)
+            return sg13g2.mos_line(name, nodes[0], nodes[1], nodes[2], nodes[3], card, w, l, ng, 1, own)
+        return cards.mos(name, nodes[0], nodes[1], nodes[2], nodes[3], card, w, l, ng, 1, own=own)
 
     t = transistors(p, vgn)
     by = {x[0]: x for x in t}
@@ -214,12 +235,13 @@ def netlist(sub, design, note="", dialect="vamos", cards=None, vdd=None):
         "* the buffer: the strings' top (vb) held on the gain control",
         "ib vdd nb dc %.6g" % TAIL,
         dev(by["mb"]), dev(by["mt"]), dev(by["m1"]), dev(by["m2"]), dev(by["m3"]), dev(by["m4"]), dev(by["mp"]),
-        "cc o1 vb %.6g" % C_LOOP,
-        "ct vb 0 %.6g" % C_TOP,
+        "cc o1 vb %.6g" % (C_LOOP * off("cc", rows.mim_spread(C_LOOP))),
+        "ct vb 0 %.6g" % (C_TOP * off("ct", rows.mim_spread(C_TOP))),
         "* the two strings, of %d and %d units of %s: a level's tap is its code in units from ground"
         % (p["up"], p["down"], eng(UNIT, "ohm")),
     ]
-    lines += ["%s %s %s %.6g" % (n, "0" if a == "vss" else a, "0" if b == "vss" else b, k * UNIT)
+    lines += ["%s %s %s %.6g" % (n, "0" if a == "vss" else a, "0" if b == "vss" else b,
+                                 k * UNIT * off(n, rows.rppd_spread(RES_W, RES_L, k)))
               for n, a, b, k in strings(p)]
     lines += ["* the dither: each level's line on its tap of the one string or of the other",
               dev(by["gp"]), dev(by["gn"])]
@@ -288,19 +310,23 @@ def windows(design, edges=None):
     return out
 
 
-def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, step=0.0, pdk_root=None):
+def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, step=0.0, pdk_root=None, seed=None):
     """A run of the twin on ngspice at a corner of the PDK: SYMBOLS symbols
     with the phases as the timing generator's block gives them (or as
     `edges` has them: see windows()), the dither changing every symbol as
     the receiver's logic changes it, LOAD on each output.  vgn: the gain
     control, if not where the design's loop rests.  step: volts the gain
     control then steps up by, STEP_AT symbols into a run of STEP_SYMBOLS.
+    seed: every transistor, resistor and capacitor has an error of its own,
+    drawn with it (netlist(): the same seed is the same twin).
 
     Returns dict(corner, vdd, temp, vgn, top: the strings' top (V), supply
     (A), power (W), outputs: {suffix: dict(high, low: what the output is
     from the block's, a window's mean, as a share of the highest level
     (a generator's own may be none at all), with the dither high and low;
-    worst: the most it is ever off in a window, V)},
+    worst: the most it is ever off in a window, V; own: what it is from the
+    block's, a window's mean as a share of the highest level, were the
+    block's levels all as much larger as the twin's outputs are together)},
     scale: all the outputs' integrals over the block's, dither: the half
     difference of the two halves' integrals over their sum, short: what the
     highest level is short of where it ends up, over the first tick for
@@ -320,7 +346,7 @@ def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, ste
     ramp = design.t_ctl
     win = windows(design, edges)
     ideal_win = windows(design)
-    deck = [netlist(sub, design, dialect="ngspice", vdd=vdd)]
+    deck = [netlist(sub, design, dialect="ngspice", vdd=vdd, seed=seed)]
     symbols = STEP_SYMBOLS if step else SYMBOLS
 
     def pulses(a, b):
@@ -357,9 +383,11 @@ def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, ste
     a0, b0 = s.reset_ticks * tick, (s.ticks - s.hold_ticks) * tick
     highest = (vgn / vgn1) * p["used"][-1] * p["lsb"] * (b0 - a0)
     sums = {True: [0.0, 0.0], False: [0.0, 0.0]}
+    mine = {}
     for j, (sfx, cls, codes) in enumerate(p["matchers"]):
         got = {True: [], False: []}
         worst = 0.0
+        mine[sfx] = [0.0, 0.0]
         for i in range(2, last):
             high = (i % 2 == 0)       # the first change, at symbol 0, is to high
             m = (t >= t0 + i * ui + a0) & (t <= t0 + i * ui + b0)
@@ -371,10 +399,15 @@ def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, ste
             err = w[j][m] - ideal
             got[high].append(float(np.trapezoid(err, t[m]) / highest))
             worst = max(worst, float(np.abs(err).max()))
-            sums[high][0] += float(np.trapezoid(w[j][m], t[m]))
-            sums[high][1] += float(np.trapezoid(ideal, t[m]))
+            a, b = float(np.trapezoid(w[j][m], t[m])), float(np.trapezoid(ideal, t[m]))
+            sums[high][0] += a
+            sums[high][1] += b
+            mine[sfx][0] += a
+            mine[sfx][1] += b
         res["outputs"][sfx] = dict(high=float(np.mean(got[True])), low=float(np.mean(got[False])), worst=worst)
     res["scale"] = (sums[True][0] + sums[False][0]) / (sums[True][1] + sums[False][1])
+    for sfx, (a, b) in mine.items():
+        res["outputs"][sfx]["own"] = (a - res["scale"] * b) / (highest * (last - 2))
     res["dither"] = (sums[True][0] - sums[False][0]) / (sums[True][0] + sums[False][0])
     # the highest level, in a symbol whose dither is high: where it is when the integrators begin
     j = max(range(len(outs)), key=lambda x: min(p["matchers"][x][2]))
@@ -424,6 +457,53 @@ def follows(design, twins_dir, sub, corner="typical", pdk_root=None):
     return float(vgn[m][best[0]]), float(vgn[m][best[1] - 1])
 
 
+def spread(design, twins_dir, sub, corner="typical", draws=None, pdk_root=None, alike=None):
+    """The twin over `draws` of it (DRAWS if not given) in each of which
+    every transistor, resistor and capacitor has an error of its own, by
+    the PDK's models of parts that are not alike, at a corner.  alike:
+    simulate() of the twin as it is drawn, there.
+
+    dict(corner, draws: those that ran, lost: those that did not, scale:
+    (the mean, the sigma, the least, the most) of all the outputs together
+    over the block's, top: the sigma of the strings' top (V), own: (the
+    rms, the most) of what an output is from where the twin as drawn has
+    it once all are taken together (simulate()'s own), as a share of the
+    highest level, each the largest of the outputs', dither: (the least,
+    the most))."""
+    draws = DRAWS if draws is None else draws
+    if alike is None:
+        alike = simulate(design, twins_dir, sub, corner=corner, pdk_root=pdk_root)
+
+    def one(seed):
+        try:
+            return simulate(design, twins_dir, sub, corner=corner, pdk_root=pdk_root, seed=seed)
+        except ValueError:
+            return None
+
+    with ThreadPoolExecutor(_jobs(draws)) as pool:
+        got = list(pool.map(one, range(1001, 1001 + draws)))
+    have = [r for r in got if r is not None]
+    if len(have) < max(2, draws // 2):
+        raise ValueError("the generators' twin did not run with its parts' errors drawn (%d of %d draws did)"
+                         % (len(have), draws))
+    scale = np.array([r["scale"] for r in have])
+    own = np.array([[r["outputs"][sfx]["own"] - o["own"] for sfx, o in sorted(alike["outputs"].items())] for r in have])
+    dither = [r["dither"] for r in have]
+    return dict(corner=corner, draws=len(have), lost=draws - len(have),
+                scale=(float(scale.mean()), float(scale.std(ddof=1)), float(scale.min()), float(scale.max())),
+                top=float(np.std([r["top"] for r in have], ddof=1)),
+                own=(float(np.sqrt((own ** 2).mean(axis=0)).max()), float(np.abs(own).max())),
+                dither=(float(min(dither)), float(max(dither))))
+
+
+def _jobs(n):
+    try:
+        most = int(os.environ.get("PGRIN_JOBS", "") or (os.cpu_count() or 2))
+    except ValueError:
+        most = 2
+    return max(1, min(n, most))
+
+
 def timing_edges(twins_dir, name):
     """{corner: ({the timing generator's output: (rising, falling)}, "layout"
     or "cells")} as its twin's record beside this one has them, from its
@@ -449,7 +529,11 @@ def measure(design, twins_dir, sub, name, pdk_root=None, log=print):
     fast}, follows: (V, V), step: the typical corner's run with the gain
     control stepped up, with_ticks: {corner: a run with the phases as the
     timing generator's twin had them} and ticks_from: "layout" or "cells",
-    if that twin has been run)."""
+    if that twin has been run, drawn: {corner: spread() there}, ok).  ok:
+    as the block at the three corners, and with the parts' errors drawn
+    every twin runs, all its outputs together within TOGETHER of the
+    block's, each then within OFF of the highest level of where the twin
+    as drawn has it, and the dither within DITHER of the block's."""
     s = design.spec
     ticks = timing_edges(twins_dir, name)
     jobs = [("corner", c, dict(corner=c)) for c in ("typical", "slow", "fast")]
@@ -473,8 +557,29 @@ def measure(design, twins_dir, sub, name, pdk_root=None, log=print):
         log("  %s" % _brief(r, corner))
     for corner, r in sorted(out["with_ticks"].items()):
         log("  %s" % _brief(r, corner + ", the timing generator's edges (%s)" % ticks[corner][1]))
-    out["ok"] = bool(first["ok"] and all(r["ok"] for r in out["corners"].values()))
+    out["drawn"] = {}
+    if DRAWS:
+        log("  %d twins at each corner, every transistor, resistor and capacitor with an error of its own from the "
+            "PDK's models" % DRAWS)
+        for corner in ("typical", "slow", "fast"):
+            alike = first if corner == "typical" else out["corners"][corner]
+            out["drawn"][corner] = d = spread(design, twins_dir, sub, corner, pdk_root=pdk_root, alike=alike)
+            log("  %s corner: %s" % (corner, _drawn(d)))
+    eps = plan(design)["eps"]
+    out["ok"] = bool(first["ok"] and all(r["ok"] for r in out["corners"].values())
+                     and all(not d["lost"] and max(abs(d["scale"][2] - 1.0), abs(d["scale"][3] - 1.0)) <= TOGETHER
+                             and d["own"][1] <= OFF and all(abs(x / eps - 1.0) <= DITHER for x in d["dither"])
+                             for d in out["drawn"].values()))
     return out
+
+
+def _drawn(d):
+    return ("all the outputs together %.1f%% rms about %+.1f%% of the block's, from %+.1f%% to %+.1f%% (the strings' "
+            "top %s rms); one against the others %.2f%% of the highest level rms, at the most %.2f%%; the dither "
+            "+-%.2f%% to +-%.2f%%; over %d twins%s" % (
+                100 * d["scale"][1], 100 * (d["scale"][0] - 1.0), 100 * (d["scale"][2] - 1.0), 100 * (d["scale"][3] - 1.0),
+                eng(d["top"], "V"), 100 * d["own"][0], 100 * d["own"][1], 100 * d["dither"][0], 100 * d["dither"][1],
+                d["draws"], "; %d more did not run" % d["lost"] if d["lost"] else ""))
 
 
 def _brief(r, what):
@@ -519,6 +624,12 @@ def build(ip_dir, name, design, pdk_root=None, log=print):
     return record
 
 
+def redraw(record, design, seed, cards):
+    """The twin of a record as a file for the link, with every part's error
+    drawn with `seed`: the twin simulate() runs with that seed."""
+    return netlist(record["subckt"], design, "* Every part's error drawn, with seed %d." % seed, cards=cards, seed=seed)
+
+
 def summary(record, design):
     """What a twin's record says, as text."""
     z, m = record["size"], record["measured"]
@@ -555,6 +666,13 @@ def summary(record, design):
         if r:
             lines.append("  %-17s %s" % ("with the ticks" if corner == "typical" else "", _brief(
                 r, "%s corner, the phases where the timing generator's twin has them (%s)" % (corner, m["ticks_from"]))))
-    lines.append("  not in that       a layout and its wires, the bias current and the supply as circuits, what "
-                 "the integrators' inputs put back on the outputs")
+    drawn = m.get("drawn") or {}
+    for corner in ("typical", "slow", "fast"):
+        if corner in drawn:
+            lines.append("  %-17s %s%s" % (
+                "not alike" if corner == "typical" else "  %s corner" % corner,
+                "transistors, resistors and capacitors with errors of their own, from the PDK's models: "
+                if corner == "typical" else "", _drawn(drawn[corner])))
+    lines.append("  not in that       %sa layout and its wires, the bias current and the supply as circuits, what "
+                 "the integrators' inputs put back on the outputs" % ("" if drawn else "parts that are not alike, "))
     return "\n".join(lines)
