@@ -2046,9 +2046,9 @@ other's.
 
 **How small the differences are.** The link's model, run with a voltage
 added to one of the block's two errors, says what the circuit may be off
-by. A millivolt on the timing error moves where the timing rests by a
-hundredth of a symbol, and five fail the check; a millivolt on the
-amplitude error moves the gain by 1.7%. Pairs of transistors each looking
+by. A millivolt on the timing error moves where the timing rests by 1.1%
+of a symbol, and five fail the check; a millivolt on the amplitude error
+moves the gain by 1.7%. Pairs of transistors each looking
 at its own hold are millivolts apart, and so are the switches of an
 ordinary sample-and-hold. So the block is not built as the model is
 written, a transconductor on four holds: it is two switched-capacitor
@@ -2111,6 +2111,49 @@ One loop's difference does nothing to the other's control. The timing
 control can go from 0.44 V to 0.76 V and the gain's from 0.43 V to 0.80 V:
 the integrators' outputs are as far below their references in one round as
 above them in the next, and the references are 0.2 V from ground.
+
+**With transistors that are not alike.** A build also runs thirty-two twins
+at each corner in which every transistor has an error of its own, drawn
+from the PDK's mismatch models (its threshold, its gain, its width and its
+length, each by the transistor's size), on the same bench with nothing to
+find:
+
+| 32 twins, 200 Mb/s | typical | slow | fast |
+|---|---|---|---|
+| the timing loop moves as for an error of | 0.75 mV rms about +0.21 mV; at the most 2.3 mV | 0.66 mV rms about +0.12 mV; 1.7 mV | 0.89 mV rms about +0.44 mV; 3.0 mV |
+| the gain loop, as for | 0.69 mV rms about -0.06 mV; 1.3 mV | 0.65 mV rms about -0.12 mV; 1.4 mV | 0.83 mV rms about -0.15 mV; 1.8 mV |
+| where the controls start, about the design's rest | 4.6 mV rms and 4.4 mV rms | 4.6 mV, 4.6 mV | 4.5 mV, 4.3 mV |
+
+All 96 ran. By the link's figures above that is 0.7% to 1.0% of a symbol
+rms in where the timing rests and 1.1% to 1.4% of the gain; the worst
+timing of the 96 is 3.3% of a symbol, where the check allows a link of
+blocks 3% and a link with twins in it 10%. The estimate made before the runs was half a millivolt. The loops' rates
+were measured in the typical corner's thirty-two: 1.03 of the rate with
+the transistors alike for both, 0.06 rms about that for the timing and
+0.03 for the gain.
+
+Where it comes from: sixteen twins at the typical corner for each kind of
+transistor, with the errors in that kind only (`spread()` with `only`):
+
+| errors only in | timing loop, mV rms | gain loop, mV rms |
+|---|---|---|
+| the switches that put a follower's gate on a hold, and those to the gates that go nowhere: 24 transistors of 0.15 um by 0.13 um | 0.63 | 0.64 |
+| the holds' own switches (8) | 0.27 | 0.30 |
+| the four switches on each integrator's capacitor (8) | 0.16 | 0.21 |
+| the logic (334), which makes the lines that work those switches | 0.10 | 0.10 |
+| the amplifiers and the bias (27) | 0.002 | 0.008 |
+| the input capacitors' followers and their sources (8) | 0.003 | 0.003 |
+| the outputs' switches, followers and sources (6) | 0.001 | 0.001 |
+
+What was made to cancel does. A follower, an amplifier and an output are
+each millivolts from the next one (the controls start 4.5 mV rms from
+where their references put them), and all of that leaves microvolts. What
+is left is charge: a switch leaves on what it opens from a charge that is
+its own, and two of the least switches there are still differ by
+attocoulombs. The ones on the followers' gates carry theirs from hold to
+hold once a round, against a hold's 20 fF of refreshment once in ten
+symbols. The four kinds that matter add up, as squares, to 0.71 mV and
+0.74 mV; all the transistors together gave 0.75 mV and 0.69 mV.
 
 **In the link** (`pgrin check d2d --twin sync`) every bit is right and none
 tagged; the timing is 0.7% of a symbol from where the design has it and
@@ -2183,13 +2226,18 @@ What it took, each found on ngspice:
 
 What this is not:
 
-- **Run with transistors that are not alike.** The table is of a circuit
-  whose pairs are equal. What its residue is made of, a hold refreshed by
-  20 fF against the charge of switches of the least size, says what
-  mismatch will do: by the usual figures for such switches, a few
-  attocoulombs a round between two holds, some tenths of a millivolt on a
-  hold and about half a millivolt on a loop's error, half a hundredth of a
-  symbol. That is an estimate, and has not been run.
+- **In the link with its transistors' errors.** The draws are on the
+  bench. In the link the twin's transistors are alike, and what an error
+  of the size the draws give does there is from the link of blocks with a
+  voltage added to an error, not from a link with a drawn twin in it.
+- **With capacitors and resistors that are not alike.** They are exact in
+  every run.
+- **With fewer edges.** The bench gives each hold an edge in ten symbols,
+  about what random data does. What the switches carry each round is set
+  against how often a hold is refreshed, so data with fewer edges should
+  be off by more; that has not been run. Nor has what would lessen it:
+  rounds twice as long, which carry half as often, with input capacitors
+  twice the size for the same rate.
 - **Laid out.** The capacitors are 4.5 pF in all, ideal elements here, and
   the supply and one bias current are ideal sources inside the twin.
 - **Quiet without edges.** The holds are refreshed by the data's edges;
@@ -2353,7 +2401,7 @@ in it, one and both.
 | Timing generator | cells, a delay-locked loop; laid out for this rate | from its layout makes the ticks at the three corners, edges within 0.6, 1.0 and 0.5 of a tick (0.5, 0.8 and 0.3 as cells); locks from reset as cells; 1.6 mW; with the layout's edges and the generators' twin below the link passes at the three corners (as the generators' blocks are written, at the fast one only) |
 | Expected-waveform generators, four | transistors, one circuit for the four: a buffer, two strings of resistors, switches; no layout | in the link in the four blocks' place, and with the timing generator's edges at the three corners; its outputs within 1.6% of the blocks' at the three corners; 0.14 mW |
 | The delay ahead of the timing generator | transistors: a ramp and a comparator behind a follower; no layout | in the link; 2.08 ns a volt of the control as the block, at the three corners; its edge 0.6 ns later than the block's, which the receiver's clock is given; 0.16 mW |
-| The alignment loops | transistors: four holds and two switched-capacitor integrators whose capacitors are turned over each round, on a ring of flip-flops; no layout | in the link, every bit right, its loops at rest within 0.03% of a symbol and 0.05% of where the blocks' are; off by 0.03 to 0.20 mV of the block's error at the three corners with transistors alike, about half a millivolt more by estimate with them not; 0.34 mW |
+| The alignment loops | transistors: four holds and two switched-capacitor integrators whose capacitors are turned over each round, on a ring of flip-flops; no layout | in the link, every bit right, its loops at rest within 0.03% of a symbol and 0.05% of where the blocks' are; off by 0.03 to 0.20 mV of the block's error at the three corners with transistors alike, and by 0.7 to 0.9 mV rms over 32 twins at each corner with every transistor's error drawn (0.7% to 1.0% of a symbol in the timing, 1.1% to 1.4% of the gain); 0.34 mW |
 | Replica of the end's own drive | none | the engine's bound: 2% and 0.02 UI off |
 | Clock from the 25 MHz reference | none | |
 | Bias currents, the supply at the swing, the comparators' reference | ideal sources inside the twins | |
@@ -3159,9 +3207,9 @@ which `pgrin twin` puts in the `twins` directory).
   run on the version before the outputs' gates were changed, as cells; the
   layout's circuit has been run with the line held only. It takes 1.3 mW
   as standard cells and 1.6 mW from its layout.
-- Layouts and runs with mismatch for the generators', the delay's and the
-  alignment loops' twins (the last is where mismatch matters most: see its
-  section), the delay's own noise, corners and mismatch for the
+- Layouts for the generators', the delay's and the alignment loops' twins,
+  and runs with mismatch for the first two (the alignment loops' has them:
+  see its section), the delay's own noise, corners and mismatch for the
   integrator's, and supply pins on the blocks. The integrator's
   layout has been run at the typical corner only, and its wiring leaves it
   less gain than the block has: the timing loop moves further about its

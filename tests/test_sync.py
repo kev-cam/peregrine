@@ -15,6 +15,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import numpy as np
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from peregrine import check as check_mod
@@ -292,6 +294,19 @@ class TestReadingTheRuns(unittest.TestCase):
         self.assertIn("as for 40 uV and -60 uV of the block's error", text)
         self.assertIn("slow corner       ss transistors, 1.08 V, 125 C: ", text)
         self.assertIn("the controls      can go from 470 mV to 720 mV (timing) and from 480 mV to 710 mV (gain)", text)
+        # a record without the draws says so; one with them says what they gave
+        self.assertIn("not in that       transistors that are not alike, a layout,", text)
+        self.assertNotIn("rms (timing)", text)
+        dr = dict(corner="typical", draws=32, lost=0, mean=(2e-4, -1e-4), sigma=(7.5e-4, 6.9e-4), worst=(2.3e-3, 1.3e-3),
+                  start=(4.6e-3, 4.4e-3), each=[])
+        rec["measured"]["drawn"] = dict(typical=dr, fast=dict(dr, corner="fast", draws=30, lost=2, sigma=(8.9e-4, 8.3e-4)))
+        text = sync.summary(rec, d)
+        self.assertIn("  not alike         transistors with errors of their own, from the PDK's models: with nothing to find the "
+                      "loops move as for 750 uV rms (timing) and 690 uV rms (gain) of the block's error, at the most 2.3 mV "
+                      "and 1.3 mV, over 32 twins\n", text)
+        self.assertIn("    fast corner     with nothing to find the loops move as for 890 uV rms (timing) and 830 uV rms (gain)", text)
+        self.assertIn("over 30 twins; 2 more did not run", text)
+        self.assertIn("not in that       a layout, capacitors and resistors that are not alike", text)
 
 
 class TestSizing(unittest.TestCase):
@@ -342,9 +357,141 @@ class TestSizing(unittest.TestCase):
             self.size(lambda z: (-0.5, 1.0))
 
 
+class TestTransistorsNotAlike(unittest.TestCase):
+    def test_every_transistor_is_of_one_part(self):
+        part = sync.parts()
+        c = sync.circuit(SIZE)
+        self.assertEqual(sorted(part), sorted(t[0] for t in c.mos))
+        count = {k: sum(v == k for v in part.values()) for k in sync.PARTS}
+        self.assertEqual(count, dict(holds=8, gates=24, followers=8, amplifiers=27, turn=8, outputs=6, logic=334))
+        self.assertEqual(part["sh1p"], "holds")
+        self.assertEqual(part["m1pa"], "gates")
+        self.assertEqual(part["j2gb"], "gates")
+        self.assertEqual(part["ffpa"], "followers")
+        self.assertEqual(part["a1g"], "amplifiers")
+        self.assertEqual(part["bn"], "amplifiers")
+        self.assertEqual(part["icp"], "turn")
+        self.assertEqual(part["ofg"], "outputs")
+        self.assertEqual(part["fat1n"], "logic")
+
+    def test_errors_in_some_of_the_parts_only(self):
+        # as it is written every transistor is left to the corner; with parts named, the others are told to be exact
+        self.assertNotIn("mm_ok", sync.netlist("x", SIZE, dialect="ngspice"))
+        lines = [l for l in sync.netlist("x", SIZE, dialect="ngspice", drawn=("holds", "turn")).splitlines()
+                 if l.startswith("x")]
+        self.assertEqual(len(lines), 415)
+        part = sync.parts()
+        for l in lines:
+            self.assertEqual(l.endswith(" mm_ok=0"), part[l.split()[0][1:]] not in ("holds", "turn"), l)
+        self.assertEqual(sum(not l.endswith(" mm_ok=0") for l in lines), 16)
+        with self.assertRaisesRegex(ValueError, "drawn"):
+            sync.netlist("x", SIZE, dialect="ngspice", drawn=("hold",))
+        with self.assertRaisesRegex(ValueError, "drawn"):
+            sync.netlist("x", SIZE, drawn=("holds",))
+
+    def test_a_drawn_run_is_at_the_corner_s_section_of_errors(self):
+        d = link()
+        asked = []
+
+        def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, **kw):
+            asked.append((kw, netlist))
+            t = np.linspace(0.0, tstop, 4000)
+            return t, [0.6 + 0.0 * t, 0.6 + 0.0 * t, -2e-4 + 0.0 * t]
+
+        with mock.patch.object(ngspice, "waves", waves):
+            sync.simulate(d, "/nowhere", "x", SIZE, symbols=40)
+            sync.simulate(d, "/nowhere", "x", SIZE, "slow", symbols=40, seed=1003, drawn=("gates",))
+        self.assertEqual((asked[0][0]["corner"], asked[0][0]["seed"]), ("mos_tt", None))
+        self.assertNotIn("mm_ok", asked[0][1])
+        self.assertEqual((asked[1][0]["corner"], asked[1][0]["seed"]), ("mos_ss_mismatch", 1003))
+        self.assertEqual(asked[1][1].count(" mm_ok=0"), 415 - 24)
+
+    def spread(self, slope, draws=6, **kw):
+        """slope(seed) -> the two controls' volts a symbol with nothing to find, or None for a run that fails."""
+        d = link()
+        sy = d.blocks["sync"]
+        step = (1.0 / d.spec.rate) / sy["c_loop"]
+        seen = []
+
+        def simulate(design, twins_dir, sub, size, corner="typical", dp=0.0, dg=0.0, symbols=sync.SYMBOLS, pdk_root=None,
+                     keep=None, seed=None, drawn=None):
+            seen.append((corner, dp, dg, seed, drawn))
+            got = slope(seed)
+            if got is None:
+                raise ValueError("ngspice stopped")
+            return dict(corner=corner, slope=got, start=(0.59 + 1e-3 * (seed % 3), 0.6))
+
+        at = dict(corner="fast", rate=(0.5, 2.0))
+        with mock.patch.object(sync, "simulate", simulate):
+            return sync.spread(d, "/nowhere", "x", SIZE, at, draws=draws, **kw), (sy["gp"] * step, sy["gg"] * step), seen
+
+    def test_what_the_loops_are_off_by_over_the_draws(self):
+        d = link()
+        sy = d.blocks["sync"]
+        step = (1.0 / d.spec.rate) / sy["c_loop"]
+        # a twin at half the block's rate (timing) and twice it (gain) that moves as for these errors
+        errs = {1001: (1e-3, 0.0), 1002: (-1e-3, 2e-3), 1003: (3e-3, -2e-3), 1004: (-3e-3, 0.0)}
+        r, _, seen = self.spread(lambda seed: (-0.5 * sy["gp"] * step * errs[seed][0], 2.0 * sy["gg"] * step * errs[seed][1]),
+                                 draws=4)
+        # (the draws go several at once, in no order)
+        self.assertEqual(sorted(x[3] for x in seen), [1001, 1002, 1003, 1004])
+        self.assertTrue(all(x[:3] == ("fast", 0.0, 0.0) and x[4] is None for x in seen))
+        self.assertEqual((r["corner"], r["draws"], r["lost"]), ("fast", 4, 0))
+        for k in (0, 1):
+            v = [errs[seed][k] for seed in sorted(errs)]
+            self.assertAlmostEqual(r["mean"][k], np.mean(v), delta=1e-9)
+            self.assertAlmostEqual(r["sigma"][k], np.std(v, ddof=1), delta=1e-9)
+            self.assertAlmostEqual(r["worst"][k], np.max(np.abs(v)), delta=1e-9)
+            for got, want in zip(r["each"], v):
+                self.assertAlmostEqual(got[k], want, delta=1e-9)
+        self.assertGreater(r["start"][0], 0.0)
+        self.assertEqual(r["start"][1], 0.0)
+
+    def measured(self, sigma, draws=32):
+        d = link()
+        three = lambda corner: dict(corner=corner, rate=(1.0, 1.0), offset=(0.0, 0.0), cross=(0.0, 0.0), ripple=(1e-3, 1e-3),
+                                    start=(0.6, 0.6), supply=2e-4, power=2.4e-4)
+        asked = []
+
+        def spread(design, twins_dir, sub, size, at, draws=None, pdk_root=None, only=None):
+            asked.append(at["corner"])
+            return dict(corner=at["corner"], draws=sync.DRAWS, lost=0, mean=(0.0, 0.0), sigma=sigma(at["corner"]),
+                        worst=(2e-3, 2e-3), start=(4e-3, 4e-3), each=[])
+
+        log = []
+        with mock.patch.object(sync, "_three", lambda design, tw, sub, size, corner, pdk_root: three(corner)), \
+                mock.patch.object(sync, "reach", lambda *a, **k: ((0.44, 0.76), (0.43, 0.8))), \
+                mock.patch.object(sync, "spread", spread), mock.patch.object(sync, "DRAWS", draws):
+            return sync.measure(d, "/nowhere", "x", SIZE, three("typical"), log=log.append), asked, log
+
+    def test_a_twin_is_drawn_at_each_corner(self):
+        m, asked, log = self.measured(lambda corner: (0.7e-3, 0.8e-3))
+        self.assertEqual(asked, ["typical", "slow", "fast"])
+        self.assertEqual(sorted(m["drawn"]), ["fast", "slow", "typical"])
+        self.assertTrue(m["ok"])
+        self.assertTrue(any("32 twins at each corner" in l for l in log))
+        self.assertTrue(any("fast corner: with nothing to find the loops move as for 700 uV rms (timing)" in l for l in log))
+        # one loop's offset too widely spread at one corner, and the twin is not good
+        m, _, _ = self.measured(lambda corner: (0.7e-3, 1.6e-3 if corner == "slow" else 0.8e-3))
+        self.assertFalse(m["ok"])
+        # no draws: nothing said of them, and the verdict is of the twin with its transistors alike
+        m, asked, log = self.measured(lambda corner: (9.0, 9.0), draws=0)
+        self.assertEqual((asked, m["drawn"]), ([], {}))
+        self.assertTrue(m["ok"])
+
+    def test_draws_that_do_not_run(self):
+        r, _, seen = self.spread(lambda seed: None if seed == 1002 else (1e-6 * (seed - 1003), 0.0), only=("gates",))
+        self.assertEqual((r["draws"], r["lost"]), (5, 1))
+        self.assertIsNone(r["each"][1])
+        self.assertTrue(all(x[4] == ("gates",) for x in seen))
+        with self.assertRaisesRegex(ValueError, "2 of 6 draws"):
+            self.spread(lambda seed: (0.0, 0.0) if seed < 1003 else None)
+
+
 @unittest.skipUnless(HAVE_PDK and ngspice.available(), "needs PDK_ROOT, ngspice and openvaf-r")
 class TestSyncOnNgspice(unittest.TestCase):
-    """The twin of a 200 Mb/s link's alignment loops, sized and run at the three corners: a quarter of an hour."""
+    """The twin of a 200 Mb/s link's alignment loops, sized and run at the three corners, and six of it
+    with its transistors' errors drawn at each: half an hour on six runs at a time."""
 
     @classmethod
     def setUpClass(cls):
@@ -352,7 +499,9 @@ class TestSyncOnNgspice(unittest.TestCase):
         cls.d = link()
         write_all(cls.d, cls.tmp)
         cls.log = []
-        cls.rec = twin.build(cls.tmp, "sync", log=cls.log.append)
+        # six twins drawn at each corner, not the thirty-two of a build: that the draws run and are read
+        with mock.patch.object(sync, "DRAWS", 6):
+            cls.rec = twin.build(cls.tmp, "sync", log=cls.log.append)
 
     @classmethod
     def tearDownClass(cls):
@@ -374,6 +523,22 @@ class TestSyncOnNgspice(unittest.TestCase):
                 self.assertLess(abs(r["cross"][k]), 0.2)
             self.assertLess(r["power"], 0.5e-3)
 
+    def test_with_transistors_that_are_not_alike(self):
+        m = self.rec["measured"]
+        self.assertEqual(sorted(m["drawn"]), ["fast", "slow", "typical"])
+        for corner, d in m["drawn"].items():
+            self.assertEqual((d["corner"], d["draws"], d["lost"]), (corner, 6, 0))
+            for k in (0, 1):
+                # tenths of a millivolt to a millivolt or so (of six twins: a build draws thirty-two), where the
+                # twin with its transistors alike has hundredths
+                self.assertGreater(d["sigma"][k], 0.05e-3)
+                self.assertLess(d["sigma"][k], sync.DRAWN)
+                self.assertLess(d["worst"][k], 4e-3)
+                # the controls start some millivolts from where the references put them
+                self.assertGreater(d["start"][k], 1e-3)
+                self.assertLess(d["start"][k], 15e-3)
+        self.assertIn("not alike", sync.summary(self.rec, self.d))
+
     def test_what_is_written(self):
         with open(os.path.join(self.tmp, "twins", "tk_sync_sg13g2.sp")) as f:
             text = f.read()
@@ -393,7 +558,8 @@ class TestSyncInTheLink(unittest.TestCase):
         ip = os.path.join(tmp, "tk")
         d = link(length=2e-3, word=8)
         write_all(d, ip)
-        twin.build(ip, "sync", log=lambda *a: None)
+        with mock.patch.object(sync, "DRAWS", 0):         # (the link takes the twin as it is written)
+            twin.build(ip, "sync", log=lambda *a: None)
         res = check_mod.check(ip, twins={"tk_sync": twin.twin_paths(ip, "tk", "sync", "sg13g2")}, timeout=3600.0)
         self.addCleanup(shutil.rmtree, res["dir"], True)
         self.assertTrue(res["ok"], check_mod.format_result(res))

@@ -154,7 +154,7 @@ def run(netlist, node, tstep, tstop, cache_dir, pdk_root=None, timeout=600.0):
 
 
 def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None, corner="mos_tt",
-          temp=None, large=False, threads=None):
+          temp=None, large=False, threads=None, seed=None):
     """Simulate `netlist` at a corner of the PDK's library and return
     (time, [the waveform of each of `signals`]); a signal is what ngspice
     calls it, v(node) or i(source).
@@ -164,7 +164,9 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None
     machine that is running a dozen others, takes the better part of one).
     large: a circuit of thousands of transistors, solved with KLU where
     ngspice has it (as batch() does).  threads: how many ngspice evaluates
-    devices with, if not $PGRIN_NGSPICE_THREADS or its own choice.
+    devices with, if not $PGRIN_NGSPICE_THREADS or its own choice.  seed:
+    what the errors of the transistors of a *_mismatch corner are drawn
+    from (as batch() has it).
     """
     if timeout is None:
         try:
@@ -185,8 +187,9 @@ def waves(netlist, signals, tstep, tstop, cache_dir, pdk_root=None, timeout=None
                     % (corner, sg13g2.TEMP if temp is None else temp,
                        ".options klu\n" if large and has_klu() else "", netlist, " ".join(signals)))
         with open(os.path.join(work, "run.sp"), "w") as f:
-            f.write("* run\n.control\n%s%s\nsource deck.cir\ntran %.6g %.6g\nwrdata out.txt %s\nquit\n.endc\n.end\n"
-                    % (_threads(threads), "\n".join("osdi " + m for m in models), tstep, tstop, " ".join(signals)))
+            f.write("* run\n.control\n%s%s%s\nsource deck.cir\ntran %.6g %.6g\nwrdata out.txt %s\nquit\n.endc\n.end\n"
+                    % (_threads(threads), "setseed %d\n" % seed if seed is not None else "",
+                       "\n".join("osdi " + m for m in models), tstep, tstop, " ".join(signals)))
         proc = subprocess.Popen(["ngspice", "-b", "run.sp"], cwd=work, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, universal_newlines=True, start_new_session=True)
         try:

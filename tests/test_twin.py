@@ -469,6 +469,37 @@ class TestNgspiceDeck(unittest.TestCase):
         # a small one is left to ngspice's own solver: its runs are what they were
         self.assertNotIn("klu", self.deck(True))
 
+    def test_a_run_for_waveforms_with_errors_drawn_is_given_its_seed(self):
+        tmp = tempfile.mkdtemp(prefix="pgrin-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, sg13g2.PDK, "libs.tech"))
+        seen = {}
+
+        class Ran:
+            pid = 0
+
+            def __init__(self, argv, cwd=None, **_):
+                for name in ("deck.cir", "run.sp"):
+                    with open(os.path.join(cwd, name)) as f:
+                        seen[name] = f.read()
+                with open(os.path.join(cwd, "out.txt"), "w") as f:
+                    f.write("".join("%g %g\n" % (k * 1e-10, k) for k in range(11)))
+
+            def communicate(self, timeout=None):
+                return "", None
+
+        with mock.patch.object(ngspice, "compile_models", lambda *a: []), \
+                mock.patch.object(ngspice.subprocess, "Popen", Ran):
+            t, (v,) = ngspice.waves("r1 a 0 1k", ["v(a)"], 1e-12, 1e-9, tmp, tmp, corner="mos_ff_mismatch", seed=1007)
+            self.assertEqual((len(t), v[-1]), (11, 10.0))
+            self.assertIn(".lib cornerMOSlv.lib mos_ff_mismatch\n", seen["deck.cir"])
+            # (the command, ahead of the circuit: the errors are drawn as it is read)
+            self.assertIn("\nsetseed 1007\n", seen["run.sp"])
+            self.assertLess(seen["run.sp"].index("setseed"), seen["run.sp"].index("source deck.cir"))
+            ngspice.waves("r1 a 0 1k", ["v(a)"], 1e-12, 1e-9, tmp, tmp)
+            self.assertNotIn("setseed", seen["run.sp"])
+            self.assertIn(".lib cornerMOSlv.lib mos_tt\n", seen["deck.cir"])
+
     def test_whether_ngspice_has_klu_is_read_from_its_version(self):
         said = lambda text: mock.patch.object(
             ngspice.subprocess, "run", lambda *a, **kw: mock.Mock(stdout=text))
