@@ -591,15 +591,35 @@ each end's stream checked at the other row for row:
 | the ends' clocks 160 parts in a million apart, their frames anywhere against one another | no bit delivered wrong; three or four rows go again each time, by where the frames fall |
 | a tree serializer; words of 16; no history; checks of 16 and 64 bits; blocks of 8 bits; a window of six; six lanes with two to spare | all the same |
 
-Through the model's lanes (`<name>_conn_tb`, two lanes, frames of four
-blocks, no noise on the lines): both ends come up, each takes 20 rows of
-the other's and no bit is wrong; end a's frames went through the lanes'
-transmitters, the channel and the receiver with its repair, 10 500 symbols
-a lane. With the testbench's noise on the lines, where the repair and the
-sending again have work to do, it has not been run yet. Such a run is
-long and large: vamos keeps every net between the logic and the circuit,
-about a gigabyte of waveform for a microsecond of the link (15 rows of
-these frames), and the script says so.
+Through the model's lanes (`<name>_conn_tb`, two lanes at 4 Gb/s, frames
+of four blocks): end a's frames go through the lanes' transmitters, the
+channel and the receiver with its repair, and end b's come back in logic.
+With no noise on the lines both ends come up, each takes 20 rows of the
+other's and no bit is wrong, 10 500 symbols a lane. With the testbench's
+noise on the lines to end b, where the repair and the sending again have
+work to do:
+
+| noise on a line, rms | rows end b was to take | frames not taken | blocks the repair put right | times end a went back | rows that were new, of those sent | bits delivered wrong |
+|---|---|---|---|---|---|---|
+| 50 mV | 200 | 14 of 432 | 26 of 1728 | 5 | 196 of 216 (91%) | 0 |
+| 56 mV | 100 | 49 of 323 | 85 of 1288 | 17, and the lanes were chosen again once | 96 of 164 (59%) | 0 |
+| 62.5 mV | 20 | 58 of 122 | 85 of 488 | 13, and the lanes were chosen again twice | 16 of 68 (24%) | 0 |
+
+A frame not taken is one whose check fails or the one after it. At 50 mV
+each going back cost four rows, the window, and the share of rows that
+were new is what (1 - P) / (1 + 3 P) gives for five rows in 216 (91.4%).
+The two higher levels are far past where a connection would be planned,
+with a seventh and a half of the frames lost: nothing wrong is delivered
+there either, and the rows are few because the lanes are chosen again as
+well. The noise is a coarse one (a count that is new every symbol and
+held for it, 16 coin tosses), so these runs try the frames on the model's
+lanes; they do not check the engine's reckoning of error rates.
+
+A run of it keeps no analog waveform (vamos's `--vamos-no-analog-waves`,
+which `run_conn.sh` gives): vamos otherwise keeps every net between the
+logic and the circuit, about a gigabyte for a microsecond of the link
+(15 rows of these frames). `PGRIN_WAVES=1` keeps them. The 200 rows are
+15.6 us of the link and took 21 minutes.
 
 ### The swing, turned down by the connection
 
@@ -3675,8 +3695,8 @@ which `pgrin twin` puts in the `twins` directory).
   least certain bit. Frames that fail their check are sent again and data
   is kept off lanes that do not work (`--frame`, `--spares`), and the
   connection turns its drivers' swing down while few rows are sent again
-  (`--power`), in logic so far: not yet through the model's lanes, and
-  nothing turns a receiver's currents down. The frames' logic has not been
+  (`--power`): through the model's lanes that has been run without noise
+  only, and nothing turns a receiver's currents down. The frames' logic has not been
   through synthesis, and an end has no way to say it has nothing to send.
 - Expected waveforms set at run time from a down-sampled capture: here they
   are fixed when the IP is generated.

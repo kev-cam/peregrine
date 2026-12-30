@@ -269,6 +269,11 @@ class TestGenerated(unittest.TestCase):
         run = h["run_conn.sh"][0]
         self.assertIn("-top f_conn_tb", run)
         self.assertIn("-ad=vcsAD_conn.init", run)
+        # ... and that keeps no analog waveform unless it is asked to (a gigabyte a microsecond)
+        self.assertIn("WAVES=--vamos-no-analog-waves\n", run)
+        self.assertIn('if [ -n "$PGRIN_WAVES" ]; then WAVES=; fi\n', run)
+        self.assertIn('"$VAMOS" -vcs-ams $WAVES -ad=vcsAD_conn.init -sverilog "$@"', run)
+        self.assertNotIn("WAVES", h["run.sh"][0])
         self.assertNotIn("f_tb.v", run)
         for f in ("f_conn.v", "f_ftx.v", "f_frx.v", "f_net_line.v", "f_conn_tb.v", "f_rx.v"):
             self.assertIn(f, run)

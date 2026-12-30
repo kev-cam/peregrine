@@ -103,20 +103,26 @@ VAMOS=${VAMOS:-vamos}
         text = out["run_conn.sh"][0].replace(
             "# vamos must be on PATH, or VAMOS must name it.\n",
             "# vamos must be on PATH, or VAMOS must name it.\n"
-            "# A run writes its waveforms here (%s.raw): about a gigabyte for each microsecond of the link,\n"
-            "# %d rows of frames.  Run it where there is room for the rows asked for.\n"
+            "# The testbench says what came of a run itself, so a run keeps no analog waveform (vamos's\n"
+            "# --vamos-no-analog-waves; a vamos without that option refuses it).  PGRIN_WAVES=1 keeps\n"
+            "# them in %s.raw: about a gigabyte for each microsecond of the link, %d rows of frames,\n"
+            "# so run that where there is room for the rows asked for.\n"
             % (n, max(1, int(round(1e-6 / (design.blocks["frame"]["line"] * design.ui))))))
+        text = text.replace('VAMOS=${VAMOS:-vamos}\n',
+                            'VAMOS=${VAMOS:-vamos}\nWAVES=--vamos-no-analog-waves\n'
+                            'if [ -n "$PGRIN_WAVES" ]; then WAVES=; fi\n')
+        text = text.replace('"$VAMOS" -vcs-ams -ad=', '"$VAMOS" -vcs-ams $WAVES -ad=')
+        assert "$WAVES -ad=" in text and "WAVES=--vamos" in text
         out["run_conn.sh"] = (text, 0o755)
-        # The connection's testbench says what came of a run itself, and a run of it is long: of
-        # the circuit's own nodes it keeps the two alignment voltages only.  (vamos keeps every net
-        # between the logic and the circuit whatever is asked: about a gigabyte of waveform for a
-        # microsecond of a two-lane link, which the script says before it starts.)
+        # With PGRIN_WAVES=1 the run keeps, of the circuit's own nodes, the two alignment voltages
+        # only.  (vamos then still keeps every net between the logic and the circuit whatever is
+        # asked: about a gigabyte of waveform for a microsecond of a two-lane link.)
         out["kept_conn.cfg"] = ("probe_waveform_voltage *.vph\nprobe_waveform_voltage *.vgn\n", 0o644)
         out["vcsAD_conn.init"] = (out["vcsAD.init"][0]
                                   .replace("// vamos control file for '%s':" % n,
                                            "// vamos control file for the connection's testbench of '%s' "
-                                           "(run_conn.sh): as vcsAD.init,\n// but the run keeps only the "
-                                           "waveforms kept_conn.cfg names;" % n)
+                                           "(run_conn.sh): as vcsAD.init,\n// but a run that keeps waveforms "
+                                           "(PGRIN_WAVES=1) keeps only those kept_conn.cfg names;" % n)
                                   .replace("choose xa cells.sp -o ", "choose xa cells.sp -c kept_conn.cfg -o "),
                                   0o644)
     if s.frame:
