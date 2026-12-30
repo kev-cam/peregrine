@@ -285,6 +285,33 @@ def cmd_swing(args):
     return 0 if (fixed if fix else plain) is not None else 1
 
 
+def cmd_net(args):
+    from . import net
+    spec = _spec(args)
+    try:
+        plan = net.plan(spec, parse_si(args.throughput, "b/s"), defect=args.lane_defect or 0.0,
+                        share=args.parts if args.parts is not None else 0.999,
+                        repair=spec.repair or None, blocks=args.frame or net.FRAME, window=args.window or net.WINDOW,
+                        most_lanes=args.most_lanes or net.MOST_LANES,
+                        most_again=args.most_again if args.most_again is not None else net.AGAIN,
+                        lane_energy=parse_si(args.lane_energy, "J") if args.lane_energy else None)
+    except ValueError as e:
+        print("pgrin: %s" % e, file=sys.stderr)
+        return 2
+    print(net.format_plan(plan))
+    c = plan["chosen"]
+    if c:
+        print("These are the engine's figures for a lane alone, with the alignment where it locks.  The line's "
+              "noise also moves the timing and gain loops about, the more the lower the swing: that is not in "
+              "them.")
+        print("A lane of it: pgrin gen --rate %s --swing %s%s%s%s" % (
+            eng(c["rate"], "").replace(" ", ""), eng(c["swing"], "").replace(" ", ""),
+            " --repair %d" % c["repair"] if c["repair"] else "",
+            " --process %s" % spec.process if spec.process else "",
+            " --channel %s --length %s" % (spec.channel, eng(spec.resolved().length, "").replace(" ", ""))))
+    return 0 if c else 1
+
+
 def cmd_check(args):
     from .check import check, format_result
     from .check import load
@@ -424,6 +451,29 @@ def main(argv=None):
                                      "the repair (--repair) and without")
     _link_arguments(p)
     p.set_defaults(func=cmd_swing)
+
+    p = sub.add_parser("net", help="work a requirement out into a connection: so much data a second, no more "
+                                   "than --ber of it delivered wrong, on this channel and process.  Lanes, their "
+                                   "rate and swing, with the line right by itself, with the repair of each "
+                                   "block's least certain bit, or with that and frames that fail their check "
+                                   "sent again; and the lanes to spare for those that do not work")
+    _link_arguments(p)
+    p.add_argument("--throughput", required=True, metavar="RATE", help="data to deliver, e.g. 32G (bit/s)")
+    p.add_argument("--lane-defect", type=float, metavar="CHANCE",
+                   help="the chance that a lane does not work after assembly, e.g. 1e-3 (default: none do not)")
+    p.add_argument("--parts", type=float, metavar="SHARE",
+                   help="the share of assembled parts that must have the lanes they need (default 0.999)")
+    p.add_argument("--frame", type=int, metavar="BLOCKS", help="repair blocks to a frame that is checked and "
+                                                               "may be sent again (default 16)")
+    p.add_argument("--window", type=int, metavar="FRAMES", help="frames sent again for one that failed "
+                                                                "(default 4)")
+    p.add_argument("--most-lanes", type=int, metavar="N", help="the most lanes to consider (default 64)")
+    p.add_argument("--most-again", type=float, metavar="SHARE",
+                   help="the largest share of frames that may fail their check and be sent again (default 0.01)")
+    p.add_argument("--lane-energy", metavar="JOULES",
+                   help="what a lane's circuits take for each bit on its line, e.g. 2.4p (default: the "
+                        "process's, where it has them measured)")
+    p.set_defaults(func=cmd_net)
 
     p = sub.add_parser("touchstone", help="write the channel the engine works on as S-parameters (a Touchstone "
                                           "file), for other tools to read: the line between its pads")

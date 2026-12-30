@@ -54,6 +54,7 @@ taken from the system clock generator.
                                                        # the least certain bit of a block whose parity fails
 ./pgrin check harrier --noise 62m   # noise on the lines: the bits wrong before the repair and after it
 ./pgrin swing --channel ucie-a --repair 64             # the least swing that meets the BER target, with and without
+./pgrin net --throughput 256G --channel organic --length 150m --lane-defect 1e-3   # a requirement worked out: lanes, rate, swing, what is sent again, lanes to spare
 
 ./pgrin gen --name gyr --rate 4G --process sg13g2     # a link meant for IHP SG13G2
 ./pgrin twin gyr dint          # build the transistor twin of its difference integrator
@@ -428,6 +429,88 @@ parity). The keeper's own offsets, between its two pairs of matchers and
 between a positive and a negative difference. Finding the blocks during
 training, and telling the far end that they are lost: the logic finds them
 from the parity of running data alone. A transistor keeper.
+
+## From a requirement to a connection
+
+A link is usually specified from the line upward: an error rate for the
+line, one in 10^15 or less, with everything above taking the line for
+right. That figure is what sets the swing a rate needs and the rate a
+channel carries, and nearly all of it is margin against errors that could
+be put right for far less. `pgrin net` starts from the other end: so much
+data a second, no more than one bit in so many of it delivered wrong, a
+share of assembled parts that must work. The line's own error rate is then
+something to choose, like the rate and the swing.
+
+```sh
+./pgrin net --throughput 256G --channel organic --length 150m --lane-defect 1e-3 --parts 0.9999
+./pgrin net --throughput 32G --process sg13g2 --length 2m --lane-defect 1e-3 --parts 0.9999
+./pgrin net --throughput 32G --process sg13g2 --length 2m --ber 1e-27
+```
+
+It walks the line rates the process makes, four to the octave, and works a
+lane out four ways:
+
+- **a line right by itself**: nothing repaired, nothing sent again;
+- **the repair alone**: a parity bit a block, and the block's least certain
+  bit turned over when it fails ("Repairing the least certain bit");
+- **frames sent again**: data in frames with a check (a CRC of 8 to 64
+  bits, the fewest that meet the requirement); a frame that fails its
+  check is not delivered, and the transmitter, which keeps the last few,
+  sends again from it on. What is delivered wrong is only what the check
+  does not see: one in 2^32 of the frames that are wrong, with a check of
+  32 bits;
+- **both**: the repair first, and frames for what it leaves.
+
+A lane's rate of data is its line rate less the parity and check bits and
+less what is sent twice. The lanes follow from the requirement; of the four
+ways it takes the one with the fewest lanes and then the least power, at
+the least swing that still delivers, with no more than one frame in a
+hundred sent again (`--most-again`).
+
+**Lanes to spare.** A lane that does not work after assembly is a part
+lost unless another stands in for it. Given each lane's chance of not
+working (`--lane-defect`) and the share of parts that must have the lanes
+they need (`--parts`), it adds the fewest lanes that give it.
+
+On 150 mm of the organic channel, for 256 Gb/s of data with one bit in
+10^15 wrong at the most, and no process to limit the rate:
+
+| | lanes | line rate | swing | the line's own error rate | frames again | the lines take |
+|---|---|---|---|---|---|---|
+| a line right by itself | 12 | 22.6 Gb/s | 251 mV | 9.7e-16 | | 38.2 mW |
+| the repair alone | 10 | 26.9 Gb/s | 242 mV | 4.6e-12 | | 34.8 mW |
+| frames sent again, no repair | 7 | 38.1 Gb/s | 164 mV | 2.2e-06 | 1 in 450 | 15.7 mW |
+| the repair and frames | 6 | 45.3 Gb/s | 217 mV | 2.4e-05 | 1 in 480 | 27.9 mW |
+
+Half the lanes, on a line that is wrong twenty-five thousand million times
+as often. With one lane in a thousand not working, one lane more (7 in
+all) has 99.998% of parts with their six; none to spare, 99.4%. On 50 mm
+the same requirement is ten lanes at 26.9 Gb/s with the line right by
+itself and six at 45.3 Gb/s with the repair and frames, on 178 mV of swing
+where the line by itself wants 319 mV: the lines then take 7.2 mW where
+they took 24.
+
+Where the channel is not what limits, it buys less. On IHP SG13G2 a gate's
+delay holds a lane to 5.2 Gb/s, and 2 mm of interposer is right by itself
+there with margin to give away: 32 Gb/s is seven lanes any of the four
+ways. Sending again takes the swing from 52 mV to 26 mV and the lines from
+12.5 uW to 3.1 uW; the lanes' circuits, at the 2.4 pJ a bit that what
+exists of a lane takes from its layouts, are 87.5 mW either way. The
+repair alone gets nothing there: the engine has the receiver's noise the
+same for all the bits of a block, which a parity cannot average. And the
+check bits are not data: on 2 mm of interposer with no process limit,
+256 Gb/s is four lanes at 64 Gb/s with the line right by itself and five
+with frames, and the line right by itself is what it takes.
+
+What this is and is not. It is the engine's figures for a lane alone, and
+arithmetic on them: a failed block has two wrong bits, a frame fails when
+any of its blocks does, a failed frame and the three behind it go twice.
+The frames, the check and the sending again are not yet blocks of the
+model, and neither is the steering of data round a lane that is out; what
+they take in logic and power is not counted. A receiver's own power is
+not made less for a line that may be wrong more often: only the swing is
+changed. A low swing leaves the timing and gain loops less to go by, and
+what the line's noise does to them is not in the figures.
 
 ## Transistor twins
 
@@ -3456,7 +3539,9 @@ which `pgrin twin` puts in the `twins` directory).
 - The sub-channel, resend requests and power control. The dubious tags are
   produced but nothing uses them: the repair (`--repair`) keeps its own
   measure of the least certain bit, and nothing asks for a block again when
-  the repair cannot have been enough.
+  the repair cannot have been enough. `pgrin net` works out what sending
+  frames again would give; the frames, their check and the sending again
+  are not blocks of the model, nor is the steering of data to spare lanes.
 - Expected waveforms set at run time from a down-sampled capture: here they
   are fixed when the IP is generated.
 - Channel detail: the line is a lumped ladder with constant R, L and C. There

@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
+"""A requirement worked out into a connection: the lanes, their rate and
+swing, what is repaired and what is sent again, and the lanes to spare."""
+
+import contextlib
+import io
+import math
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from peregrine import engine, net
+from peregrine.cli import main
+from peregrine.spec import LinkSpec, PROCESS_LIMITS
+
+SG = dict(name="n", process="sg13g2", length=2e-3, word=8)
+
+
+class TestLanesToSpare(unittest.TestCase):
+    def test_the_share_of_parts_with_enough_lanes(self):
+        # none to spare: every lane has to work
+        self.assertAlmostEqual(net.working(7, 0, 1e-3), (1 - 1e-3) ** 7)
+        # one to spare: all eight, or any one of the eight out
+        p = 1e-3
+        self.assertAlmostEqual(net.working(7, 1, p), (1 - p) ** 8 + 8 * p * (1 - p) ** 7)
+        self.assertEqual(net.working(7, 0, 0.0), 1.0)
+        got = [net.working(16, k, 0.01) for k in range(5)]
+        self.assertEqual(got, sorted(got))
+        self.assertLessEqual(got[-1], 1.0)
+
+    def test_the_least_number_that_gives_the_share_asked_for(self):
+        self.assertEqual(net.spares(7, 0.0, 0.9999), (0, 1.0))
+        extra, got = net.spares(7, 1e-3, 0.9999)
+        self.assertEqual(extra, 1)
+        self.assertAlmostEqual(got, 0.999972, places=6)
+        self.assertLess(net.working(7, 0, 1e-3), 0.9999)
+        # more lanes, or lanes that fail more often, want more
+        self.assertGreater(net.spares(64, 1e-2, 0.9999)[0], net.spares(8, 1e-2, 0.9999)[0])
+        self.assertGreater(net.spares(8, 5e-2, 0.9999)[0], net.spares(8, 1e-3, 0.9999)[0])
+        for k in (8, 64):
+            extra, got = net.spares(k, 1e-2, 0.9999)
+            self.assertGreaterEqual(got, 0.9999)
+            self.assertLess(net.working(k, extra - 1, 1e-2), 0.9999)
+
+    def test_what_it_does_not_take(self):
+        for defect, share in ((1.0, 0.9), (-0.1, 0.9), (0.1, 1.0), (0.1, 0.0)):
+            with self.assertRaisesRegex(ValueError, "chance of not working"):
+                net.spares(8, defect, share)
+        # lanes that nearly all fail: no reasonable number of spares
+        self.assertIsNone(net.spares(4, 0.9, 0.999999)[0])
+
+
+class TestFrames(unittest.TestCase):
+    def test_a_frame_s_bits(self):
+        # sixteen blocks of 64 and their parity; the check in the place of data
+        self.assertEqual(net.frame(64, 16, 32), (16 * 65, 16 * 64 - 32))
+        # without a repair the check comes after the data
+        self.assertEqual(net.frame(0, 16, 16), (16 * net.REPAIR + 16, 16 * net.REPAIR))
+        with self.assertRaisesRegex(ValueError, "no room for data"):
+            net.frame(8, 2, 16)
+
+    def test_the_chance_a_frame_is_wrong(self):
+        # a block wrong has two wrong bits: the error rate after repair times half its bits
+        rep = dict(ber=2e-9, ber_raw=1e-5)
+        p_block = 2e-9 * 65 / 2.0
+        self.assertAlmostEqual(net.sent_again(rep, 64, 16), 1 - (1 - p_block) ** 16, delta=1e-12)
+        # without a repair any wrong bit
+        self.assertAlmostEqual(net.sent_again(rep, 0, 16), 1 - (1 - 1e-5) ** (16 * net.REPAIR), delta=1e-9)
+        # small rates do not vanish, and a hopeless line is one
+        self.assertAlmostEqual(net.sent_again(dict(ber=1e-200, ber_raw=1e-100), 64, 16) / (16 * 65 / 2.0 * 1e-200), 1.0)
+        self.assertEqual(net.sent_again(dict(ber=0.5, ber_raw=0.5), 64, 16), 1.0)
+
+
+class TestALane(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.spec = LinkSpec(**SG)
+        cls.full = net.lane(cls.spec, 4e9)
+        cls.low = net.lane(cls.spec, 4e9, 0.025)
+
+    def test_a_line_with_margin_to_spare_sends_nothing_again(self):
+        x = self.full
+        self.assertTrue(x["ok"])
+        self.assertLess(x["p_frame"], 1e-30)
+        # the fewest check bits: nothing to catch
+        self.assertEqual(x["crc"], net.CRCS[0])
+        line, data = net.frame(net.REPAIR, net.FRAME, x["crc"])
+        self.assertAlmostEqual(x["share"], data / line)
+        self.assertAlmostEqual(x["data_rate"], 4e9 * data / line)
+
+    def test_at_less_swing_frames_fail_and_are_sent_again(self):
+        x = self.low
+        self.assertAlmostEqual(x["swing"], 0.025)
+        self.assertGreater(x["ber_raw"], 1e-9)
+        self.assertGreater(x["p_frame"], 1e-9)
+        # what is delivered wrong is what the check does not see: more check bits for it
+        self.assertGreater(x["crc"], self.full["crc"])
+        line, data = net.frame(net.REPAIR, net.FRAME, x["crc"])
+        self.assertAlmostEqual(x["delivered"], x["p_frame"] * 2.0 ** -x["crc"] * 2.0 / data)
+        self.assertEqual(x["ok"], x["delivered"] <= self.spec.ber)
+        # the failed frame and the window's others go twice
+        again = (1 - x["p_frame"]) / (1 + (net.WINDOW - 1) * x["p_frame"])
+        self.assertAlmostEqual(x["share"], again * data / line)
+        self.assertLess(x["data_rate"], self.full["data_rate"] * 1.0001)
+
+    def test_the_other_ways(self):
+        strict = net.lane(self.spec, 4e9, repair=0, resend=False)
+        self.assertEqual((strict["share"], strict["crc"], strict["p_frame"]), (1.0, 0, 0.0))
+        self.assertEqual(strict["delivered"], strict["ber_raw"])
+        fixed = net.lane(self.spec, 4e9, resend=False)
+        self.assertAlmostEqual(fixed["share"], 64 / 65.0)
+        self.assertEqual(fixed["delivered"], fixed["ber_repaired"])
+        # at a swing where the line alone is not good enough, the repair may be, and sending again is
+        low = dict((k, net.lane(self.spec, 4e9, 0.04, **kw)) for k, kw in (
+            ("strict", dict(repair=0, resend=False)), ("fixed", dict(resend=False)), ("resend", {})))
+        self.assertFalse(low["strict"]["ok"])
+        self.assertTrue(low["resend"]["ok"])
+        # (the repair is never taken for worse than none; where the noise is the same for a block's bits it is no better)
+        self.assertLessEqual(low["fixed"]["delivered"], low["strict"]["delivered"] * 1.000001)
+        self.assertLess(low["resend"]["delivered"], 1e-6 * low["fixed"]["delivered"])
+
+    def test_the_energy_for_a_bit_delivered(self):
+        x = net.lane(self.spec, 4e9, lane_energy=2.4e-12)
+        rep = engine.design_link(LinkSpec(**{**SG, "rate": 4e9, "repair": 64})).report
+        self.assertAlmostEqual(x["energy_line"], rep["energy_line"] / x["share"])
+        self.assertAlmostEqual(x["energy"], (rep["energy_line"] + 2.4e-12) / x["share"])
+
+    def test_a_rate_the_process_does_not_make(self):
+        s = self.spec.resolved()
+        top = 1.0 / (s.ticks * PROCESS_LIMITS["sg13g2"]["min_tick"])
+        self.assertIsNone(net.lane(self.spec, 1.2 * top))
+        self.assertIsNotNone(net.lane(self.spec, 0.99 * top))
+        rates = net.rates(self.spec, 32e9)
+        self.assertAlmostEqual(rates[-1], top)
+        self.assertEqual(rates, sorted(rates))
+        self.assertAlmostEqual(rates[-1] / rates[-2], 2 ** (1.0 / net.PER_OCTAVE))
+        # from what the most lanes would each have to carry, a step under at the most
+        self.assertGreaterEqual(rates[0], 32e9 / net.MOST_LANES / 2 ** (1.0 / net.PER_OCTAVE))
+        self.assertLessEqual(rates[0], 32e9 / net.MOST_LANES * 1.0001)
+
+
+class TestAPlan(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.spec = LinkSpec(**SG)
+        cls.plan = net.plan(cls.spec, 32e9, defect=1e-3, share=0.9999)
+
+    def test_it_delivers_what_is_asked(self):
+        p = self.plan
+        c = p["chosen"]
+        self.assertGreaterEqual(c["delivered_rate"], 32e9)
+        self.assertLessEqual(c["delivered"], self.spec.ber)
+        self.assertEqual(c["lanes"], int(math.ceil(32e9 / c["data_rate"])))
+        self.assertIs(c, p[p["way"]])
+        # one lane fewer would not do at any rate tried
+        best = max(x["data_rate"] for x in p["rows"] if x["ok"])
+        self.assertGreater(32e9 / best, c["lanes"] - 1)
+
+    def test_the_three_ways_side_by_side(self):
+        p = self.plan
+        for key in ("resend", "resend_only", "repair_only", "strict"):
+            self.assertTrue(p[key]["ok"], key)
+            self.assertGreaterEqual(p[key]["delivered_rate"], 32e9)
+        # sending again lets the line be wrong a million times as often, on half the swing
+        self.assertGreater(p["resend"]["ber_raw"], 1e6 * p["strict"]["ber_raw"])
+        self.assertLess(p["resend"]["swing"], 0.65 * p["strict"]["swing"])
+        self.assertLess(p["resend"]["power_line"], 0.5 * p["strict"]["power_line"])
+        # on this line the lanes' circuits are nearly all of it
+        self.assertEqual(p["lane_energy"], net.LANE_ENERGY["sg13g2"])
+        self.assertGreater(p["resend"]["power"], 100 * p["resend"]["power_line"])
+        self.assertIn(p["way"], ("resend", "resend_only"))
+        # the frames without the repair have no parity bits
+        self.assertGreater(net.frame(0, 16, 32)[1] / net.frame(0, 16, 32)[0],
+                           net.frame(64, 16, 32)[1] / net.frame(64, 16, 32)[0])
+        # no more frames go again than may
+        for key in ("resend", "resend_only"):
+            self.assertLessEqual(p[key]["p_frame"], net.AGAIN)
+            self.assertGreater(p[key]["p_frame"], 1e-4)
+
+    def test_lanes_to_spare(self):
+        c = self.plan["chosen"]
+        self.assertEqual((c["spares"], c["total"]), net.spares(c["lanes"], 1e-3, 0.9999)[:1] + (c["lanes"] + 1,))
+        self.assertGreaterEqual(c["working"], 0.9999)
+        none = net.plan(self.spec, 4e9)
+        self.assertEqual((none["chosen"]["spares"], none["chosen"]["working"]), (0, 1.0))
+
+    def test_what_it_says(self):
+        text = net.format_plan(self.plan)
+        self.assertIn("32 Gb/s of data, no more than one bit in 1e+15 delivered wrong", text)
+        self.assertIn("taken             with the repair and frames sent again: 7 lanes at 5.208 Gb/s", text)
+        self.assertIn("lanes to spare    1, 8 lanes in all: with one lane in 1e+03 not working after assembly", text)
+        self.assertIn("a line right by itself 7 lanes at 5.208 Gb/s", text)
+        self.assertIn("the repair alone       7 lanes", text)
+        self.assertIn("resend, no repair      7 lanes", text)
+        self.assertIn("one frame in 100 at the most", text)
+        self.assertIn("not in this       the frames, the check and the sending again as blocks of the model", text)
+
+    def test_of_the_ways_the_fewest_lanes_and_then_the_least_power(self):
+        p = self.plan
+        have = [p[k] for k in ("resend", "resend_only", "repair_only", "strict") if p[k]]
+        self.assertEqual((p["chosen"]["lanes"], p["chosen"]["power"]), min((x["lanes"], x["power"]) for x in have))
+
+    def test_what_it_does_not_take(self):
+        with self.assertRaisesRegex(ValueError, "more than 0"):
+            net.plan(self.spec, 0.0)
+        with self.assertRaisesRegex(ValueError, "whole number of words"):
+            net.plan(self.spec, 4e9, repair=60)
+
+    def test_a_requirement_nothing_meets(self):
+        p = net.plan(self.spec, 4e12)
+        self.assertIsNone(p["chosen"])
+        self.assertIn("no rate on this channel delivers it", net.format_plan(p))
+
+
+class TestTheCommand(unittest.TestCase):
+    def test_it_prints_the_plan_and_a_lane_s_command(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["net", "--throughput", "8G", "--process", "sg13g2", "--length", "2m", "--lane-defect", "1e-3"])
+        text = out.getvalue()
+        self.assertEqual(rc, 0, text)
+        self.assertIn("8 Gb/s of data", text)
+        self.assertIn("lanes to spare", text)
+        self.assertRegex(text, r"A lane of it: pgrin gen --rate \S+ --swing \S+ --repair 64 --process sg13g2 "
+                               r"--channel interposer --length 2m")
+
+    def test_a_requirement_nothing_meets_is_an_error(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["net", "--throughput", "4000G", "--process", "sg13g2", "--length", "2m"])
+        self.assertEqual(rc, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
