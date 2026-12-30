@@ -53,9 +53,23 @@ class TestAFrame(unittest.TestCase):
         for lo, n in f.values():
             used += list(range(lo, lo + n))
         self.assertEqual(len(used), len(set(used)))
-        self.assertEqual(sorted(used), list(range(lay["header"] - 1)))      # one bit is not used
+        self.assertEqual(sorted(used), list(range(lay["header"])))
         self.assertEqual(f["seq"], (0, 4))
         self.assertEqual(f["st"][1], 2)
+        # the swing's code has three bits at the least, and as many as its steps want
+        self.assertEqual(f["pw"][1], 3)
+        more = frames.layout(64, 16, 32, 4, power=15)
+        self.assertEqual((more["pw"], more["header"], frames.fields(more)["pw"][1]), (4, 17, 4))
+        self.assertEqual(frames.layout(64, 16, 32, 4, power=7)["header"], 16)
+
+    def test_the_swing_at_a_code(self):
+        self.assertEqual(frames.swing_at(15, 15), 1.0)
+        self.assertAlmostEqual(frames.swing_at(0, 15), frames.LOWEST)
+        # every step the same ratio
+        r = [frames.swing_at(c + 1, 15) / frames.swing_at(c, 15) for c in range(15)]
+        self.assertAlmostEqual(max(r), min(r))
+        self.assertAlmostEqual(r[0], frames.LOWEST ** (-1 / 15.0))
+        self.assertEqual(frames.swing_at(3, 0), 1.0)
 
     def test_what_is_not_a_frame(self):
         with self.assertRaisesRegex(ValueError, "16, 24, 32 or 64"):
@@ -163,6 +177,12 @@ class TestTheSpecification(unittest.TestCase):
             LinkSpec(**{**BASE, "crc": 20}).resolved()
         with self.assertRaisesRegex(ValueError, "under a half"):
             LinkSpec(**{**BASE, "again": 0.6}).resolved()
+        with self.assertRaisesRegex(ValueError, "0 \\(it does not\\) to 31"):
+            LinkSpec(**{**BASE, "power": 32}).resolved()
+        with self.assertRaisesRegex(ValueError, "it wants frames"):
+            LinkSpec(**{**BASE, "frame": 0, "spares": 0, "power": 15}).resolved()
+        with self.assertRaisesRegex(ValueError, "swings of their own"):
+            LinkSpec(**{**BASE, "power": 15, "mm_swing": 0.02}).resolved()
 
     def test_a_window_too_short_for_the_line(self):
         with self.assertRaisesRegex(ValueError, "window must be at least"):
@@ -210,6 +230,30 @@ class TestGenerated(unittest.TestCase):
         text = frames_text(self.design)
         self.assertIn("frames of 4 repair blocks: 208 bits of payload, a header of 16 and a check of 32", text)
         self.assertIn("each of the 2 lanes that carry data, with 1 more to spare", text)
+
+    def test_a_swing_the_connection_turns_down(self):
+        d = engine.design_link(LinkSpec(**{**BASE, "power": 15}))
+        out = emit_blocks(d)
+        # the driver's swing by a code, through the transmitter
+        self.assertIn("module f_drv (d, pw0, pw1, pw2, pw3, pad);", out["f_drv.vams"])
+        self.assertIn("swing * exp(-kstep * (15.0 - code))", out["f_drv.vams"])
+        k = float(re.search(r"kstep = ([0-9.e-]+);", out["f_drv.vams"]).group(1))
+        self.assertAlmostEqual(math.exp(-15 * k), frames.LOWEST, places=6)
+        self.assertIn("module f_tx (clk, tdata, tnext, pw, pad);", out["f_tx.vams"])
+        self.assertIn(".pw0(pw[0]), .pw1(pw[1]), .pw2(pw[2]), .pw3(pw[3]),", out["f_tx.vams"])
+        # the connection counts the rows it could not take: one in a hundred may be
+        conn = out["f_conn.v"]
+        for text in ("parameter integer PWIN = 1024;", "parameter integer PHI = 10;", "parameter integer PLO = 2;",
+                     "output [3:0] swing, ask;", "reg [3:0] swing_r = 15, ask_r = 15;"):
+            self.assertIn(text, conn)
+        # the lanes' own testbench has no connection: its drivers stay at the swing as designed
+        self.assertIn("wire [3:0] pwtop = 15;", out["f_tb.vams"])
+        self.assertIn(".pw(pwtop),", out["f_tb.vams"])
+        self.assertIn(".pw(sw_a),", out["f_conn_tb.vams"])
+        # without it the driver is as it was, and the code stays nothing
+        self.assertIn("module f_drv (d, pad);", self.out["f_drv.vams"])
+        self.assertNotIn("PWIN", self.out["f_conn.v"])
+        self.assertIn("reg [2:0] swing_r = 0, ask_r = 0;", self.out["f_conn.v"])
 
     def test_how_they_are_run(self):
         h = emit_harness(self.design, sorted(self.out), self.out)
@@ -275,9 +319,11 @@ class TestTwoEndsInLogic(unittest.TestCase):
         text = r.stdout + r.stderr
         ends = {}
         for m in re.finditer(r"PGRIN net from=(\w) rows=(\d+) wrong_bits=(\d+) sent=(\d+) taken=(\d+) again=(\d+) "
-                             r"lost=(\d+) up=(\d+) map=(\d+)", text):
+                             r"lost=(\d+) up=(\d+) map=(\d+) swing=(\d+)", text):
             ends[m.group(1)] = dict(zip(("rows", "wrong", "sent", "taken", "again", "lost", "up"),
-                                        (int(x) for x in m.groups()[1:8])), map=m.group(9))
+                                        (int(x) for x in m.groups()[1:8])), map=m.group(9), swing=int(m.group(10)),
+                                    codes=[int(c) for c in re.findall(r"PGRIN net swing end=%s code=(\d+)"
+                                                                      % m.group(1), text)])
         lanes = {}
         for m in re.finditer(r"PGRIN net from=(\w) lane=(\d+) frames=(\d+) bad=(\d+) blocks=(\d+) repairs=(\d+)", text):
             lanes[(m.group(1), int(m.group(2)))] = dict(zip(("frames", "bad", "blocks", "repairs"),
@@ -357,6 +403,32 @@ class TestTwoEndsInLogic(unittest.TestCase):
         ok, ends, lanes, text = self.run_it(dict(ROWS=400, ERR=4294967, SLOW_B=40, LATE_B=130))
         self.assertTrue(ok, text)
         self.assertEqual(ends["a"]["wrong"] + ends["b"]["wrong"], 0)
+
+    def test_the_swing_comes_down_until_rows_are_sent_again(self):
+        # the stand-in line has twice the wrong bits for each code the swing is down; an end counts
+        # the rows it could not take over 64 and asks one code less while there are none
+        ok, ends, lanes, text = self.run_it(dict(ROWS=1500, ERR=42950, PWIN=64, PHI=1, PLO=1), power=15)
+        self.assertTrue(ok, text)
+        for e in "ab":
+            x = ends[e]
+            self.assertEqual(x["wrong"], 0)
+            # down a code at a time from the swing as designed
+            self.assertEqual(x["codes"][:6], [14, 13, 12, 11, 10, 9])
+            # and held where rows begin to be lost: one bit in a few hundred to a few thousand wrong
+            self.assertGreaterEqual(min(x["codes"]), 3)
+            self.assertLessEqual(x["swing"], 10)
+            self.assertGreater(x["lost"], 0)
+            # it goes up again by two when it has gone too far
+            steps = [b - a for a, b in zip(x["codes"], x["codes"][1:])]
+            self.assertIn(2, steps)
+            self.assertTrue(set(steps) <= {-1, 2}, steps)
+
+    def test_lines_that_are_right_take_the_swing_all_the_way_down(self):
+        ok, ends, lanes, text = self.run_it(dict(ROWS=700, PWIN=32, PHI=1, PLO=1), power=15)
+        self.assertTrue(ok, text)
+        for e in "ab":
+            self.assertEqual(ends[e]["codes"], list(range(14, -1, -1)))
+            self.assertEqual((ends[e]["swing"], ends[e]["wrong"], ends[e]["lost"]), (0, 0, 0))
 
     def test_other_frames_and_serializers(self):
         for changes in (dict(ser="tree", des="tree", lanes=2, spares=0),

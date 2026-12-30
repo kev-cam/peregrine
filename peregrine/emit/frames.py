@@ -26,7 +26,9 @@ def frame_blocks(design, out):
     """Add the frames' blocks and their testbench to `out` ({file: text})."""
     s = design.spec
     n = s.name
-    lay = frames.layout(s.repair, s.frame, s.crc, s.window)
+    lay = frames.layout(s.repair, s.frame, s.crc, s.window, s.power)
+    pwin = 1024
+    phi = max(1, int(round(s.again * pwin)))
     f = frames.fields(lay)
     nl, nd = s.lanes, s.lanes - s.spares
     w = s.word
@@ -52,7 +54,45 @@ def frame_blocks(design, out):
                   "// taken, and the next is put there then."),
              seq_lo=f["seq"][0], ack_lo=f["ack"][0], ack_hi=f["ack"][0] + S - 1, nak=f["nak"][0],
              lok=f["lok"][0], act=f["act"][0], st_lo=f["st"][0], st_hi=f["st"][0] + 1,
-             req_lo=f["req"][0], req_hi=f["req"][0] + 1)
+             pw_lo=f["pw"][0], pw_hi=f["pw"][0] + lay["pw"] - 1, pwm1=lay["pw"] - 1, pwb=lay["pw"], top=s.power,
+             pwin=pwin, phi=phi, plo=max(1, phi // 4),
+             low="%.3g" % (100.0 * frames.swing_at(0, s.power)),
+             step="%.2g" % (100.0 * (1.0 - frames.swing_at(s.power - 1, s.power))) if s.power else "0")
+    v["pwnote"] = ("""//
+// The swing.  This end asks a swing of the other end's drivers, as a code in
+// its frames' headers (ask): %(top)d is the swing as designed, each code down
+// %(step)s%% less, 0 is %(low)s%% of it.  It counts the rows it could not take over
+// PWIN rows: more than PHI, and it asks PUP codes more; fewer than PLO, one
+// code less.  The first PDEAD rows after are not counted: the swing and the
+// expected waveforms' gain are on their way.  If it loses a lane's frames
+// altogether it asks PUP codes more at once.  What the other end asks comes
+// out on swing, for this end's drivers.""" % v) if s.power else """//
+// swing and ask are a code for the drivers' swing, which this connection does
+// not turn down: both stay 0."""
+    v["pwparams"] = ("""  parameter integer PWIN = %(pwin)d;
+  parameter integer PHI = %(phi)d;
+  parameter integer PLO = %(plo)d;
+  parameter integer PUP = 2;
+  parameter integer PDEAD = 4;
+""" % v) if s.power else ""
+    v["pwkick"] = """    if (kick != kicked) begin
+      // a lane's frames were lost: more swing asked for at once
+      kicked = kick;
+      ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
+      prow = -PDEAD;
+      plost = 0;
+    end
+""" % v if s.power else ""
+    v["pwcount"] = """        // the swing asked of the other end
+        if (prow >= 0 && !ok && miss && !nak) plost = plost + 1;
+        prow = prow + 1;
+        if (prow >= PWIN) begin
+          if (plost > PHI) ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
+          else if (plost < PLO && ask_r > 0) ask_r = ask_r - 1;
+          prow = -PDEAD;
+          plost = 0;
+        end
+""" % v if s.power else ""
 
     out[n + "_ftx.v"] = _header(design, (n + "_ftx", "a lane's frames, for its serializer"), "Digital") + """`timescale 1fs/1fs
 
@@ -250,14 +290,14 @@ endmodule
 // st 2 (up).  If a lane of the map stops working, or the other end goes back
 // to training, this end does too, and the lanes are chosen again.  The rows'
 // numbers and the rows kept go on through that: nothing is lost by it.
-module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, treq, tpay, thdr, rpay, rhdr, rgood, rsync, rdone,
-                   up, map, again, lost);
+%(pwnote)s
+module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, tpay, thdr, rpay, rhdr, rgood, rsync, rdone,
+                   up, map, again, lost, swing, ask);
   input soon, clk;
   input [%(rpm1)d:0] sdata;
   output stake;
   output [%(rpm1)d:0] ddata;
   output dvalid;
-  input [%(rqm1)d:0] treq;                    // each lane's word for the other end's driver
   output [%(npm1)d:0] tpay;
   output [%(nhm1)d:0] thdr;
   input [%(npm1)d:0] rpay;
@@ -266,10 +306,11 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, treq, tpay, thdr, rpa
   output up;
   output [%(nlm1)d:0] map;
   output again, lost;                         // change when rows are sent again, and when a row is not taken
+  output [%(pwm1)d:0] swing, ask;
   parameter integer HOLD = %(hold)d;
   parameter integer SETTLE = %(settle)d;
   parameter integer TMO = %(tmo)d;
-  // sending
+%(pwparams)s  // sending
   reg [1:0] st = 2'd0;
   reg [%(nlm1)d:0] map_r = 0, act_r = 0, cand = 0, last = 0;
   reg [%(sm1)d:0] base = 0, nxt = 0, snd = 0, sq = 0, tick = 0;
@@ -278,7 +319,7 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, treq, tpay, thdr, rpa
   reg [%(npm1)d:0] tpay_r = 0;
   reg [%(nhm1)d:0] thdr_r = 0;
   reg [%(hm1)d:0] hv, hw;
-  reg stake_r = 1'b0, again_r = 1'b0;
+  reg stake_r = 1'b0, again_r = 1'b0, kick = 1'b0, kicked = 1'b0;
   integer hold = 0, stable = 0, wslot = 0, rslot, out, gap, nup, slot, i, k;
   // receiving
   reg [%(sm1)d:0] e = 0, pack = 0;
@@ -286,7 +327,8 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, treq, tpay, thdr, rpa
   reg [%(nlm1)d:0] plok = 0, pact = 0, pin = 0, got = 0, seen = 0, tog;
   reg [%(rpm1)d:0] ddata_r = 0;
   reg nak = 1'b0, pnak = 1'b0, pany = 1'b0, dvalid_r = 1'b0, lost_r = 1'b0, ok, miss, first;
-  integer timer = 0, ahead, rslt, ri, rk;
+  integer timer = 0, ahead, rslt, ri, rk, prow = 0, plost = 0;
+  reg [%(pwm1)d:0] swing_r = %(top)d, ask_r = %(top)d;
   assign stake = stake_r;
   assign again = again_r;
   assign tpay = tpay_r;
@@ -296,6 +338,8 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, treq, tpay, thdr, rpa
   assign lost = lost_r;
   assign up = (st == 2'd2);
   assign map = map_r;
+  assign swing = swing_r;
+  assign ask = ask_r;
 
   always @(posedge soon) begin
     tick = tick + 1;
@@ -317,6 +361,7 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, treq, tpay, thdr, rpa
         st = 2'd1;
       end
     end else if ((rsync & plok & map_r) != map_r || (st == 2'd2 && pany && pst == 2'd0)) begin
+      if (st == 2'd2 && (rsync & map_r) != map_r) kick = ~kick;     // a lane this end lost: it may want more swing
       st = 2'd0;
       stable = 0;
     end else if (st == 2'd1 && (pin & map_r) == map_r) begin
@@ -388,15 +433,14 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, treq, tpay, thdr, rpa
       hv[%(lok)d] = rsync[k];
       hv[%(act)d] = (st != 2'd0) && act_r[k];
       hv[%(st_hi)d:%(st_lo)d] = st;
-      hv[%(req_lo)d] = treq[2 * k];
-      hv[%(req_hi)d] = treq[2 * k + 1];
+      hv[%(pw_hi)d:%(pw_lo)d] = ask_r;
       for (i = 0; i < %(h)d; i = i + 1) thdr_r[k * %(h)d + i] = hv[i];
     end
   end
 
   always @(posedge clk) begin
     dvalid_r <= 1'b0;
-    tog = rdone ^ seen;
+%(pwkick)s    tog = rdone ^ seen;
     seen = rdone;
     got = got | tog;
     timer = timer + 1;
@@ -414,6 +458,7 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, treq, tpay, thdr, rpa
             pack = hw[%(ack_hi)d:%(ack_lo)d];
             pnak = hw[%(nak)d];
             pst = hw[%(st_hi)d:%(st_lo)d];
+            swing_r <= (hw[%(pw_hi)d:%(pw_lo)d] > %(top)d) ? %(top)d : hw[%(pw_hi)d:%(pw_lo)d];
             pany = 1'b1;
             first = 1'b0;
           end
@@ -441,7 +486,7 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, treq, tpay, thdr, rpa
             end
           end
         end
-        if (ok) begin
+%(pwcount)s        if (ok) begin
           rslt = 0;
           for (rk = 0; rk < %(nl)d; rk = rk + 1) if (act_r[rk]) begin
             for (ri = 0; ri < %(p)d; ri = ri + 1) ddata_r[rslt * %(p)d + ri] <= rpay[rk * %(p)d + ri];
@@ -487,12 +532,13 @@ def _line(design, v):
 
 // A line and what reads it, for the frames' testbenches: not part of the IP.
 // Each bit of d is given on as the matchers' decision (c), wrong so many
-// times in 2^32 (err), with low saying its margin is under the least kept
+// times in 2^32 (err, at the swing as designed), with low saying its margin is under the least kept
 // (the repair's keeper, %(n)s_wm, stood in for: take keeps it).  A wrong bit
 // has no margin if the matchers know it for unsure (mark of 256 times), and
 // otherwise one like any other bit's.
-module %(n)s_net_line (ck, d, dead, err, mark, take, c, low, smp);
+module %(n)s_net_line (ck, d, dead, err, code, mark, take, c, low, smp);
   input ck, d, dead;
+  input [%(pwm1)d:0] code;                    // the driver's swing: each code under %(top)d doubles the wrong bits
   input [31:0] err;
   input [8:0] mark;
   input [%(cnm1)d:0] take;
@@ -500,7 +546,8 @@ module %(n)s_net_line (ck, d, dead, err, mark, take, c, low, smp);
   output smp;
   parameter integer SEED = 1;
   parameter integer LATE = 0;                 // fs the line takes
-  reg [31:0] r = SEED, q;
+  reg [31:0] r = SEED, q, ee;
+  integer j;
   reg [15:0] m = 0, h = 16'hffff;
   reg [%(cnm1)d:0] c_r = 0, low_r = 0;
   reg smp_r = 1'b0, x;
@@ -511,7 +558,9 @@ module %(n)s_net_line (ck, d, dead, err, mark, take, c, low, smp);
     #(LATE + %(half)d) ;
     // two numbers of 32 bits, new for each bit of the line
     r = r ^ (r << 13); r = r ^ (r >> 17); r = r ^ (r << 5);
-    x = (r < err);
+    ee = err;
+    for (j = code; j < %(top)d; j = j + 1) ee = ee[31] ? 32'hffffffff : ee << 1;
+    x = (r < ee);
     q = r;
     r = r ^ (r << 13); r = r ^ (r >> 17); r = r ^ (r << 5);
     m = r[15:0] | 16'h0001;
@@ -540,7 +589,7 @@ def _model_lane(design, v, k, P, H, decl, inst):
              nseed=(0x2C0FFEE1 + 0x01234567 * k) % 0x7FFFFFFF or 1, tosses=_NOISE_BITS, htoss=_NOISE_BITS // 2,
              fs=_fs(b["module"]["late"][k] * design.ui), half=half, ui=ui,
              tck=".tclk(tclk_a%d)" % k if tree else ".clk(clk_t%d)" % k,
-             wck=" .tclk(tclk_a%d)," % k if tree else "",
+             wck=" .tclk(tclk_a%d)," % k if tree else "", pwcon=" .pw(sw_a)," if s.power else "",
              clock=("forever begin clk_t%d = ~clk_t%d; #(%d) ; end" % (k, k, ui) if tree else
                     "forever begin clk_t%d = 1'b1; #(%d) clk_t%d = 1'b0; #(%d - %d) ; end" % (k, half, k, ui, half)),
              pins=", ".join(".n%d(nz%d[%d])" % (i, k, i) for i in range(nzb)))
@@ -553,7 +602,7 @@ def _model_lane(design, v, k, P, H, decl, inst):
     inst.append("""  // lane %(k)d, from end a to end b: through the model
   %(n)s_ftx #(.SEED(%(seed)d)) u_ftx_a%(k)d (%(tck)s, .tnext(tn_a%(k)d), .tdata(td_a%(k)d),
       .pay(tpay_a[%(phi)d:%(plo)d]), .hdr(thdr_a[%(hhi)d:%(hlo)d]), .soon(soon_a[%(k)d]));
-  %(n)s_tx u_tx%(k)d (.clk(clk_t%(k)d), .tdata(td_a%(k)d), .tnext(tn_a%(k)d),%(wck)s .pad(pad_t%(k)d));
+  %(n)s_tx u_tx%(k)d (.clk(clk_t%(k)d), .tdata(td_a%(k)d), .tnext(tn_a%(k)d),%(wck)s%(pwcon)s .pad(pad_t%(k)d));
   %(n)s_nz u_nz%(k)d (.a(pad_r%(k)d), .b(pad_n%(k)d), %(pins)s);
   %(n)s_frx u_frx_b%(k)d (.bclk(bclk[%(k)d]), .fdata(fdata[%(fhi)d:%(flo)d]), .fvalid(fvalid[%(k)d]),
       .flock(flock[%(k)d]), .pay(rpay_b[%(phi)d:%(plo)d]), .hdr(rhdr_b[%(hhi)d:%(hlo)d]),
@@ -680,7 +729,7 @@ def _testbench(design, lay, v, model=False):
       .pay(tpay_%(e)s[%(phi)d:%(plo)d]), .hdr(thdr_%(e)s[%(hhi)d:%(hlo)d]), .soon(soon_%(e)s[%(k)d]));
   %(n)s_ser u_ser_%(e)s%(k)d (%(sck)s .tdata(td_%(e)s%(k)d), .tnext(tn_%(e)s%(k)d), .d(d_%(e)s%(k)d));
   %(n)s_net_line #(.SEED(%(nseed)d), .LATE(%(late)d)) u_line_%(e)s%(k)d (.ck(clk_%(e)s), .d(d_%(e)s%(k)d),
-      .dead(dead_%(e)s[%(k)d]), .err(err), .mark(mark), .take(take_%(o)s%(k)d), .c(c_%(o)s%(k)d), .low(low_%(o)s%(k)d), .smp(smp_%(o)s%(k)d));
+      .dead(dead_%(e)s[%(k)d]), .err(err), .code(sw_%(e)s), .mark(mark), .take(take_%(o)s%(k)d), .c(c_%(o)s%(k)d), .low(low_%(o)s%(k)d), .smp(smp_%(o)s%(k)d));
   %(n)s_fix u_fix_%(o)s%(k)d (.smp(smp_%(o)s%(k)d), .c(c_%(o)s%(k)d), .low(low_%(o)s%(k)d), .take(take_%(o)s%(k)d),
       .fdata(fd_%(o)s%(k)d), .fvalid(fv_%(o)s%(k)d), .fixed(fx_%(o)s%(k)d), .flock(fl_%(o)s%(k)d));
   %(n)s_frx u_frx_%(o)s%(k)d (.bclk(smp_%(o)s%(k)d), .fdata(fd_%(o)s%(k)d), .fvalid(fv_%(o)s%(k)d),
@@ -698,6 +747,9 @@ def _testbench(design, lay, v, model=False):
     for end, far, sd in (("a", "b", 0x5EED5EE), ("b", "a", 0x0BADCAFE & 0x7FFFFFFF)):
         slow = "" if end == "a" else " + `PGRIN_SLOW_B"
         e = dict(v, e=end, o=far, sd=sd, ui=ui, slow=slow,
+                 pwset=" #(.PWIN(`PGRIN_PWIN), .PHI(`PGRIN_PHI), .PLO(`PGRIN_PLO))" if s.power else "",
+                 pwsay=('  always @(sw_%s) if ($time > 0) $display("PGRIN net swing end=%s code=%%0d rows=%%0d", '
+                        'sw_%s, nrow_%s);\n' % (end, end, end, end)) if s.power else "",
                  half=("(%d%s)" % (ui, slow)) if tree else ("(%d%s) / 2" % (ui, slow)),
                  off="0" if end == "a" else "%d + `PGRIN_LATE_B * %d" % ((5 * ui) // 16, ui))
         ends.append("""  // end %(e)s: its clocks, its data and the check of what end %(o)s delivers of it
@@ -709,10 +761,10 @@ def _testbench(design, lay, v, model=False):
     #(%(off)s + 1) ;
     forever begin bck_%(e)s = 1'b1; #(%(ui)d / 2) bck_%(e)s = 1'b0; #(%(ui)d - %(ui)d / 2%(slow)s) ; end
   end
-  %(n)s_conn u_conn_%(e)s (.soon(soon_%(e)s[0]), .clk(bck_%(e)s), .sdata(sd_%(e)s), .stake(sk_%(e)s), .ddata(dd_%(e)s),
-      .dvalid(dv_%(e)s), .treq(treq), .tpay(tpay_%(e)s), .thdr(thdr_%(e)s), .rpay(rpay_%(e)s), .rhdr(rhdr_%(e)s),
+  %(n)s_conn%(pwset)s u_conn_%(e)s (.soon(soon_%(e)s[0]), .clk(bck_%(e)s), .sdata(sd_%(e)s), .stake(sk_%(e)s), .ddata(dd_%(e)s),
+      .dvalid(dv_%(e)s), .tpay(tpay_%(e)s), .thdr(thdr_%(e)s), .rpay(rpay_%(e)s), .rhdr(rhdr_%(e)s),
       .rgood(rgood_%(e)s), .rsync(rsync_%(e)s), .rdone(rdone_%(e)s), .up(up_%(e)s), .map(map_%(e)s),
-      .again(ag_%(e)s), .lost(lo_%(e)s));
+      .again(ag_%(e)s), .lost(lo_%(e)s), .swing(sw_%(e)s), .ask(ask_%(e)s));
   task src_%(e)s;
     begin
       for (i_%(e)s = 0; i_%(e)s < %(rp)d; i_%(e)s = i_%(e)s + 1) begin
@@ -727,7 +779,7 @@ def _testbench(design, lay, v, model=False):
   always @(ag_%(e)s) if (counting) nagain_%(e)s = nagain_%(e)s + 1;
   always @(lo_%(e)s) if (counting) nlost_%(e)s = nlost_%(e)s + 1;
   always @(posedge up_%(e)s) nup_%(e)s = nup_%(e)s + 1;
-  // what end %(o)s delivers must be end %(e)s's data, row for row
+%(pwsay)s  // what end %(o)s delivers must be end %(e)s's data, row for row
   always @(posedge bck_%(o)s) if (dv_%(o)s === 1'b1) begin
     for (j_%(e)s = 0; j_%(e)s < %(rp)d; j_%(e)s = j_%(e)s + 1) begin
       if (dd_%(o)s[j_%(e)s] !== (cl_%(e)s[30] ^ cl_%(e)s[27])) nwrong_%(e)s = nwrong_%(e)s + 1;
@@ -740,13 +792,13 @@ def _testbench(design, lay, v, model=False):
                     "  wire [%(nlm1)d:0] soon_%(e)s, rgood_%(e)s, rsync_%(e)s, rdone_%(e)s, map_%(e)s;\n"
                     "  wire [%(npm1)d:0] tpay_%(e)s, rpay_%(e)s;\n  wire [%(nhm1)d:0] thdr_%(e)s, rhdr_%(e)s;\n"
                     "  reg [%(rpm1)d:0] sd_%(e)s = 0;\n  wire [%(rpm1)d:0] dd_%(e)s;\n"
-                    "  wire sk_%(e)s, dv_%(e)s, up_%(e)s, ag_%(e)s, lo_%(e)s;\n"
+                    "  wire sk_%(e)s, dv_%(e)s, up_%(e)s, ag_%(e)s, lo_%(e)s;\n  wire [%(pwm1)d:0] sw_%(e)s, ask_%(e)s;\n"
                     "  reg [30:0] sl_%(e)s = 31'h%(sd)08x, cl_%(e)s = 31'h%(sd)08x;\n"
                     "  reg [%(nlm1)d:0] dead_%(e)s = 0;\n"
                     "  integer i_%(e)s, j_%(e)s, nrow_%(e)s = 0, ncnt_%(e)s = 0, nwrong_%(e)s = 0, nsent_%(e)s = 0, "
                     "nagain_%(e)s = 0, nlost_%(e)s = 0, nup_%(e)s = 0;" % e)
-        tally.append("""    $display("PGRIN net from=%(e)s rows=%%0d wrong_bits=%%0d sent=%%0d taken=%%0d again=%%0d lost=%%0d up=%%0d map=%%b",
-             nrow_%(e)s, nwrong_%(e)s, nsent_%(e)s, ncnt_%(e)s, nagain_%(e)s, nlost_%(o)s, nup_%(e)s, map_%(e)s);"""
+        tally.append("""    $display("PGRIN net from=%(e)s rows=%%0d wrong_bits=%%0d sent=%%0d taken=%%0d again=%%0d lost=%%0d up=%%0d map=%%b swing=%%0d",
+             nrow_%(e)s, nwrong_%(e)s, nsent_%(e)s, ncnt_%(e)s, nagain_%(e)s, nlost_%(o)s, nup_%(e)s, map_%(e)s, sw_%(e)s);"""
                      % e)
         for k in range(nl):
             tally.append('    $display("PGRIN net from=%(e)s lane=%(k)d frames=%%0d bad=%%0d blocks=%%0d repairs=%%0d", '
@@ -754,7 +806,21 @@ def _testbench(design, lay, v, model=False):
     mdecl, minst, mhelp, mdefs = _model_top(design, v) if model else ("", "", "", "")
     t = dict(v, decl="\n".join(([mdecl] if model else []) + decl), inst="\n".join(([minst] if model else []) + inst),
              ends="\n".join(ends), tally="\n".join(tally), ui=ui, mhelp=mhelp, mdefs=mdefs,
-             top="conn_tb" if model else "net_tb", frame_fs=lay["line"] * ui,
+             tbname="conn_tb" if model else "net_tb", frame_fs=lay["line"] * ui,
+             pwhelp=("""//   PGRIN_PWIN      rows over which an end counts those it could not take, for the swing it asks
+//   PGRIN_PHI       more of them than this, and it asks more swing
+//   PGRIN_PLO       fewer than this, and it asks less
+""" if s.power else ""),
+             pwdefs=("""`ifndef PGRIN_PWIN
+ `define PGRIN_PWIN %(pwin)d
+`endif
+`ifndef PGRIN_PHI
+ `define PGRIN_PHI %(phi)d
+`endif
+`ifndef PGRIN_PLO
+ `define PGRIN_PLO %(plo)d
+`endif
+""" % v if s.power else ""),
              what=("""// Two ends of a connection (%(n)s_conn) and their %(nl)d lanes.  End a's frames go
 // to end b through the model: the lanes' transmitters, the channel, the
 // testbench's noise and the receiver with its repair.  End b's come back in
@@ -770,7 +836,7 @@ def _testbench(design, lay, v, model=False):
 // against it row for row.  The defines set the run:""") % v)
     title = ("the connection's testbench, through the model's lanes" if model else
              "the connection's testbench, in logic")
-    return _header(design, (n + "_" + t["top"], title), "Testbench") + """`timescale 1fs/1fs
+    return _header(design, (n + "_" + t["tbname"], title), "Testbench") + """`timescale 1fs/1fs
 
 %(what)s
 //   PGRIN_ROWS      rows each end must deliver for the run to end
@@ -784,7 +850,7 @@ def _testbench(design, lay, v, model=False):
 //   PGRIN_KILL_AT   after so many rows delivered
 //   PGRIN_LATE_B    bits end b starts after end a: where its frames fall against end a's
 //   PGRIN_SLOW_B    fs end b's bit is longer than end a's
-%(mhelp)s%(mdefs)s`ifndef PGRIN_ROWS
+%(pwhelp)s%(mhelp)s%(mdefs)s%(pwdefs)s`ifndef PGRIN_ROWS
  `define PGRIN_ROWS 200
 `endif
 `ifndef PGRIN_SKIP
@@ -815,9 +881,8 @@ def _testbench(design, lay, v, model=False):
  `define PGRIN_SLOW_B 0
 `endif
 
-module %(n)s_%(top)s;
+module %(n)s_%(tbname)s;
 %(decl)s
-  wire [%(rqm1)d:0] treq = 0;
   wire [31:0] err = `PGRIN_ERR;
   wire [8:0] mark = `PGRIN_MARK;
   reg counting = 1'b0;

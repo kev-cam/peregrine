@@ -8,6 +8,7 @@ import contextlib
 import io
 import math
 import os
+import re
 import sys
 import unittest
 
@@ -56,8 +57,9 @@ class TestLanesToSpare(unittest.TestCase):
 
 class TestFrames(unittest.TestCase):
     def test_a_frame_s_bits(self):
-        # sixteen blocks of 64 and their parity; the header and the check in the place of data
-        self.assertEqual(net.frame(64, 16, 32), (16 * 65, 16 * 64 - 16 - 32))
+        # sixteen blocks of 64 and their parity; the header (with the swing's code as a connection that
+        # is written out has it) and the check in the place of data
+        self.assertEqual(net.frame(64, 16, 32), (16 * 65, 16 * 64 - 17 - 32))
         # frames are made of repair blocks
         with self.assertRaisesRegex(ValueError, "no frame without a repair"):
             net.frame(0, 16, 16)
@@ -89,7 +91,7 @@ class TestALane(unittest.TestCase):
         self.assertEqual(x["crc"], net.CRCS[0])
         line, data = net.frame(net.REPAIR, net.FRAME, x["crc"])
         self.assertAlmostEqual(x["share"], data / line)
-        self.assertAlmostEqual(x["data_rate"], 4e9 * data / line)
+        self.assertAlmostEqual(x["data_rate"], 4e9 * data / line, delta=1.0)
 
     def test_at_less_swing_frames_fail_and_are_sent_again(self):
         x = self.low
@@ -277,6 +279,23 @@ class TestTheCommand(unittest.TestCase):
             spec = rec["spec"]
             self.assertEqual((spec["lanes"], spec["spares"], spec["frame"], spec["repair"]), (3, 1, 16, 64))
             self.assertAlmostEqual(spec["c_int"], 2.5e-15)
+            # it is written with a swing the connection turns down itself: the plan's is three quarters of it
+            self.assertEqual(spec["power"], net.POWER)
+            m = re.search(r"The connection: pgrin gen --rate \S+ --swing (\S+)m ", out.getvalue())
+            self.assertAlmostEqual(spec["swing"] * net.HEADROOM, float(m.group(1)) * 1e-3, delta=2e-5)
+            self.assertRegex(out.getvalue(), r"Written with \S+ mV of swing and 15 steps down from it")
+            self.assertTrue(os.path.exists(os.path.join(tmp, "vams/c_conn_tb.vams")))
+        # or at the plan's swing, with nothing to turn it down
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = main(["net", "--name", "c", "--throughput", "8G", "--process", "sg13g2", "--length", "2m",
+                           "--word", "8", "--lane-defect", "1e-3", "-o", tmp, "--fixed-swing"])
+            self.assertEqual(rc, 0, out.getvalue())
+            with open(os.path.join(tmp, "c.json")) as f:
+                spec = json.load(f)["spec"]
+            self.assertEqual(spec["power"], 0)
+            self.assertNotIn("Written with", out.getvalue())
 
     def test_a_requirement_nothing_meets_is_an_error(self):
         out = io.StringIO()

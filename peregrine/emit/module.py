@@ -766,8 +766,11 @@ def _testbench(design, own_drv):
             tx.append("  %s_ser   u_ser%d (.clk(clk_t%d), .tdata(tdata%d), .tnext(tnext%d),%s .d(d%d));\n"
                       "  %s_drv%d u_drv%d (.d(d%d), .pad(pad_t%d));" % (n, i, i, i, i, wck, i, n, i, i, i, i))
         else:
-            tx.append("  %s_tx   u_tx%d (.clk(clk_t%d), .tdata(tdata%d), .tnext(tnext%d),%s .pad(pad_t%d));"
-                      % (n, i, i, i, i, wck, i))
+            tx.append("  %s_tx   u_tx%d (.clk(clk_t%d), .tdata(tdata%d), .tnext(tnext%d),%s%s .pad(pad_t%d));"
+                      % (n, i, i, i, i, wck, " .pw(pwtop)," if s.power else "", i))
+    if s.power:
+        # this testbench has no connection to turn the swing down: the drivers stay at the swing as designed
+        decl.append("  wire [%d:0] pwtop = %d;" % (b["frame"]["pw"] - 1, s.power))
     for lane, line in enumerate(of_lane):
         order, tap, _ = prbs[line]
         decl.append("  reg [%d:0] chk%d = 0;\n  reg done%d = 1'b0;\n"

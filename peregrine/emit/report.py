@@ -99,6 +99,12 @@ def frames_text(design):
              % (_once_in(x["p_frame"]), _once_in(x["p_row"]), 1.0 / s.again, eng(x["data_rate"], "b/s"),
                 100.0 * x["data"], ber_text(x["delivered"]), s.ber,
                 "met" if x["meets_ber"] and x["p_row"] <= s.again else "NOT met"))
+    if s.power:
+        text += (".  The swing is the connection's to turn down: from %s in %d steps of %.2g%% to %s, a step when "
+                 "fewer than a quarter of the rows that may be are sent again, two back up when more are.  These "
+                 "figures are at the swing as given"
+                 % (eng(s.swing, "V"), s.power, 100.0 * (1.0 - (x["swing_low"] / s.swing) ** (1.0 / s.power)),
+                    eng(x["swing_low"], "V")))
     return text
 
 

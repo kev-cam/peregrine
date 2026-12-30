@@ -74,6 +74,7 @@ def _frames_report(s, lay, ber):
     lanes = s.lanes - s.spares
     got = frames.reckon(ber, lay, lanes, s.pairs)
     return dict(got, lanes=lanes, spares=s.spares, payload=lay["payload"], header=lay["header"], crc=lay["crc"],
+                power=s.power, swing_low=s.swing * frames.swing_at(0, s.power),
                 bits=lay["bits"], line=lay["line"], window=lay["window"], kept=lay["kept"],
                 data_rate=lanes * s.rate * got["data"], meets_ber=bool(got["delivered"] <= s.ber))
 
@@ -686,7 +687,7 @@ def design_link(spec):
         # logic after the serializer (three words at the most), the line and
         # a few bits of the receiver.
         from . import frames
-        lay = frames.layout(s.repair, s.frame, s.crc, s.window)
+        lay = frames.layout(s.repair, s.frame, s.crc, s.window, s.power)
         late = 3 * s.word + 8 + s.length * math.sqrt(s.l_per_m * s.c_per_m) / ui
         need = frames.rows_needed(lay, late)
         if s.window < need:

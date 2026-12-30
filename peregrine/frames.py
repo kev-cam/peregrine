@@ -13,9 +13,9 @@ A frame is so many repair blocks.  Its data bits, in the order they go:
                 lok   this end's receiver has found the frames on this lane
                 act   this lane carries data (it is not a spare)
                 st    0 training, 1 ready (the lanes are chosen), 2 data
-                req   a word for the other end's driver on this lane: 0 stay,
-                      1 less swing, 2 more
-                one bit more, not used
+                pw    the swing this end asks of the other end's drivers, as
+                      a code: the highest is the swing as designed, each
+                      one down a step less (swing_at)
     check       a CRC of the payload and the header
 
 and the payload and the header are scrambled (each bit XORed with those sent 39 and
@@ -47,15 +47,18 @@ POLYS = {16: 0x1021, 24: 0x5D6DCB, 32: 0x1EDC6F41, 64: 0x42F0E1EBA9EA3693}
 CRCS = tuple(sorted(POLYS))
 
 ST_TRAIN, ST_READY, ST_DATA = 0, 1, 2
+LOWEST = 0.6                # the least swing a connection takes itself down to, of the swing as designed:
+                            # the gain of the expected waveforms follows to half
 
 
-def layout(repair, blocks, crc, window):
+def layout(repair, blocks, crc, window, power=0):
     """A frame of `blocks` repair blocks of `repair` data bits each, with a
     check of `crc` bits, where `window` rows are sent again for one that
-    failed: dict(bits: the frame's data bits, line: its bits on the line
-    (the blocks' parity with them), payload, header, crc, seq: bits of a
-    row's number, numbers: how many numbers there are, kept: rows the
-    sending end keeps, window)."""
+    failed and the swing has `power` steps down: dict(bits: the frame's
+    data bits, line: its bits on the line (the blocks' parity with them),
+    payload, header, crc, seq: bits of a row's number, numbers: how many
+    numbers there are, kept: rows the sending end keeps, window, power,
+    pw: bits of the swing's code)."""
     if crc not in POLYS:
         raise ValueError("a frame's check is %s bits: not %r" % (", ".join(str(c) for c in CRCS[:-1])
                                                                 + " or %d" % CRCS[-1], crc))
@@ -67,22 +70,32 @@ def layout(repair, blocks, crc, window):
     # A number must tell a row that is ahead of the one waited for (up to
     # `kept` of them) from one that has been taken already (as many).
     seq = (2 * kept).bit_length()
-    header = 2 * seq + 8
+    pw = max(3, int(power).bit_length())
+    header = 2 * seq + 5 + pw
     bits = blocks * repair
     payload = bits - header - crc
     if payload < 1:
         raise ValueError("a frame of %d blocks of %d bits has no room for data beside a header of %d bits and a "
                          "check of %d" % (blocks, repair, header, crc))
     return dict(bits=bits, line=blocks * (repair + 1), payload=payload, header=header, crc=crc, seq=seq,
-                numbers=2 ** seq, kept=kept, window=window, blocks=blocks, repair=repair)
+                numbers=2 ** seq, kept=kept, window=window, blocks=blocks, repair=repair, power=int(power), pw=pw)
+
+
+def swing_at(code, power):
+    """The swing at a code, as a part of the swing as designed: 1 at the
+    highest code (`power`), LOWEST at code 0, the steps between all one
+    ratio."""
+    if not power:
+        return 1.0
+    return LOWEST ** ((power - min(max(code, 0), power)) / float(power))
 
 
 def fields(lay):
     """Where the header's fields are, as (low bit, bits) from the header's
-    first bit: dict(seq, ack, nak, lok, act, st, req)."""
+    first bit: dict(seq, ack, nak, lok, act, st, pw)."""
     s = lay["seq"]
     return dict(seq=(0, s), ack=(s, s), nak=(2 * s, 1), lok=(2 * s + 1, 1), act=(2 * s + 2, 1),
-                st=(2 * s + 3, 2), req=(2 * s + 5, 2))
+                st=(2 * s + 3, 2), pw=(2 * s + 5, lay["pw"]))
 
 
 def crc_bits(bits, crc):

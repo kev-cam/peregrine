@@ -100,8 +100,17 @@ VAMOS=${VAMOS:-vamos}
             "end b's back in logic)" % (n, n),
             "./run_conn.sh [+define+PGRIN_ROWS=100 +define+PGRIN_NOISE=20 ...]", n + "_conn_tb",
             digital, [f for f in structural if f != n + "_tb.vams"], more="-ad=vcsAD_conn.init ")
-        # The connection's testbench says what came of a run itself, and a run of it is long: it
-        # keeps the two alignment voltages and no other waveform (all of them are gigabytes).
+        text = out["run_conn.sh"][0].replace(
+            "# vamos must be on PATH, or VAMOS must name it.\n",
+            "# vamos must be on PATH, or VAMOS must name it.\n"
+            "# A run writes its waveforms here (%s.raw): about a gigabyte for each microsecond of the link,\n"
+            "# %d rows of frames.  Run it where there is room for the rows asked for.\n"
+            % (n, max(1, int(round(1e-6 / (design.blocks["frame"]["line"] * design.ui))))))
+        out["run_conn.sh"] = (text, 0o755)
+        # The connection's testbench says what came of a run itself, and a run of it is long: of
+        # the circuit's own nodes it keeps the two alignment voltages only.  (vamos keeps every net
+        # between the logic and the circuit whatever is asked: about a gigabyte of waveform for a
+        # microsecond of a two-lane link, which the script says before it starts.)
         out["kept_conn.cfg"] = ("probe_waveform_voltage *.vph\nprobe_waveform_voltage *.vgn\n", 0o644)
         out["vcsAD_conn.init"] = (out["vcsAD.init"][0]
                                   .replace("// vamos control file for '%s':" % n,

@@ -103,6 +103,9 @@ _INTEGERS = [
                            "(default 4)"),
     ("--spares", "spares", "of the lanes, how many are to spare: the others carry the data, and a lane "
                            "that does not work has its place taken (wants --frame; default 0)"),
+    ("--power", "power", "steps the connection may take its drivers' swing down by, from --swing to 0.6 of "
+                         "it, as long as few of its rows are sent again, e.g. 15 (wants --frame; default 0: "
+                         "the swing stays)"),
 ]
 
 
@@ -302,6 +305,7 @@ def cmd_net(args):
     from . import net
     # The frame's blocks and the window are the plan's to use: a lane's own specification has no frames.
     blocks, window, args.frame, args.window, args.spares = args.frame, args.window, None, None, None
+    args.power = None
     spec = _spec(args)
     try:
         plan = net.plan(spec, parse_si(args.throughput, "b/s"), defect=args.lane_defect or 0.0,
@@ -328,6 +332,11 @@ def cmd_net(args):
               c_int=c["c_int"])
     if framed:
         kw.update(frame=c["blocks"], crc=c["crc"], window=c["window"], spares=extra, again=plan["most_again"])
+    power = net.POWER if framed and args.output and not args.fixed_swing else 0
+    if power:
+        # The connection finds its own swing: it is written with a swing that has the plan's three
+        # quarters of the way down its steps, as far as the supply allows.
+        kw.update(power=power, swing=max(c["swing"], min(c["swing"] / net.HEADROOM, spec.resolved().vdd)))
     print("The connection: pgrin gen --rate %s --swing %s%s%s%s%s%s --lanes %d%s" % (
         eng(c["rate"], "").replace(" ", ""), eng(c["swing"], "").replace(" ", ""),
         " --c-int %s" % eng(c["c_int"], "").replace(" ", "") if c["smaller"] != 1.0 else "",
@@ -348,6 +357,10 @@ def cmd_net(args):
         except ValueError as e:
             print("pgrin: %s" % e, file=sys.stderr)
             return 2
+        if power:
+            print("Written with %s of swing and %d steps down from it, for the connection to find its own: the "
+                  "plan's %s is %.0f%% of that."
+                  % (eng(kw["swing"], "V"), power, eng(c["swing"], "V"), 100.0 * c["swing"] / kw["swing"]))
         print(_summary(design))
         for rel in write_all(design, args.output):
             print("  wrote %s" % os.path.join(args.output, rel))
@@ -508,7 +521,11 @@ def main(argv=None):
                    help="the chance that a lane does not work after assembly, e.g. 1e-3 (default: none do not)")
     p.add_argument("--parts", type=float, metavar="SHARE",
                    help="the share of assembled parts that must have the lanes they need (default 0.999)")
-    p.add_argument("--output", "-o", metavar="DIR", help="write the connection's IP there (as pgrin gen would)")
+    p.add_argument("--output", "-o", metavar="DIR", help="write the connection's IP there (as pgrin gen would), "
+                                                         "with a swing it turns down itself (--power) from a "
+                                                         "third above the plan's")
+    p.add_argument("--fixed-swing", action="store_true", help="with -o: write the connection at the plan's "
+                                                              "swing, with nothing to turn it down")
     p.add_argument("--most-lanes", type=int, metavar="N", help="the most lanes to consider (default 64)")
     p.add_argument("--most-again", type=float, metavar="SHARE",
                    help="the largest share of frames that may fail their check and be sent again (default 0.01)")

@@ -175,6 +175,8 @@ class LinkSpec:
     window: int = 4                  # rows sent again for one that failed: those on their way
     spares: int = 0                  # of the lanes, how many are to spare: the others carry the data
     again: float = 0.01              # the largest share of rows that may arrive wrong and be sent again
+    power: int = 0                   # steps a connection may take its drivers' swing down by, from the swing
+                                     # given to 0.6 of it, as long as few rows are sent again; 0 = it does not
     word: int = 16                   # parallel word width
     ser: str = "shift"               # the serializer: "shift", a shift register on a clock at the bit
                                      # rate, or "tree", a tree of 2:1 multiplexers on divided clocks,
@@ -234,7 +236,7 @@ class LinkSpec:
         if not self.frame:
             return self.ber
         from . import frames
-        return frames.lane_target(self.ber, frames.layout(self.repair, self.frame, self.crc, self.window),
+        return frames.lane_target(self.ber, frames.layout(self.repair, self.frame, self.crc, self.window, self.power),
                                   self.lanes - self.spares, self.again, self.pairs)
 
     @property
@@ -366,11 +368,18 @@ class LinkSpec:
             from . import frames
             if not self.repair:
                 raise ValueError("frames are made of repair blocks (frame): they want a repair")
-            frames.layout(self.repair, self.frame, self.crc, self.window)
+            frames.layout(self.repair, self.frame, self.crc, self.window, self.power)
             if self.frame > 4096 or self.window > 16:
                 raise ValueError("a frame is at most 4096 blocks, and at most 16 rows are sent again")
         if not 0.0 < self.again < 0.5:
             raise ValueError("again is the share of rows that may be sent twice: more than 0, under a half")
+        if not 0 <= self.power <= 31:
+            raise ValueError("power is the steps the swing may come down by: 0 (it does not) to 31")
+        if self.power and not self.frame:
+            raise ValueError("the swing is turned down by the frames' logic (power): it wants frames (frame)")
+        if self.power and self.mm_swing > 0:
+            raise ValueError("lanes with swings of their own (mm_swing) are not worked out with a swing that "
+                             "the connection turns down (power)")
         if self.spares < 0 or self.spares >= self.lanes:
             raise ValueError("the lanes to spare (spares) are some of the lanes, not all of them")
         if self.spares and not self.frame:

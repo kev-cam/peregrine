@@ -71,6 +71,8 @@ LANE_ENERGY = {"sg13g2": 2.4e-12}
 # what part of its 4.24 mW is the comparators' own is not measured.
 LANE_SIZED = {"sg13g2": 0.535e-12}
 SMALLER = (1.0, 2.0, 4.0, 8.0)      # sizes tried: 8 takes the 20 fF of the specification to 2.5 fF
+POWER = 15                  # steps down of the swing in a connection that is written out (--power)
+HEADROOM = 0.75             # the plan's swing as a part of the swing it is written with
 
 
 def spares(lanes, defect, share):
@@ -101,8 +103,9 @@ def working(lanes, extra, defect):
 def frame(repair, blocks, crc, window=WINDOW):
     """A frame's bits: (on the line, of data).  Its `blocks` blocks are each
     `repair` bits and their parity; the header and the check take the place
-    of data (frames.layout)."""
-    lay = frames.layout(repair, blocks, crc, window)
+    of data (frames.layout, with the swing's code as a connection written
+    out has it)."""
+    lay = frames.layout(repair, blocks, crc, window, POWER)
     return lay["line"], lay["payload"]
 
 
@@ -169,7 +172,7 @@ def lane(spec, rate, swing=None, repair=REPAIR, blocks=FRAME, window=WINDOW, res
         got = None
         for c in CRCS:
             try:
-                lay = frames.layout(repair, blocks, c, window)
+                lay = frames.layout(repair, blocks, c, window, POWER)
             except ValueError:
                 continue                # no room for data beside a check of that size
             got = frames.reckon(rep["ber"], lay, lanes, spec.pairs)

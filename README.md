@@ -467,7 +467,9 @@ and the check, and less what is sent twice. The lanes follow from the
 requirement; of the three ways it takes the one with the fewest lanes and
 then the least power, at the least swing that still delivers, with no more
 than one row in a hundred sent again (`--most-again`). With `-o` it writes
-the connection it took, as `pgrin gen` would.
+the connection it took, as `pgrin gen` would, with a swing a third above
+the plan's that the connection turns down itself ("The swing, turned down
+by the connection"); `--fixed-swing` writes it at the plan's swing.
 
 **Lanes to spare.** A lane that does not work after assembly is a part
 lost unless another stands in for it. Given each lane's chance of not
@@ -517,14 +519,14 @@ for all the bits of a block, which a parity cannot average.
 ### The frames
 
 `--frame` (repair blocks to a frame) puts the frames in what is generated,
-with `--crc`, `--window`, `--spares` and `--again`; `pgrin net -o` sets
-them from its plan. A frame's bits, in the order they go: the payload; a
-header (the row's number, the number of the row this end waits for, a
-flag that it wants that row again, whether this end's receiver has found
-the frames on this lane, whether the lane carries data, the state of the
-connection, two bits kept for a word to the other end's driver); and the
-check. For 16 blocks of 64 bits and a check of 64 that is 944 bits of
-payload in 1040 on the line.
+with `--crc`, `--window`, `--spares`, `--again` and `--power`; `pgrin net
+-o` sets them from its plan. A frame's bits, in the order they go: the
+payload; a header (the row's number, the number of the row this end waits
+for, a flag that it wants that row again, whether this end's receiver has
+found the frames on this lane, whether the lane carries data, the state
+of the connection, the swing this end asks of the other end's drivers);
+and the check. For 16 blocks of 64 bits, a check of 64 and a swing of 15
+steps that is 943 bits of payload in 1040 on the line.
 
 - **Scrambled.** The payload and the header are XORed with the bits sent
   39 and 58 before them, so that the line has no long runs and no two
@@ -594,18 +596,55 @@ blocks, no noise on the lines): both ends come up, each takes 20 rows of
 the other's and no bit is wrong; end a's frames went through the lanes'
 transmitters, the channel and the receiver with its repair, 10 500 symbols
 a lane. With the testbench's noise on the lines, where the repair and the
-sending again have work to do, it has not been run yet.
+sending again have work to do, it has not been run yet. Such a run is
+long and large: vamos keeps every net between the logic and the circuit,
+about a gigabyte of waveform for a microsecond of the link (15 rows of
+these frames), and the script says so.
+
+### The swing, turned down by the connection
+
+Power can come down until the errors that are put right begin to climb,
+and the connection can find that place itself: it knows how many of its
+rows it had to ask for again. With `--power` (steps, 15 say) each end asks
+a swing of the other end's drivers, as a code in its frames' headers: the
+highest is the swing as designed, each code down the same ratio less
+(3.3% for 15 steps), the lowest 0.6 of it, which the gain of the expected
+waveforms follows. An end counts the rows it could not take over 1024
+rows. Fewer than a quarter of the rows that may be sent again (`--again`),
+and it asks one code less; more than may be, two codes more; if it loses a
+lane's frames altogether, two more at once. The first four rows after a
+change are not counted. The driver block takes the code (`<name>_drv`),
+through the transmitter.
+
+In logic, where the stand-in for a line has twice the wrong bits for each
+code down (a 3.3% step in swing is about that, near four sigma), with one
+bit in a million wrong at the full swing and the rows counted over 128:
+
+| | what came of it |
+|---|---|
+| lines that are right | the code goes down a step a window to 0 and stays; no bit delivered wrong |
+| twice the wrong bits a code | the code comes down from 15 a step a window to 5 and then goes round 5, 7, 6 (once to 4), where one bit in 1000 to 4000 is wrong on the line; of 5188 rows the ends went back 48 and 37 times (0.9% and 0.7%: above 1.6% it asks for more swing), the lanes stayed up, and no bit of 5000 rows each way was delivered wrong |
+
+That is the logic of it. Through the model's lanes, where the swing is
+the driver's (two lanes, frames of four blocks, no noise on the lines, the
+rows counted over two so that it moves in a short run): the code that end
+b asks of end a's drivers comes down a step every six rows, from 15 to 7
+in 45 rows, the swing with it from 400 mV to 305 mV; both ends stay up and
+no bit is delivered wrong. That shows the driver taking the code and the
+lanes working at the lower swing. Whether the expected waveforms' gain
+followed it down was not looked at, and where the code settles against
+noise, with the matchers' own errors, has not been run.
+
 
 What this is and is not. The plans are the engine's figures for a lane
 alone, and arithmetic on them. What the frames' logic takes in area and
 power is not counted, and it has not been through synthesis. The two
 directions carry the same amount: there is no way yet to say that an end
-has nothing to send. The word to the other end's driver has its two bits
-in the header and nothing behind them yet: the swing and the integrators'
-size are set by the plan, not turned down by the connection itself as its
-repairs are counted. A low swing leaves the timing and gain loops less to
-go by, and what the line's noise does to them is not in the plans'
-figures.
+has nothing to send. The connection turns the drivers' swing down and
+nothing else: the receiver's currents and the integrators' size are set
+once, by the plan, and the driver's transistor twin has no code for its
+swing. A low swing leaves the timing and gain loops less to go by, and
+what the line's noise does to them is not in the plans' figures.
 
 ## Transistor twins
 
@@ -3634,11 +3673,11 @@ which `pgrin twin` puts in the `twins` directory).
 - The sub-channel and power control. The dubious tags are produced but
   nothing uses them: the repair (`--repair`) keeps its own measure of the
   least certain bit. Frames that fail their check are sent again and data
-  is kept off lanes that do not work (`--frame`, `--spares`), but nothing
-  yet turns a lane's swing or its receiver's currents down as its repairs
-  are counted: `pgrin net` sets them once, from the engine's figures. The
-  frames' logic has not been through synthesis, and an end has no way to
-  say it has nothing to send.
+  is kept off lanes that do not work (`--frame`, `--spares`), and the
+  connection turns its drivers' swing down while few rows are sent again
+  (`--power`), in logic so far: not yet through the model's lanes, and
+  nothing turns a receiver's currents down. The frames' logic has not been
+  through synthesis, and an end has no way to say it has nothing to send.
 - Expected waveforms set at run time from a down-sampled capture: here they
   are fixed when the IP is generated.
 - Channel detail: the line is a lumped ladder with constant R, L and C. There

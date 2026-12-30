@@ -11,6 +11,8 @@ only wire blocks together.  A block is therefore the unit that a transistor
 twin replaces: same name, same ports.
 """
 
+import math
+
 from .. import channel, pattern
 from ..engine import timing_class, full_scale
 from ..spec import eng
@@ -310,24 +312,43 @@ def emit_blocks(design):
     out = {}
 
     # ------------------------------------------------------------------ driver
+    if s.power:
+        # The swing by a code the connection sets (frames.swing_at): the highest code is the swing
+        # as designed, each one down a step less.
+        from .. import frames as _frames
+        pwb = b["frame"]["pw"]
+        pins = ["pw%d" % i for i in range(pwb)]
+        pw = dict(pins=", ".join(pins) + ", ", decl="\n  input %s;" % ", ".join(pins), nets=", " + ", ".join(pins),
+                  note=("\n// Its swing is set by the code pw (the connection's, {n}_conn): {top} is the swing\n"
+                        "// below, each code down {step:.2g}% less, 0 is {low:.3g}% of it."
+                        .format(n=n, top=s.power, step=100.0 * (1.0 - _frames.swing_at(s.power - 1, s.power)),
+                                low=100.0 * _frames.swing_at(0, s.power))),
+                  real="\n  parameter real kstep = {k};          // each code down: exp(-kstep) of the swing\n"
+                       "  real code;".format(k=num(-math.log(_frames.LOWEST) / s.power)),
+                  code="\n    code = min({top}.0, {sum});".format(
+                      top=s.power, sum=" + ".join("%d.0 * `PGRIN_S(pw%d)" % (2 ** i, i) for i in range(pwb))),
+                  swing="swing * exp(-kstep * ({top}.0 - code))".format(top=s.power))
+    else:
+        pw = dict(pins="", decl="", nets="", note="", real="", code="", swing="swing")
     out[n + "_drv.vams"] = _header(design, (n + "_drv", "line driver"), "Analog") + _ANALOG_TOP + """\
 // The level follows the data with a first-order edge and reaches the pad
-// through the output resistance.
-module {n}_drv (d, pad);
-  input d;
+// through the output resistance.{note}
+module {n}_drv (d, {pins}pad);
+  input d;{decl}
   inout pad;
-  electrical d, pad;
+  electrical d, pad{nets};
   electrical x;                               // the shaped level
   parameter real vdd   = {vdd};               // logic level of d
   parameter real swing = {swing} from (0:inf);
   parameter real tau   = {tau} from (0:inf);  // edge time constant
-  parameter real rout  = {rout} from (0:inf);
-  analog begin
-    I(x) <+ ddt(1.0e-3 * tau * V(x)) + 1.0e-3 * (V(x) - swing * `PGRIN_S(d));
+  parameter real rout  = {rout} from (0:inf);{real}
+  analog begin{code}
+    I(x) <+ ddt(1.0e-3 * tau * V(x)) + 1.0e-3 * (V(x) - {sw} * `PGRIN_S(d));
     I(pad) <+ (V(pad) - V(x)) / rout;
   end
 endmodule
-""".format(n=n, vdd=num(s.vdd), swing=num(s.swing), tau=num(b["drv"]["tau"]), rout=num(s.r_tx))
+""".format(n=n, vdd=num(s.vdd), swing=num(s.swing), tau=num(b["drv"]["tau"]), rout=num(s.r_tx), sw=pw["swing"],
+           **{k: v for k, v in pw.items() if k != "swing"})
 
     # ----------------------------------------------------------------- channel
     ch = b["chan"]
@@ -822,9 +843,9 @@ endmodule
     tree = s.ser == "tree"
     out[n + "_tx.vams"] = _header(design, (n + "_tx", "transmitter"), "Structural") + """`timescale 1fs/1fs
 
-module {n}_tx (clk, tdata, tnext, {tclk}pad);
+module {n}_tx (clk, tdata, tnext, {tclk}{pw}pad);
   input clk;
-  input [{wm1}:0] tdata;
+  input [{wm1}:0] tdata;{pwdecl}
   output tnext{otclk};
   inout pad;
 `ifdef __VAMS_ENABLE__
@@ -832,10 +853,14 @@ module {n}_tx (clk, tdata, tnext, {tclk}pad);
 `endif
   wire d;
   {n}_ser u_ser (.clk(clk), .tdata(tdata), .tnext(tnext),{ctclk} .d(d));
-  {n}_drv u_drv (.d(d), .pad(pad));
+  {n}_drv u_drv (.d(d),{pwcon} .pad(pad));
 endmodule
 """.format(n=n, wm1=s.word - 1, tclk="tclk, " if tree else "", otclk=", tclk" if tree else "",
-           ctclk=" .tclk(tclk)," if tree else "")
+           ctclk=" .tclk(tclk)," if tree else "", pw="pw, " if s.power else "",
+           pwdecl=("\n  input [%d:0] pw;                             // the code of the driver's swing"
+                   % (b["frame"]["pw"] - 1)) if s.power else "",
+           pwcon=(" " + ", ".join(".pw%d(pw[%d])" % (i, i) for i in range(b["frame"]["pw"])) + ",")
+           if s.power else "")
 
     m = matcher_names(design)
     analog_nets = (["clk_dl"] + ["e%s" % x[2] for x in m] + ["d%s" % x[2] for x in m])
