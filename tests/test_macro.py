@@ -169,7 +169,7 @@ class TestMacroViews(unittest.TestCase):
         names = [n for n, d in plan.signal_ports()]
         self.assertEqual(names[-4:], ["tx_p", "tx_n", "rx_p", "rx_n"])
         self.assertNotIn("pad_p", macro.model(plan, 25.0))
-        self.assertNotIn("replica", " ".join(macro.write(self.ip, name="oneway", bidir=False)["status"]["missing"]))
+        self.assertNotIn("own drive", " ".join(macro.write(self.ip, name="oneway", bidir=False)["status"]["missing"]))
         for f in os.listdir(self.dir):
             if f.startswith("oneway"):
                 os.unlink(os.path.join(self.dir, f))

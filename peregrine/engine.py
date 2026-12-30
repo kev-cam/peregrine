@@ -98,6 +98,8 @@ class Design:
     tau: float = 0.0                # window start, after the data edge
     n_post: int = 0
     levels: dict = field(default_factory=dict)     # (ctx, sym) -> template levels
+    levels_own: dict = field(default_factory=dict) # both ends sending: (ctx, sym) -> (the levels with this
+                                                   # end's driver low, with it high); empty otherwise
     weights: np.ndarray = None      # integration weight over the window
     v_rx: float = 0.0               # variance the receiver's own noise gives a decision, (V^2 s)^2
     v_keep: float = 0.0             # and the keeper of the least margin a comparison of two
@@ -483,6 +485,15 @@ def design_link(spec):
     ev = _Eval(d, tau_idx)
     d.tau = tau_idx * dt
     d.levels = levels
+    if s.both:
+        # Both ends sending: what the line is expected to follow is the other
+        # end's symbol on top of this end's own drive, which is on this end's
+        # clock and may change anywhere in the symbol.  So each expected
+        # waveform has its levels twice over, for this end's driver low and
+        # for it high, each set in whole steps of its own.
+        v_own = channel.own_level(s)
+        d.levels_own = {key: (_levels(e - v_own, d.weights, s, osr), _levels(e + v_own, d.weights, s, osr))
+                        for key, e in _ideal_templates(ev, s, v_dc).items()}
     used = _used_templates(d, levels)
 
     # --- where the alignment loops settle -------------------------------------
@@ -647,6 +658,10 @@ def design_link(spec):
                      vph0=vph0, vgn0=vgn0 * g_lock, vgn_unit=vgn0,
                      g_init=20.0 * c_loop / ui)
     b["pred"] = dict(eps=eps, vgn_unit=vgn0)
+    if s.both:
+        # The generators go from one set of levels to the other as the pad
+        # does: by this end's data, with its driver's edge.
+        b["pred"]["own"] = dict(v=channel.own_level(s), tau=s.t_edge)
     if s.repair:
         # The keeper of a block's least margin is a hold like the alignment
         # samplers'.  The repair logic takes the blocks as found after `lock`

@@ -244,7 +244,7 @@ class TestGenerated(unittest.TestCase):
         rec = macro.write(self.ip)
         self.assertTrue(rec["bidir"])
         self.assertIn(["pad_p", "INOUT"], rec["ports"])
-        self.assertTrue(any("replica" in m for m in rec["status"]["missing"]))
+        self.assertTrue(any("the macro's own drive" in m for m in rec["status"]["missing"]))
 
     def test_the_other_commands_take_it(self):
         out = io.StringIO()

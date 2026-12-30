@@ -52,6 +52,24 @@ another, and that is the resistors': a piece of a string is a part in a
 hundred from its value, and a tap some thousandths of the highest level
 from its place.
 
+Both ends sending.  A link whose model has both ends sending (--both) has
+each level twice, as it is with the receiver's own end's driver low and
+with it high, and that end's data says which.  The lines are those levels'
+taps, all on the same two strings; a generator has its phases' switches
+twice, to one node from the levels with the driver low and to another from
+those with it high, and a switch from each node to its output, on the data
+and on its inverse.  The data changes when its own clock has it change,
+anywhere in a symbol, and the line's level changes with it in a driver's
+edge; a line, a tap behind a switch, leaves an output 0.2 ns behind in
+getting to the other set, 0.3 ns at the slow corner.  So a small capacitor
+goes from the data,
+a gate's output, to each output, and with what is on the output it divides
+the supply to the step between the sets: the output is carried there by
+the edge itself and the lines have next to nothing to add.  How much they
+do add depends on the supply and on what is on the output, which is where
+the lag the bench measures comes from.  The strings' units are twice as
+wide: there are twice the lines to move at each change of the dither.
+
 The twin is the netlist only: it has no layout yet.  Its supply and the
 pair's bias current are ideal sources inside it, as in the other twins,
 and its resistors and capacitors are ideal elements of the values they
@@ -100,15 +118,31 @@ DRAWS = 32                    # twins with parts that are not alike, at each cor
 TOGETHER = 0.10               # the most all the outputs together may then be from the block's: the gain loop takes it up
 OWN = "pred."                 # before a part's name where its errors are drawn: another twin's parts have others
 STEP_AT, STEP_SYMBOLS = 6, 26 # a run in which the gain control steps: when, and how long the run is
+# A link with both ends sending: its generators take their own end's data.
+OWN_W = 2e-6                  # m: the switch from a set of levels to an output
+# m: a unit of its strings is this wide.  There are twice the lines on the strings, and at each
+# change of the dither all of them take their charge through the taps: with the narrower unit the
+# dither is 3.0% where the block's is 4%, with this one 3.5% (and 3.0% at the slow corner).
+RES_W_BOTH = 4e-6
+# F: what an output and what hangs on it are taken for, where the capacitor that carries it from one
+# set of levels to the other is sized: an integrator's input and the wire (LOAD) and the switches' own
+C_NODE = 24e-15
+# F: what an integrator's twin has on the input an expected waveform goes to (measured: 7.0 to 7.9 fF
+# over the levels).  The rest of LOAD is the wire, which a link of twins without a layout has not got:
+# the link is given it (wired()).
+DINT_IN = 7.3e-15
+OWN_EVERY, OWN_SYMBOLS = 3, 14        # the bench: that end's data changes every so many symbols, in a run of so many
 
 
 def plan(design):
     """What the generators of a link are made of: dict(matchers: [(suffix,
     the phases' set "n", "l" or "e", [the code of each phase's level])],
-    used: the codes that have a line, up and down: the units of the two
-    strings, lsb: a step in volts at vgn_unit).  A level of no steps is
-    ground itself, and has no line.  Raises ValueError for a link the twin
-    is not made for."""
+    high: for a link with both ends sending {suffix: [the code of each
+    phase's level with this end's driver high]}, the matchers' codes then
+    being those with it low, and {} otherwise; used: the codes that have a
+    line, up and down: the units of the two strings, lsb: a step in volts
+    at vgn_unit).  A level of no steps is ground itself, and has no line.
+    Raises ValueError for a link the twin is not made for."""
     s = design.spec
     if not s.template_bits:
         raise ValueError("the generators' twin takes its levels off a string of resistors: the link's "
@@ -120,28 +154,55 @@ def plan(design):
     eps = design.blocks["pred"]["eps"]
     total = design.blocks["pred"]["vgn_unit"] / lsb
     up, down = int(round(total / (1.0 + eps))), int(round(total / (1.0 - eps)))
-    matchers = []
+    matchers, high = [], {}
     for ctx, sym, sfx in matcher_names(design):
-        codes = [int(round(v / lsb)) for v in design.levels[(ctx, sym)]]
+        if design.levels_own:
+            low, top = design.levels_own[(ctx, sym)]
+            codes = [int(round(v / lsb)) for v in low]
+            high[sfx] = [int(round(v / lsb)) for v in top]
+        else:
+            codes = [int(round(v / lsb)) for v in design.levels[(ctx, sym)]]
         cls = {"late": "l", "early": "e", "nom": "n"}[timing_class(s.history, ctx, sym)]
         matchers.append((sfx, cls, codes))
-    used = sorted({c for m in matchers for c in m[2]})
+    used = sorted({c for m in matchers for c in m[2]} | {c for h in high.values() for c in h})
     if used[0] < 0 or used[-1] >= up:
         raise ValueError("the generators' twin has taps from 0 to %d steps: this link's levels go from %d to %d"
                          % (up - 1, used[0], used[-1]))
-    return dict(matchers=matchers, used=used, up=up, down=down, lsb=lsb, total=total, eps=eps)
+    res_w = RES_W_BOTH if high else RES_W
+    return dict(matchers=matchers, high=high, used=used, up=up, down=down, lsb=lsb, total=total, eps=eps,
+                res_w=res_w, unit=UNIT if res_w == RES_W else rows.rppd_value(res_w, RES_L))
 
 
 def ports(p):
-    """The twin's ports: each generator's phases, the dither, the gain
-    control, each generator's output."""
+    """The twin's ports: each generator's phases, this end's own data where
+    both ends send, the dither, the gain control, each generator's output."""
     return (["p%s_%d" % (sfx, k) for sfx, _, codes in p["matchers"] for k in range(len(codes))]
-            + ["gd", "vgn"] + ["e%s" % sfx for sfx, _, _ in p["matchers"]])
+            + (["own"] if p["high"] else []) + ["gd", "vgn"] + ["e%s" % sfx for sfx, _, _ in p["matchers"]])
+
+
+def kick(p, vgn, vdd=None):
+    """F of the capacitor from this end's data, a gate's output between the
+    supply and ground, to each output, where both ends send: with what is
+    on the output (C_NODE) it divides the supply to the step between the
+    two sets of levels, the mean of the levels', with the gain control at
+    vgn.  The lines then have nothing to give the output for the step."""
+    steps = [h - c for sfx, _, codes in p["matchers"] for c, h in zip(codes, p["high"][sfx])]
+    dv = (vgn / (p["total"] * p["lsb"])) * p["lsb"] * float(np.mean(steps))
+    return C_NODE * dv / ((sg13g2.VDD if vdd is None else vdd) - dv)
+
+
+def wired(sub, integrators):
+    """The subckt of the twin's file that the link takes where both ends
+    send: the twin with, on each output, what the capacitors that carry
+    the outputs were sized for and the link does not have.  integrators:
+    whether the integrators are their twin, which has its inputs' own
+    capacitance (then the wire's alone), or blocks, which have none."""
+    return sub + ("_wired" if integrators else "_loaded")
 
 
 def currents(p, vgn):
     """Amperes in the two strings with their top at vgn."""
-    return vgn / (p["up"] * UNIT) + vgn / (p["down"] * UNIT)
+    return vgn / (p["up"] * p["unit"]) + vgn / (p["down"] * p["unit"])
 
 
 def output_device(p, vgn):
@@ -164,10 +225,20 @@ def transistors(p, vgn):
     for c in level_lines(p):
         out += [("su%d" % c, "n", "l%d" % c, "gd", "u%d" % c, SWITCH_W, 0.13e-6, 1),
                 ("sd%d" % c, "n", "l%d" % c, "gdb", "d%d" % c, SWITCH_W, 0.13e-6, 1)]
+    if p["high"]:
+        out += [("op", "p", "ownb", "own", "vdd", 2e-6, 0.13e-6, 1), ("on", "n", "ownb", "own", "vss", 1e-6, 0.13e-6, 1),
+                ("kp", "p", "ownk", "ownb", "vdd", 2e-6, 0.13e-6, 1), ("kn", "n", "ownk", "ownb", "vss", 1e-6, 0.13e-6, 1)]
     for sfx, _, codes in p["matchers"]:
+        # where both ends send: the phases' switches twice, to a node for each set of levels
         for k, c in enumerate(codes):
-            out.append(("g%s_%d" % (sfx, k), "n", "e%s" % sfx, "p%s_%d" % (sfx, k), "l%d" % c if c else "vss",
+            out.append(("g%s_%d" % (sfx, k), "n", ("a%s" if p["high"] else "e%s") % sfx, "p%s_%d" % (sfx, k),
+                        "l%d" % c if c else "vss", SWITCH_W, 0.13e-6, 1))
+        for k, c in enumerate(p["high"].get(sfx, ())):
+            out.append(("h%s_%d" % (sfx, k), "n", "b%s" % sfx, "p%s_%d" % (sfx, k), "l%d" % c if c else "vss",
                         SWITCH_W, 0.13e-6, 1))
+        if p["high"]:
+            out += [("oa%s" % sfx, "n", "e%s" % sfx, "ownb", "a%s" % sfx, OWN_W, 0.13e-6, 1),
+                    ("ob%s" % sfx, "n", "e%s" % sfx, "own", "b%s" % sfx, OWN_W, 0.13e-6, 1)]
     return out
 
 
@@ -238,18 +309,43 @@ def netlist(sub, design, note="", dialect="vamos", cards=None, vdd=None, seed=No
         "cc o1 vb %.6g" % (C_LOOP * off("cc", rows.mim_spread(C_LOOP))),
         "ct vb 0 %.6g" % (C_TOP * off("ct", rows.mim_spread(C_TOP))),
         "* the two strings, of %d and %d units of %s: a level's tap is its code in units from ground"
-        % (p["up"], p["down"], eng(UNIT, "ohm")),
+        % (p["up"], p["down"], eng(p["unit"], "ohm")),
     ]
     lines += ["%s %s %s %.6g" % (n, "0" if a == "vss" else a, "0" if b == "vss" else b,
-                                 k * UNIT * off(n, rows.rppd_spread(RES_W, RES_L, k)))
+                                 k * p["unit"] * off(n, rows.rppd_spread(p["res_w"], RES_L, k)))
               for n, a, b, k in strings(p)]
     lines += ["* the dither: each level's line on its tap of the one string or of the other",
               dev(by["gp"]), dev(by["gn"])]
     lines += [dev(by["s%s%d" % (x, c)]) for c in level_lines(p) for x in "ud"]
+    if p["high"]:
+        lines += ["* this end's own data: its inverse, and it again for the capacitors that carry the outputs",
+                  "* from one set of levels to the other", dev(by["op"]), dev(by["on"]), dev(by["kp"]), dev(by["kn"])]
     for sfx, cls, codes in p["matchers"]:
-        lines.append("* generator %s: a switch a phase from its level's line to the output" % sfx)
+        if p["high"]:
+            lines.append("* generator %s: a switch a phase from its level's line, twice over: the levels with this "
+                         "end's driver low" % sfx)
+            lines.append("* (to a%s) and with it high (to b%s); its data puts the output on the one or the other"
+                         % (sfx, sfx))
+        else:
+            lines.append("* generator %s: a switch a phase from its level's line to the output" % sfx)
         lines += [dev(by["g%s_%d" % (sfx, k)]) for k in range(len(codes))]
+        if p["high"]:
+            lines += [dev(by["h%s_%d" % (sfx, k)]) for k in range(len(codes))]
+            lines += [dev(by["oa%s" % sfx]), dev(by["ob%s" % sfx])]
+            ck = kick(p, vgn)
+            lines.append("ck%s ownk e%s %.6g" % (sfx, sfx, ck * off("ck%s" % sfx, rows.mim_spread(ck))))
     lines += [".ends", ""]
+    if p["high"] and dialect == "vamos":
+        # for the link: the twin with what its bench has on each output and a link without a layout has not
+        for integrators, c, what in ((True, LOAD - DINT_IN, "the wire to an integrator"),
+                                     (False, LOAD, "an integrator's input and the wire to it")):
+            lines += ["* the twin with %s on each output (%s): what the capacitors that carry the outputs"
+                      % (what, eng(c, "F")),
+                      "* from one set of levels to the other were sized for",
+                      ".subckt %s %s" % (wired(sub, integrators), " ".join(ports(p))),
+                      "x1 %s %s" % (" ".join(ports(p)), sub)]
+            lines += ["cw%s e%s 0 %.6g" % (sfx, sfx, c) for sfx, _, _ in p["matchers"]]
+            lines += [".ends", ""]
     if dialect == "vamos":
         head += ["*", "* IHP SG13G2 low-voltage MOS models, typical corner, from the PDK's files.",
                  "* The parameter values are the IHP Open PDK's: Copyright 2023 IHP PDK Authors,",
@@ -278,6 +374,8 @@ def in_the_link(rx, name, design):
         raise ValueError("the receiver's generators are not those of the design: %s" % ", ".join(sorted(found)))
     conn = [".p%s_%d(%s)" % (sfx, k, found[sfx]["ph%d" % k]) for sfx, _, codes in p["matchers"] for k in range(len(codes))]
     first = found[p["matchers"][0][0]]
+    if p["high"]:
+        conn.append(".own(%s)" % first["own"])
     conn += [".gd(%s)" % first["gd"], ".vgn(%s)" % first["vgn"]]
     conn += [".e%s(%s)" % (sfx, found[sfx]["out"]) for sfx, _, _ in p["matchers"]]
     per = 8
@@ -310,6 +408,21 @@ def windows(design, edges=None):
     return out
 
 
+def own_drive(t, edges, ramp, tau):
+    """This end's drive from 0 to 1 at the times t, as the generators' block
+    has it: its data, low to begin with and changing at each of `edges`
+    over `ramp` (the edge's middle at the time given), behind the driver's
+    edge, a first-order one of time constant tau."""
+    x, up = np.zeros(len(t)), True
+    for at in edges:
+        u = np.clip(t - (at - ramp / 2.0), 0.0, None)
+        r = np.where(u < ramp, (u - tau * (1.0 - np.exp(-u / tau))) / ramp,
+                     1.0 - (tau / ramp) * (np.exp(-np.clip(u - ramp, 0.0, None) / tau) - np.exp(-u / tau)))
+        x += r if up else -r
+        up = not up
+    return x
+
+
 def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, step=0.0, pdk_root=None, seed=None):
     """A run of the twin on ngspice at a corner of the PDK: SYMBOLS symbols
     with the phases as the timing generator's block gives them (or as
@@ -333,7 +446,17 @@ def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, ste
     which the integrators are at work (V), ok) and, with a step,
     top_after: (the least, the most, the last) of the strings' top after
     it, and settled: seconds from the step until the top stays within a
-    tenth of the step of where it ends."""
+    tenth of the step of where it ends.
+
+    Where both ends send, the run is of OWN_SYMBOLS symbols and this end's
+    data changes every OWN_EVERY of them, in the middle of the integrators'
+    window (not in a run with a step).  The figures above are then of the
+    windows in which it does not change, and there is own_data: dict(lag:
+    seconds the outputs are behind the block's in going from the one set of
+    levels to the other, as what a window with a change in it is short of
+    the block's, over the step: the mean over the outputs and the changes,
+    least, most: of them, worst: the most an output is off in such a
+    window, V)."""
     s, p = design.spec, plan(design)
     lib, v_rel, temp = CORNERS[corner]
     vdd = sg13g2.VDD * v_rel
@@ -347,7 +470,10 @@ def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, ste
     win = windows(design, edges)
     ideal_win = windows(design)
     deck = [netlist(sub, design, dialect="ngspice", vdd=vdd, seed=seed)]
-    symbols = STEP_SYMBOLS if step else SYMBOLS
+    symbols = STEP_SYMBOLS if step else OWN_SYMBOLS if p["high"] else SYMBOLS
+    # this end's data: its changes, in the middle of a window
+    turns = ([] if step or not p["high"] else
+             [t0 + i * ui + 0.5 * (s.reset_ticks + s.ticks - s.hold_ticks) * tick for i in range(OWN_EVERY, symbols, OWN_EVERY)])
 
     def pulses(a, b):
         pts = ["0 0"]
@@ -366,6 +492,12 @@ def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, ste
         pts.append("%.9g %g %.9g %g" % (at, v, at + ramp, vdd - v))
         v = vdd - v
     deck += ["vgd gd0 0 pwl(" + " ".join(pts) + ")", "rgd gd0 gd %g" % CTL_R]
+    if p["high"]:
+        pts, v = ["0 0"], 0.0
+        for at in turns:
+            pts.append("%.9g %g %.9g %g" % (at - ramp / 2, v, at + ramp / 2, vdd - v))
+            v = vdd - v
+        deck += ["vown own0 0 pwl(" + " ".join(pts + ["1 %g" % v]) + ")", "rown own0 own %g" % CTL_R]
     t_step = t0 + STEP_AT * ui
     deck.append("vgn vgn 0 pwl(0 %g %.9g %g %.9g %g)" % (vgn, t_step, vgn, t_step + 100e-12, vgn + step) if step
                 else "vgn vgn 0 %g" % vgn)
@@ -384,19 +516,34 @@ def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, ste
     highest = (vgn / vgn1) * p["used"][-1] * p["lsb"] * (b0 - a0)
     sums = {True: [0.0, 0.0], False: [0.0, 0.0]}
     mine = {}
+    x_own = own_drive(t, turns, ramp, design.blocks["pred"]["own"]["tau"]) if p["high"] else None
+    turned = {int((at - t0) // ui) for at in turns}       # the symbols in whose window this end's data changes
+    lags, off_turn = [], 0.0
     for j, (sfx, cls, codes) in enumerate(p["matchers"]):
         got = {True: [], False: []}
         worst = 0.0
         mine[sfx] = [0.0, 0.0]
+        short = []
         for i in range(2, last):
             high = (i % 2 == 0)       # the first change, at symbol 0, is to high
             m = (t >= t0 + i * ui + a0) & (t <= t0 + i * ui + b0)
-            ideal = np.zeros(int(m.sum()))
+            ideal, step_own = np.zeros(int(m.sum())), np.zeros(int(m.sum()))
             for k, c in enumerate(codes):
                 a, b = ideal_win[(sfx, k)]
-                ideal[(t[m] >= t0 + i * ui + a * tick) & (t[m] < t0 + i * ui + b * tick)] = \
-                    (vgn / vgn1) * (1.0 + p["eps"] * (1 if high else -1)) * c * p["lsb"]
+                at = (t[m] >= t0 + i * ui + a * tick) & (t[m] < t0 + i * ui + b * tick)
+                unit = (vgn / vgn1) * (1.0 + p["eps"] * (1 if high else -1)) * p["lsb"]
+                ideal[at] = unit * c
+                if p["high"]:
+                    step_own[at] = unit * (p["high"][sfx][k] - c)
+            if p["high"]:
+                ideal = ideal + step_own * x_own[m]
             err = w[j][m] - ideal
+            if i in turned:
+                # the step between the sets where the data changes, up or down
+                at = int(np.argmin(np.abs(t[m] - [x for x in turns if int((x - t0) // ui) == i][0])))
+                short.append((high, float(np.trapezoid(err, t[m])), step_own[at] * (1.0 if x_own[m][-1] > 0.5 else -1.0)))
+                off_turn = max(off_turn, float(np.abs(err).max()))
+                continue
             got[high].append(float(np.trapezoid(err, t[m]) / highest))
             worst = max(worst, float(np.abs(err).max()))
             a, b = float(np.trapezoid(w[j][m], t[m])), float(np.trapezoid(ideal, t[m]))
@@ -405,9 +552,14 @@ def simulate(design, twins_dir, sub, corner="typical", vgn=None, edges=None, ste
             mine[sfx][0] += a
             mine[sfx][1] += b
         res["outputs"][sfx] = dict(high=float(np.mean(got[True])), low=float(np.mean(got[False])), worst=worst)
+        # what a window with a change is short of the block's, beyond what one without is, over the step
+        lags += [-(area - highest * res["outputs"][sfx]["high" if high else "low"]) / dv for high, area, dv in short]
     res["scale"] = (sums[True][0] + sums[False][0]) / (sums[True][1] + sums[False][1])
+    counted = last - 2 - len([i for i in turned if 2 <= i < last])
     for sfx, (a, b) in mine.items():
-        res["outputs"][sfx]["own"] = (a - res["scale"] * b) / (highest * (last - 2))
+        res["outputs"][sfx]["own"] = (a - res["scale"] * b) / (highest * counted)
+    if lags:
+        res["own_data"] = dict(lag=float(np.mean(lags)), least=float(min(lags)), most=float(max(lags)), worst=off_turn)
     res["dither"] = (sums[True][0] - sums[False][0]) / (sums[True][0] + sums[False][0])
     # the highest level, in a symbol whose dither is high: where it is when the integrators begin
     j = max(range(len(outs)), key=lambda x: min(p["matchers"][x][2]))
@@ -469,7 +621,9 @@ def spread(design, twins_dir, sub, corner="typical", draws=None, pdk_root=None, 
     rms, the most) of what an output is from where the twin as drawn has
     it once all are taken together (simulate()'s own), as a share of the
     highest level, each the largest of the outputs', dither: (the least,
-    the most))."""
+    the most), and where both ends send lag: (the mean, the sigma) of
+    what the outputs are behind the block's as their own end's data
+    changes, and (the least, the most) for an output and a change)."""
     draws = DRAWS if draws is None else draws
     if alike is None:
         alike = simulate(design, twins_dir, sub, corner=corner, pdk_root=pdk_root)
@@ -493,7 +647,11 @@ def spread(design, twins_dir, sub, corner="typical", draws=None, pdk_root=None, 
                 scale=(float(scale.mean()), float(scale.std(ddof=1)), float(scale.min()), float(scale.max())),
                 top=float(np.std([r["top"] for r in have], ddof=1)),
                 own=(float(np.sqrt((own ** 2).mean(axis=0)).max()), float(np.abs(own).max())),
-                dither=(float(min(dither)), float(max(dither))))
+                dither=(float(min(dither)), float(max(dither))),
+                **({"lag": (float(np.mean([r["own_data"]["lag"] for r in have])),
+                            float(np.std([r["own_data"]["lag"] for r in have], ddof=1)),
+                            float(min(r["own_data"]["least"] for r in have)),
+                            float(max(r["own_data"]["most"] for r in have)))} if "own_data" in have[0] else {}))
 
 
 def _jobs(n):
@@ -579,14 +737,19 @@ def _drawn(d):
             "+-%.2f%% to +-%.2f%%; over %d twins%s" % (
                 100 * d["scale"][1], 100 * (d["scale"][0] - 1.0), 100 * (d["scale"][2] - 1.0), 100 * (d["scale"][3] - 1.0),
                 eng(d["top"], "V"), 100 * d["own"][0], 100 * d["own"][1], 100 * d["dither"][0], 100 * d["dither"][1],
-                d["draws"], "; %d more did not run" % d["lost"] if d["lost"] else ""))
+                d["draws"], "; %d more did not run" % d["lost"] if d["lost"] else "")
+            + ("; as its own end's data changes, %s behind the block's, %s rms, from %s to %s for an output and a "
+               "change" % tuple(eng(x, "s") for x in d["lag"]) if d.get("lag") else ""))
 
 
 def _brief(r, what):
     worst = max(max(abs(o["high"]), abs(o["low"])) for o in r["outputs"].values())
     return ("%s: %s, every output within %.1f%% of the highest level of the block's, a window's mean; all "
-            "together %+.1f%%, the dither +-%.1f%%; %s" % (what, "as the block" if r["ok"] else "NOT as the block", 100 * worst,
-                             100 * (r["scale"] - 1.0), 100 * r["dither"], eng(r["power"], "W")))
+            "together %+.1f%%, the dither +-%.1f%%%s; %s" % (
+                what, "as the block" if r["ok"] else "NOT as the block", 100 * worst,
+                100 * (r["scale"] - 1.0), 100 * r["dither"],
+                "; %s behind it as its own end's data changes" % eng(r["own_data"]["lag"], "s") if r.get("own_data") else "",
+                eng(r["power"], "W")))
 
 
 def build(ip_dir, name, design, pdk_root=None, log=print):
@@ -606,7 +769,7 @@ def build(ip_dir, name, design, pdk_root=None, log=print):
     note = ("* For '%s': %d generators, levels of %s steps of %s; strings of %d and %d units of %s,\n"
             "* %s in them with the gain control at %s."
             % (name, len(p["matchers"]), ", ".join(str(c) for c in p["used"]), eng(p["lsb"], "V"), p["up"], p["down"],
-               eng(UNIT, "ohm"), eng(currents(p, vgn1), "A"), eng(vgn1, "V")))
+               eng(p["unit"], "ohm"), eng(currents(p, vgn1), "A"), eng(vgn1, "V")))
     with open(path, "w") as f:
         f.write(netlist(sub, design, note, cards=sg13g2.Cards(pdk_root, tag=CARD_TAG)))
     log("%s: %d generators on two strings of %d and %d units, %d transistors" % (
@@ -614,7 +777,8 @@ def build(ip_dir, name, design, pdk_root=None, log=print):
     meas = measure(design, twins_dir, sub, name, pdk_root, log) if ngspice.available() else None
     record = dict(block="pred", process=PROCESS, subckt=sub, file=os.path.basename(path),
                   size=dict(matchers=[[sfx, cls, codes] for sfx, cls, codes in p["matchers"]], used=p["used"],
-                            up=p["up"], down=p["down"], unit=UNIT, transistors=len(t),
+                            up=p["up"], down=p["down"], unit=p["unit"], res_w=p["res_w"], transistors=len(t),
+                            **(dict(high=p["high"], kick=kick(p, vgn1)) if p["high"] else {}),
                             resistors=p["up"] + p["down"], c_loop=C_LOOP, c_top=C_TOP,
                             output_device=list(output_device(p, vgn1))),
                   measured=meas, layout=None)
@@ -634,14 +798,21 @@ def summary(record, design):
     """What a twin's record says, as text."""
     z, m = record["size"], record["measured"]
     lines = [record["subckt"],
-             "  generators        %d, each a switch a phase: %d switches, and two a level for the dither (%d levels: "
-             "steps %s)" % (len(z["matchers"]), sum(len(x[2]) for x in z["matchers"]), len(z["used"]),
+             "  generators        %d, each a switch a phase%s: %d switches, and two a level for the dither (%d levels: "
+             "steps %s)" % (len(z["matchers"]),
+                            ", twice over: for its own end's driver low and for it high" if z.get("high") else "",
+                            sum(len(x[2]) for x in z["matchers"]) * (2 if z.get("high") else 1), len(z["used"]),
                             ", ".join(str(c) for c in z["used"])),
              "  strings           %d and %d units of %s (a piece of polysilicon %s wide and %s long) from the "
-             "buffer's output to ground" % (z["up"], z["down"], eng(z["unit"], "ohm"), eng(RES_W, "m"), eng(RES_L, "m")),
+             "buffer's output to ground" % (z["up"], z["down"], eng(z["unit"], "ohm"), eng(z.get("res_w", RES_W), "m"),
+                                            eng(RES_L, "m")),
              "  buffer            a pair, a mirror and an output device %s wide; %s from its gate to the strings' "
              "top and %s from there to ground" % (eng(z["output_device"][0], "m"), eng(z["c_loop"], "F"),
                                                   eng(z["c_top"], "F"))]
+    if z.get("high"):
+        lines.append("  its own end       that end's data puts each output on the one set of levels or the other, "
+                     "two switches %s wide, and carries it there through %s from a gate's output"
+                     % (eng(OWN_W, "m"), eng(z["kick"], "F")))
     if not m:
         return "\n".join(lines + ["  not run           ngspice was not found"])
     a = m["at_rate"]
@@ -649,6 +820,12 @@ def summary(record, design):
     lines.append("  the strings' top  %s with the gain control at %s; in the integrators' first tick the highest "
                  "level is %s short of where it ends" % (eng(a["top"], "V"), eng(a["vgn"], "V"), eng(a["short"], "V")))
     lines.append("  supply            %s at %.4g V: %s" % (eng(a["supply"], "A"), a["vdd"], eng(a["power"], "W")))
+    if a.get("own_data"):
+        runs = [("typical", a)] + [(c, m["corners"][c]) for c in ("slow", "fast") if c in m["corners"]]
+        lines.append("  as its end sends  the outputs are behind the block's in going from one set to the other by %s"
+                     % ", ".join("%s (%s to %s) at the %s corner" % (
+                         eng(r["own_data"]["lag"], "s"), eng(r["own_data"]["least"], "s"), eng(r["own_data"]["most"], "s"), c)
+                         for c, r in runs))
     for corner in ("slow", "fast"):
         r = m["corners"].get(corner)
         if r:

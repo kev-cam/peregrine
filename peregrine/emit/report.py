@@ -17,6 +17,8 @@ def design_record(design):
         report=design.report,
         blocks=design.blocks,
         templates={"%d%d" % k: [float(x) for x in v] for k, v in sorted(design.levels.items())},
+        **({"templates_own": {"%d%d" % k: [[float(x) for x in v] for v in pair]
+                              for k, pair in sorted(design.levels_own.items())}} if design.levels_own else {}),
     )
 
 

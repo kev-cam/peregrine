@@ -73,7 +73,7 @@ MISSING = ("the clock multiplier from the reference to the bit clock",
            "the generators of the expected waveforms",
            "the references and the bias",
            "what calibrates the comparators",
-           "for both directions on one pair: the replica of the macro's own drive and its subtraction",
+           "for both directions on one pair: the expected waveforms' second set of levels, for the macro's own drive",
            "the wiring between the blocks, the pads and their protection")
 
 

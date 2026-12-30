@@ -1992,6 +1992,98 @@ What this is not:
   with a time constant of some 330 ps: enough for a tick of 312 ps and
   levels that change once a symbol, not for a tick of 16 ps.
 
+#### With its own end's data, for a link with both ends sending
+
+For a link generated with `--both` ("The model with both ends sending") the
+twin has each level twice, as it is with the receiver's own end's driver
+low and with it high, and that end's data says which:
+
+```sh
+./pgrin twin d2b pred          # d2b: the 200 Mb/s link generated with --bidir --both
+./pgrin check d2b --twin pred
+```
+
+- **The levels** of both sets are taps of the same two strings: ground and
+  seven lines, where the link with one end sending has four lines (steps
+  0, 4, 16 and 21 with the driver low, 30, 34, 46 and 50 with it high).
+- **A generator** has its phases' switches twice, to one node from the
+  levels with the driver low and to another from those with it high, and a
+  switch from each node to its output, one on the data and one on its
+  inverse: 64 switches for the phases and 8 for the data, 99 transistors
+  in all.
+- **A capacitor carries the output.** The data changes when its own clock
+  has it change, and the line's level goes with it in a driver's edge. A
+  line is a tap behind a switch: left to it, an output is 0.19 ns behind
+  the block's in getting to the other set (0.29 ns for the slowest of
+  them, and 0.28 and 0.44 ns at the slow corner). So 5.8 fF goes from the
+  data, a gate's output, to each output, and with the 24 fF taken to be on
+  an output it divides the supply to the step between the sets: the edge
+  itself carries the output there, and the lines have what is left to add.
+- **The strings are stiffer.** With nearly twice the lines to move at each
+  change of the dither, and levels up to the swing, the dither came to
+  3.0% where the block's is 4%; with units of resistor twice as wide
+  (82 ohm) it is 3.5%, and the strings take twice the current.
+
+On the bench this end's data changes every third symbol, in the middle of
+the integrators' window:
+
+| | typical | slow | fast |
+|---|---|---|---|
+| an output from the block's, a window's mean, where the data does not change | 1.0% of the highest level | 1.5% | 0.8% |
+| all the outputs together | -0.6% | -0.7% | -0.5% |
+| the dither (the block's is 4% each way) | 3.5% | 3.0% | 3.6% |
+| behind the block's as the data changes, the mean | 15 ps | 67 ps | -14 ps |
+| from one output and change to another | -6 to 41 ps | 35 to 96 ps | -32 to 7 ps |
+| the same over 32 twins with every part's error drawn, rms | 2.9 ps | 4.4 ps | 2.3 ps |
+| with the timing generator's edges as its layout has them: an output from the block's | 1.0% | 1.7% | 0.9% |
+| and behind the block's as the data changes | 28 ps | 97 ps | -11 ps |
+| supply | 256 uW | 230 uW | 283 uW |
+
+What it is behind by is what the capacitor leaves to the lines, and that
+goes with the supply (the slow corner's is a tenth lower, and the step the
+capacitor makes with it) and with what is on the output: 7 ps for each
+femtofarad more or less than the 24 it was sized for (-57 ps with 10 fF
+less, 83 ps with 10 fF more). An integrator's twin has 7 fF on that input;
+the rest is taken to be the wire, which a link of twins without a layout
+has not got, so `pgrin check` puts it on the outputs (13 fF beside the
+integrators' twin, 20 fF beside their blocks, which take nothing).
+
+In the link, with both ends sending (1800 symbols a run, 500 bits counted;
+every bit is right in each and none tagged):
+
+| as twins | the own end's edges at | the timing loop, from the design's | the gain control |
+|---|---|---|---|
+| nothing: the link of blocks | 0.5 of a symbol | -0.56% of a symbol | +0.90% |
+| the generators | 0, 0.25, 0.5, 0.75 | -0.89%, -0.97%, -0.94%, -0.92% | +1.41%, +1.14%, +1.31%, +1.58% |
+| the integrators | 0.5 | +1.60% | +1.80% |
+| the driver, at both ends | 0.5 | -0.93% | +2.28% |
+| the generators and the integrators | 0.5 | +1.44% | +1.56% |
+| the generators and the driver | 0.5 | -1.43% | +2.87% |
+| all of them: those three, the delay and the alignment loops, with the timing generator's edges as its layout has them | 0.5, 0.25 | +0.27%, +0.25% | +2.77%, +2.50% |
+| the same, with nothing put on the generators' outputs (the integrators' 7 fF alone, for capacitors sized for 24) | 0.5 | -0.41% | +0.69% |
+
+The integrators' twin has the line's level moving under it by more than the
+other end's symbol, in a driver's edge, and reads as it did with one end
+sending: 0.94 of the block's gain, within 1.6 mV rms. With the driver's
+twin at both ends the line is 7.3 mV rms from the engine's (1.8% of the
+swing), and the gain loop takes up what its levels are from the block's.
+With every twin the link takes in it at once, the integrators read 0.91 of
+the ideal integral within 3.2 mV rms and the timing moves over 0.13% and
+0.20% of a symbol: the comparators and the logic apart, that is the link
+in transistors with both ends sending, and every bit is right.
+
+What is on the outputs matters. The same runs with the generators' twin
+beside integrators as blocks and nothing put on its outputs, where the
+capacitors carry them more than twice too far: every bit still right, but
+the timing loop 4.3% of a symbol from the design's with the own end's edges
+inside the window (2.0% and 0.8% with them at 0 and at 0.75), and moving
+over 1.4% of a symbol as that end's data comes and goes.
+
+What this is not, beyond what the twin is not: a capacitor sized on a
+layout, as the integrators' are once they have one; and a twin whose step
+between the sets follows the line's. The capacitor's step is a share of
+the supply, the line's of the driver's swing.
+
 ### The delay ahead of the timing generator as a ramp and a comparator
 
 `pgrin twin DIR vcdl` writes the delay that the timing loop works. The
@@ -2450,12 +2542,71 @@ unterminated line takes 4 uW at this rate. At 4 Gb/s the same line gives
 
 What this is and is not. It is the engine's estimate with a bound for the
 echo, tested against a search over every place and against the dividers the
-line makes. The replica and its subtraction are not designed, and its noise
-is not counted. The model written (`vams/`) is of one direction with the
-other end's driver at rest: it has the line as both directions load it and
-no echo, so `pgrin check` checks that direction alone. A module of lanes,
-matchers with errors, trims and the repair are not worked out with both
-directions and are refused.
+line makes. Its noise is not counted. The model written (`vams/`) is of one
+direction with the other end's driver at rest, unless `--both` is given: it
+has the line as both directions load it and no echo, so `pgrin check` checks
+that direction alone. A module of lanes, matchers with errors, trims and the
+repair are not worked out with both directions and are refused.
+
+### The model with both ends sending
+
+`--both`, with `--bidir`, writes the model with both ends sending:
+
+```sh
+./pgrin gen --name d2b --rate 200M --process sg13g2 --length 2m --word 8 --ser tree --des tree --bidir --both --t-edge 50p
+./pgrin check d2b                                   # the receiver's own end sends a stream of its own
+./pgrin check d2b --own-at 0.25                     # its edges a quarter of a symbol after the other end's
+./pgrin check d2b --own-size 1.05 --own-late 250p   # the receiver's copy of it 5% too large and 250 ps late
+```
+
+Nothing is taken off the line. A matcher integrates the square of the line
+less an expected waveform, so what a receiver knows to be on the line can
+be put in the expected waveform as well as be taken off the line, and the
+line then goes to the integrators as it is, with no amplifier in its way.
+The receiver is given its own end's data (`own`), and each expected
+waveform has its levels twice: as the line has them with this end's driver
+low, and with it high. The data takes a generator's output from the one set
+to the other with the driver's edge, when this end's clock has it change,
+wherever in the other end's symbol that is. Each set is in whole steps of
+its own, so the two need not be one set moved: a driver whose resistance
+is not the same high as low does not make them so.
+
+In the testbench the receiver's end has a serializer and a driver of its
+own on the receiver's pad, sending a PRBS9 stream on a clock of its own,
+and the line ends in that driver, not in a resistor to mid-swing. The
+stream from the other end is checked as before. The other end's receiver
+is not in the model: the link is the same from there.
+
+For the 200 Mb/s link (`d2b` above; 450 bits counted in each run):
+
+| run | bits wrong | the timing loop, from the design's | the gain control |
+|---|---|---|---|
+| the own end's edges half a symbol after the other end's | 0 | -0.54% of a symbol | +1.14% |
+| at each eighth of a symbol, 0 to 7/8 | 0 in each | -0.37% to -0.59% | +0.86% to +1.18% |
+| generators that take no notice of their own end (`--own-size 0`) | 189 | | |
+| the step between the sets 2% small, and 2% large | 0, 0 | -0.60%, -0.50% | +1.54%, +0.65% |
+| 5% small, and large | 0, 0 | -0.91%, -0.45% | +1.88%, +0.07% |
+| 10% small, and large | 0, 0 | -1.57%, -0.44% | +2.49% (past the check's 2%), -1.08% |
+| the data 100 ps late to the generators, and early (0.02 of a symbol) | 0, 0 | -0.60%, -0.68% | +0.61%, +0.99% |
+| 250 ps (0.05 of a symbol) | 0, 0 | -1.80%, -1.54% | -0.89%, +0.02% |
+| 500 ps (0.1 of a symbol) | 18, 6 | | |
+
+The line is the engine's: the pad is within 0.25 mV rms (0.06% of the
+swing) of the other end's symbols and this end's own drive together as the
+engine has them, the own drive 117 mV rms of it and the larger of the two.
+The loops rest half a percent of a symbol and a percent of the gain from
+where the design has them, which is the levels': a step is 7.9 mV, and each
+set is rounded to it by itself. The gain loop scales both sets as one, so a
+step between them that is wrong moves it, and it takes most of that up:
+at 10% the bits are still right. The data's timing is what has to be kept:
+right at 0.05 of a symbol, wrong at 0.1.
+
+What this is not. The engine's margin for both directions is the bound it
+was, not worked out again with these levels. The two ends' swings are
+taken to be alike: nothing finds the step between the sets from the line
+(the gain loop has one control). The generators' twin with its own end's
+data is in its section; a driver that holds its resistance, and the
+receiver's data as a circuit from its driver's, are not built.
 
 ## A link as a hard macro
 
@@ -2552,7 +2703,7 @@ in it, one and both.
 | Expected-waveform generators, four | transistors, one circuit for the four: a buffer, two strings of resistors, switches; no layout | in the link in the four blocks' place, and with the timing generator's edges at the three corners; its outputs within 1.6% of the blocks' at the three corners; with every part's error drawn, 32 twins a corner, all its levels together 0.9% rms, which the gain loop takes up (in the link with three of those twins, to a tenth of a percent of where the bench says), and one output against the others 0.05% of the highest level; 0.14 mW |
 | The delay ahead of the timing generator | transistors: a ramp and a comparator behind a follower; no layout | in the link; 2.08 ns a volt of the control as the block, at the three corners; its edge 0.6 ns later than the block's, which the receiver's clock is given; with every part's error drawn, 32 twins a corner, the edge 0.8% of a symbol rms from twin to twin, which the timing loop takes up (in the link with two of those twins, to 0.05% of a symbol of where the bench says), and the slope 2% rms; 0.16 mW |
 | The alignment loops | transistors: four holds and two switched-capacitor integrators whose capacitors are turned over each round, on a ring of flip-flops; no layout | in the link, every bit right, its loops at rest within 0.03% of a symbol and 0.05% of where the blocks' are; off by 0.03 to 0.20 mV of the block's error at the three corners with its parts alike, and by 0.7 to 1.0 mV rms over 32 twins at each corner with every part's error drawn; the four of those twins furthest off, in the link: every bit right, the timing 1.3% of a symbol from the design's at the most and the gain control 2.7%; 0.34 mW |
-| Replica of the end's own drive | none | the engine's bound: 2% and 0.02 UI off |
+| The end's own drive at its receiver | in the expected-waveform generators (`--both`): each level twice, for that end's driver low and high, its data between them; blocks, and the generators' twin with them | in the link with both ends sending (`d2b`), as blocks and with the generators' twin: every bit right wherever in the symbol the own end's edges fall; the twin's outputs 15, 67 and -14 ps behind the block's at the three corners as that end's data changes; 0.26 mW for the generators then; with every twin in the link, every bit right, the timing 0.3% of a symbol from the design's |
 | Clock from the 25 MHz reference | none | |
 | Bias currents, the supply at the swing, the comparators' reference | ideal sources inside the twins | |
 | What finds the comparators' trims; pads and their protection | none | |
@@ -3342,9 +3493,10 @@ which `pgrin twin` puts in the `twins` directory).
   for a layout, a netlist with no devices. The first one being filled is the
   200 Mb/s link of `contrib/ethercat`; "A link as a hard macro" lists what
   of it is a circuit and what is not.
-- Both directions on a line beyond the engine's estimate: the replica of a
-  driver's own drive and its subtraction as circuits, the Verilog-AMS model
-  with both ends sending, and modules, trims and repair with it.
+- Both directions on a line beyond the model with both ends sending
+  (`--both`): the engine's margin with the two sets of levels in it, a
+  driver that holds its resistance, something that finds the step between
+  the sets from the line, and modules, trims and repair with it.
 - The timing generator beyond its twin. With its edges every bit of the
   link is right, and the link passes at the three corners with the
   generators' twin, which leaves an output between two levels where two

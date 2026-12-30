@@ -129,7 +129,12 @@ def _link_arguments(p):
                         "other end's driver ends the line (a termination given is not used), the symbols "
                         "arrive at half the size, and what a receiver's replica leaves of its own "
                         "end's drive (--echo-gain, --echo-skew) is taken off the margin.  For a lane on "
-                        "its own; the model written is of one direction with the other quiet")
+                        "its own; the model written is of one direction with the other quiet, unless "
+                        "--both is given")
+    p.add_argument("--both", action="store_true",
+                   help="with --bidir: the model written has both ends sending.  The receiver is given its "
+                        "own end's data, and each expected waveform has its levels twice, for that end's "
+                        "driver low and for it high")
 
 
 def _spec(args):
@@ -146,6 +151,8 @@ def _spec(args):
         kw["track"] = True
     if getattr(args, "bidir", False):
         kw["bidir"] = True
+    if getattr(args, "both", False):
+        kw["both"] = True
     if args.ser:
         kw["ser"] = args.ser
     if args.des:
@@ -356,7 +363,9 @@ def cmd_check(args):
                 xskew=parse_si(args.xskew, "s") if args.xskew else 0.0, hold=args.hold,
                 drift=parse_si(args.drift, "s") if args.drift else 0.0,
                 noise=parse_si(args.noise, "V") if args.noise else 0.0, pattern=args.pattern, late=late, early=early,
-                ticks=ticks, levels=args.levels, nodes=args.nodes)
+                ticks=ticks, levels=args.levels, nodes=args.nodes,
+                own_at=args.own_at, own_late=parse_si(args.own_late, "s") if args.own_late else 0.0,
+                own_size=args.own_size if args.own_size is not None else 1.0)
     print(format_result(res))
     return 0 if res["ok"] else 1
 
@@ -436,6 +445,15 @@ def main(argv=None):
                                    "transmitter's, e.g. 3f: lanes that keep their own timing (--track) "
                                    "must follow it")
     p.add_argument("--xskew", help="the neighbouring lanes' clock offset, e.g. 4p")
+    p.add_argument("--own-at", type=float, metavar="FRACTION",
+                   help="a link with both ends sending (--both): where in a symbol of the other end's the "
+                        "receiver's own end's driver changes, as a fraction of a symbol (default 0.5)")
+    p.add_argument("--own-late", metavar="TIME",
+                   help="and how much later than its own end's driver the receiver is given that driver's "
+                        "data, e.g. 100p; -100p for earlier")
+    p.add_argument("--own-size", type=float, metavar="MULTIPLE",
+                   help="and the step between the two sets of levels of the expected waveforms as a "
+                        "multiple of what it is made with, e.g. 1.02")
     p.add_argument("--hold", action="store_true",
                    help="leave the alignment loops where they start, as in a lane whose alignment "
                         "is set by another's: a clock offset then stays in")

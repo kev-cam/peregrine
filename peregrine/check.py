@@ -22,7 +22,7 @@ from scipy.signal import fftconvolve
 
 from . import __version__, rawfile
 from . import pattern as test_pattern
-from .emit.vams import ser_latency
+from .emit.vams import matcher_names, ser_latency
 from .engine import design_link
 from .spec import LinkSpec, eng
 
@@ -124,7 +124,9 @@ def mean_levels(text):
     phase gives while two switches are closed."""
     phases = sorted(set(re.findall(r"`PGRIN_S\((ph\d+)\)", text)), key=lambda x: int(x[2:]))
     total = " + ".join("`PGRIN_S(%s)" % x for x in phases)
-    new, n = re.subn(r"(\+ l\d+ \* `PGRIN_S\(ph\d+\)\));\n  end",
+    # (a level, or where both ends send the level its own end's data picks of two)
+    new, n = re.subn(r"(\+ (?:l\d+|\(l\d+ \+ \(h\d+ - l\d+\) \* \(0\.5 \+ gown \* \(V\(x\) - 0\.5\)\)\)) "
+                     r"\* `PGRIN_S\(ph\d+\)\));\n  end",
                      lambda m: "%s\n              / max(0.5, %s);\n  end" % (m.group(1), total), text)
     if n != 1 or not phases:
         raise ValueError("not an expected-waveform generator's block as pgrin writes it")
@@ -133,7 +135,7 @@ def mean_levels(text):
 
 def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, keep=False,
           timeout=900.0, xskew=0.0, hold=False, drift=0.0, noise=0.0, pattern=False, late=0.0, ticks=None,
-          levels="sum", early=0.0, nodes=None):
+          levels="sum", early=0.0, nodes=None, own_at=None, own_late=0.0, own_size=1.0):
     """Run the link testbench of an IP and compare it with the design.
 
     symbols, settle: symbols to send, and how many of them pass before errors
@@ -193,6 +195,16 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         what a timing generator's phases that overlap do to a generator
         made of a resistor string and switches, where the blocks as they
         are written would have two levels at once.
+    own_at, own_late, own_size: for a link whose model has both ends sending
+        (--both).  own_at: where in a symbol of the other end's the
+        receiver's own end's driver changes, at the receiver's pad, as a
+        fraction of a symbol after the other end's edge leaves its driver
+        (0.5 unless given: the two ends' clocks are what they are, and it
+        may be anywhere).  own_late: seconds the receiver is given its own
+        end's data later than that end's driver is (negative: earlier).
+        own_size: the step between the generators' two sets of levels as a
+        multiple of what they are made with (0: the generators take no
+        notice of their own end).
     timeout: seconds of wall-clock time the simulation may take.
     Returns a dict; res["ok"] is the verdict.
     """
@@ -228,6 +240,19 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
             raise ValueError("%s is a module: the generators' twin is tried in a lane alone" % name)
         if levels != "sum":
             raise ValueError("levels is for the generators' blocks: their twin is in their place")
+        if own_size != 1.0:
+            raise ValueError("own_size is for the generators' blocks: their twin is in their place")
+    if not s.both and (own_at is not None or own_late or own_size != 1.0):
+        raise ValueError("%s's model has one end sending: generate it with --bidir --both for the "
+                         "receiver's own end to send too" % name)
+    if s.both:
+        own_at = 0.5 if own_at is None else own_at
+        if not 0.0 <= own_at < 1.0:
+            raise ValueError("own_at is a fraction of a symbol, from 0 to under 1")
+        if abs(own_late) >= 0.25 * design.ui:
+            raise ValueError("own_late is under a quarter of a symbol either way")
+        if own_size < 0.0:
+            raise ValueError("own_size is a multiple, 0 or more")
     track = bool(module and s.track)
     if track and hold:
         raise ValueError("%s's lanes keep their own timing: there is no shared alignment to hold" % name)
@@ -283,6 +308,9 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
         ctl = os.path.join(hdir, "vcsAD.init")
         if swing is not None:
             _edit(cells, r"^(x1 d pad %s_drv)$" % re.escape(name), r"\1 swing=%.9g" % swing)
+        if s.both and own_size != 1.0:
+            for _, _, sfx in matcher_names(design):
+                _edit(cells, r"^(x1 [^\n]* %s_pred%s)$" % (re.escape(name), sfx), r"\1 gown=%.9g" % own_size)
         if levels == "mean":
             made = 0
             for f in sorted(os.listdir(os.path.join(work, "vams"))):
@@ -315,6 +343,15 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                     f.write(text)
                 with open(os.path.join(hdir, "shells.v"), "a") as f:
                     f.write(shell)
+                if s.both:
+                    # The twin's capacitors that carry its outputs from one set of levels to the
+                    # other are sized for what is on an output, and a link without a layout has
+                    # not all of it: the twin's file has the twin with the rest on.
+                    with open(path) as f:
+                        has = set(re.findall(r"^\.subckt (\S+)", f.read(), re.M))
+                    loaded = pred_sg13g2.wired(subckt, (name + "_dint") in twins)
+                    if loaded in has:
+                        subckt = loaded
                 _edit(ctl, r"^(choose [^\n]*;)$", "\\1\nuse_spice -cell %s:%s;" % (block, subckt))
             else:
                 if block == name + "_sync":
@@ -348,6 +385,15 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                "+define+PGRIN_SKEW_FS=%d" % int(round((skew + late - early) * 1e15))]
         if design.xpulses and not module:
             cmd.append("+define+PGRIN_XSKEW_FS=%d" % int(round(xskew * 1e15)))
+        if s.both:
+            # The own end's data reaches its driver a quarter of a symbol after its clock (the
+            # testbench's delay, there so that the receiver can have it earlier than the driver).
+            # A driver's twin brings the line later than the block does, at this end as at the
+            # other: the receiver has its own end's data that much later too.
+            ui_fs = int(round(design.ui * 1e15))
+            cmd.append("+define+PGRIN_OWN_FS=%d" % (int(round(own_at * ui_fs)) - ui_fs // 4))
+            cmd.append("+define+PGRIN_OWN_LATE_FS=%d" % int(round((own_late + late) * 1e15)))
+            res.update(own_at=own_at, own_late=own_late, own_size=own_size)
         if hold:
             cmd.append("+define+PGRIN_HOLD=1")
         if pattern:
@@ -547,6 +593,13 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                 xt = sum(fftconvolve(xup, x)[:len(up)] for x in design.xpulses)
                 model = model + np.interp(tt - xskew, tt, xt, left=0.0)
                 res.update(xtalk_rms=float(np.sqrt(np.mean(xt[tt > (30 + lat) * ui] ** 2))))
+            if s.both:
+                # The receiver's own end sends its PRBS9 stream, its edges own_at of a symbol late.
+                oup = np.zeros(len(up))
+                oup[::design.osr] = 2.0 * _after(lat, _prbs(nsym, 9, 5, 0x0A7)) - 1.0
+                oe = fftconvolve(oup, design.echo["own"])[:len(up)]
+                model = model + np.interp(tt - own_at * ui, tt, oe, left=0.0)
+                res.update(own_rms=float(np.sqrt(np.mean(oe[tt > (30 + lat) * ui] ** 2))))
             got = np.interp(half + late + tt, t, col("chan_b"))
             skip = (tt > (30 + lat) * ui) & (half + late + tt < t[-1])
             rms = float(np.sqrt(np.mean((got[skip] - model[skip]) ** 2)))
@@ -558,8 +611,10 @@ def check(ip_dir, symbols=None, settle=None, skew=0.0, swing=None, twins=None, k
                     "rms difference from the engine's waveform %s (%.2f%% of the swing)%s%s"
                     % (eng(rms, "V"), 100.0 * rms / s.swing,
                        ", taken %s later" % eng(late, "s") if late else "",
-                       "; the neighbours' crosstalk in it is %s rms" % eng(res["xtalk_rms"], "V")
-                       if "xtalk_rms" in res else ""))
+                       ("; the neighbours' crosstalk in it is %s rms" % eng(res["xtalk_rms"], "V")
+                        if "xtalk_rms" in res else "")
+                       + ("; this end's own drive in it is %s rms" % eng(res["own_rms"], "V")
+                          if "own_rms" in res else "")))
         res["ok"] = all(ok for _, ok, _ in res["checks"])
         return res
     finally:

@@ -309,6 +309,15 @@ def dc_gain(spec):
     return spec.r_end / (spec.r_tx + spec.r_per_m * spec.length + spec.r_end)
 
 
+def own_level(spec):
+    """Where a line carries both directions: how far a receiver's pad is from
+    its resting level, either way, for its own end's driver at a level and
+    the other end's at rest (V, settled): the driver's own half swing as the
+    line and the other end's driver divide it."""
+    r_far = spec.r_per_m * spec.length + spec.r_end
+    return 0.5 * spec.swing * r_far / (spec.r_tx + r_far)
+
+
 def rest_level(spec):
     """Receiver pad voltage midway between the two symbols' settled levels."""
     if spec.r_end <= 0:

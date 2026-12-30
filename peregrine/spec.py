@@ -127,6 +127,9 @@ class LinkSpec:
                                      # listens, taking a replica of its own drive off what it hears
     echo_gain: float = 0.02          # relative error of that replica's size
     echo_skew: float = 0.02          # UI, and how far it is from its drive in time
+    both: bool = False               # with bidir: the model written has both ends sending, and the
+                                     # expected waveforms take their own end's data: a set of levels
+                                     # for that end's driver low and one for it high
     lanes: int = 1                   # lanes of a module on one timing generator and one alignment
     mm_offset: float = 0.0           # V rms, offset of a matcher's reading (its comparator's included)
     mm_gain: float = 0.0             # rms, relative error of a matcher's gain
@@ -346,6 +349,8 @@ class LinkSpec:
             raise ValueError("lane_skew must be between 0 and 0.25 UI")
         if not 0.0 <= self.echo_gain < 0.5 or not 0.0 <= self.echo_skew <= 0.25:
             raise ValueError("echo_gain is a fraction under 0.5 and echo_skew at most 0.25 UI")
+        if self.both and not self.bidir:
+            raise ValueError("both ends sending (both) is for a line that carries both directions (bidir)")
         if self.bidir and (self.lanes > 1 or self.mismatch or self.trim_steps > 0 or self.repair > 0):
             # A module's analysis (lanes.py) does not have the echo in it yet.
             raise ValueError("both directions on a line (bidir) are worked out for a lane on its own: "

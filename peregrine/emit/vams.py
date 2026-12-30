@@ -357,7 +357,7 @@ endmodule
     for line in nodes:
         ends.append("    I(%s) <+ ddt(ctx * V(%s));" % (line[0], line[0]))
         ends.append("    I(%s) <+ ddt(crx * V(%s));" % (line[-1], line[-1]))
-        if s.r_end > 0:
+        if s.r_end > 0 and not (s.both and line is nodes[0]):
             ends.append("    I(%s) <+ (V(%s) - vterm) / rterm;" % (line[-1], line[-1]))
     internal = [x for line in nodes for x in line[1:-1]] + [line[-1] for line in nodes[1:]]
     ports = "a, b, a1, a2" if coupled else "a, b"
@@ -397,9 +397,13 @@ endmodule
            mutual=("\n  parameter real cmseg = %s;               // to each neighbour"
                    "\n  parameter real lmseg = %s;" % (num(ch["cm"]), num(ch["lm"])) if coupled else ""),
            rterm=num(s.r_end if s.r_end > 0 else 1.0), vterm=num(s.v_end),
-           both=("\n  // The line carries both directions: each pad has a driver and a receiver on it,"
+           both=("" if not s.bidir else
+                 "\n  // The line carries both directions: each pad has a driver and a receiver on it,"
+                 "\n  // and what ends the line at b is the driver there, which is not in this block:"
+                 "\n  // the testbench has it, sending as the one at a does." if s.both else
+                 "\n  // The line carries both directions: each pad has a driver and a receiver on it,"
                  "\n  // and what ends the line at b is the driver there, at rest at mid-swing.  This"
-                 "\n  // model is of one direction with the other quiet." if s.bidir else ""),
+                 "\n  // model is of one direction with the other quiet."),
            body="\n".join(body), ends="\n".join(ends))
 
     # ------------------------------------------- expected-waveform generators
@@ -408,6 +412,46 @@ endmodule
         lv = design.levels[(ctx, sym)]
         cls = timing_class(s.history, ctx, sym)
         what = ("symbol %d" % sym) if not s.history else ("symbol %d after a %d" % (sym, ctx))
+        if s.both:
+            lo, hi = design.levels_own[(ctx, sym)]
+            out["%s_pred%s.vams" % (n, sfx)] = _header(
+                design, ("%s_pred%s" % (n, sfx), "expected waveform of " + what), "Analog") + _ANALOG_TOP + """\
+// The waveform the line is expected to follow over one symbol, as {k} levels
+// selected in turn by the one-hot phases.  The line carries this end's own
+// drive too, so each level is there twice: as it is with this end's driver
+// low (l) and with it high (h), and `own`, this end's data, takes the output
+// from the one to the other with its driver's edge.  The levels come from
+// the channel ({bits}).  The alignment loops scale it (vgn, and the dither
+// gd) and its phases arrive {cls}.
+module {n}_pred{sfx} ({ports}, own, gd, vgn, out);
+  input {ports}, own, gd, vgn;
+  output out;
+  electrical {ports}, own, gd, vgn, out;
+  electrical x;                               // this end's drive, from 0 to 1
+  parameter real vdd  = {vdd};
+{levels}
+  parameter real tau  = {tau} from (0:inf);   // its driver's edge time constant
+  parameter real gown = 1.0;                  // the step between the two sets, against what it is made as
+  parameter real eps  = {eps};                // amplitude dither, relative
+  parameter real vgn1 = {vgn1};               // vgn that gives the levels as written
+  analog begin
+    I(x) <+ ddt(1.0e-3 * tau * V(x)) + 1.0e-3 * (V(x) - `PGRIN_S(own));
+    V(out) <+ (V(vgn) / vgn1) * (1.0 + eps * (2.0 * `PGRIN_S(gd) - 1.0))
+              * ({sumexpr});
+  end
+endmodule
+""".format(n=n, sfx=sfx, k=k, ports=", ".join(phs), vdd=num(s.vdd),
+           bits=("%d-bit steps of %s" % (s.template_bits, eng(full_scale(s) / (2 ** s.template_bits - 1), "V"))
+                 if s.template_bits else "not quantised"),
+           cls={"late": "%d tick late" % s.skew_ticks, "early": "%d tick early" % s.skew_ticks,
+                "nom": "on time"}[cls],
+           levels="\n".join("  parameter real l%d   = %s;\n  parameter real h%d   = %s;" % (i, num(a), i, num(c))
+                            for i, (a, c) in enumerate(zip(lo, hi))),
+           tau=num(b["pred"]["own"]["tau"]), eps=num(b["pred"]["eps"]), vgn1=num(b["pred"]["vgn_unit"]),
+           sumexpr="\n                 + ".join(
+               "(l%d + (h%d - l%d) * (0.5 + gown * (V(x) - 0.5))) * `PGRIN_S(ph%d)" % (i, i, i, i)
+               for i in range(k)))
+            continue
         out["%s_pred%s.vams" % (n, sfx)] = _header(
             design, ("%s_pred%s" % (n, sfx), "expected waveform of " + what), "Analog") + _ANALOG_TOP + """\
 // The waveform the line is expected to follow over one symbol, as {k} levels
@@ -800,7 +844,8 @@ endmodule
         cls = timing_class(hist, ctx, sym)
         bus = {"late": "ph_l", "early": "ph_e", "nom": "ph_n"}[cls]
         conn = ", ".join(".ph%d(%s[%d])" % (i, bus, i) for i in range(k))
-        inst.append("  %s_pred%s u_pred%s (%s,\n      .gd(gd), .vgn(vgn), .out(e%s));" % (n, sfx, sfx, conn, sfx))
+        inst.append("  %s_pred%s u_pred%s (%s,\n      %s.gd(gd), .vgn(vgn), .out(e%s));"
+                    % (n, sfx, sfx, conn, ".own(own), " if s.both else "", sfx))
         inst.append("  %s_dint u_dint%s (.inp(pad), .tpl(e%s), .en(en), .rst(rst), .out(d%s));" % (n, sfx, sfx, sfx))
     for ctx in design.contexts:
         inst.append("  %s_cmp   u_cmp%d  (.p(d%d0), .n(d%d1), .out(c[%d]));" % (n, ctx, ctx, ctx, ctx))
@@ -812,10 +857,10 @@ endmodule
 // {nm} matchers: an expected-waveform generator and a difference integrator
 // for each symbol{histnote}.  The comparators rank them, {n}_des decides, and
 // {n}_sync keeps the timing (vph, through {n}_vcdl) and the amplitude (vgn)
-// of the expected waveforms on the line's.
-module {n}_rx (pad, clk, init, sync_en, coarse, bitv, bclk, dub, rdata, rdub, rvalid, vph, vgn);
+// of the expected waveforms on the line's.{ownnote}
+module {n}_rx (pad, clk, init, sync_en, coarse, {own}bitv, bclk, dub, rdata, rdub, rvalid, vph, vgn);
   inout pad;
-  input clk, init, sync_en;
+  input clk, init, sync_en{iown};
   input [7:0] coarse;
   output bitv, bclk, dub, rvalid;
   output [{wm1}:0] rdata, rdub;
@@ -843,6 +888,9 @@ module {n}_rx (pad, clk, init, sync_en, coarse, bitv, bclk, dub, rdata, rdub, rv
 endmodule
 """.format(n=n, nm=len(m), wm1=s.word - 1, km1=k - 1, cm1=len(design.contexts) - 1,
            histnote=(" after each previous symbol" if hist else ""),
+           ownnote=("\n// `own` is what this end's own driver is given: the line carries that too, and the"
+                    "\n// generators have it in what they expect." if s.both else ""),
+           own="own, " if s.both else "", iown=", own" if s.both else "",
            anets=", ".join(analog_nets), inst="\n".join(inst), rise=rise, fall=fall)
 
     out[n + "_tb.vams"] = _testbench(design)
@@ -907,13 +955,57 @@ def _testbench(design):
 """.format(w=s.word, half=half, first=first,
            xclock=clock("clk_x", "xgo"), xtake=("always @(negedge xclk) if (xnext && xgo) next_xword;" if tree
                                                  else "always @(posedge clk_x) if (xnext) next_xword;")))
+    # Both ends sending: the receiver's own end has a serializer and a driver
+    # too, on the receiver's pad, with a stream and a clock of their own.  Its
+    # data goes to the driver and to the receiver, each after a delay, so
+    # that the receiver can be given it early as well as late.
+    base = ui_fs // 4
+    otext = dict(ohelp="", odef="", odecl="", oinst="", ogen="", oport="", onote="")
+    if s.both:
+        otext = dict(
+            onote="  The receiver's own end sends as well, on\n// the receiver's pad: a PRBS9 stream that "
+                  "nothing checks, there for the receiver to\n// have on its line.",
+            ohelp="//   PGRIN_OWN_FS    the clock of the receiver's own end: its offset from the transmitter's, fs.\n"
+                  "//                   Its driver's edges are at the receiver's pad a quarter of a symbol and\n"
+                  "//                   this after the other end's.\n"
+                  "//   PGRIN_OWN_LATE_FS  how much later than its own end's driver the receiver is given that\n"
+                  "//                   driver's data, fs; negative: earlier\n",
+            odef="`ifndef PGRIN_OWN_FS\n `define PGRIN_OWN_FS %d\n`endif\n"
+                 "`ifndef PGRIN_OWN_LATE_FS\n `define PGRIN_OWN_LATE_FS 0\n`endif\n" % (ui_fs // 4),
+            odecl="  reg clk_own = 1'b0;\n  reg [{wm1}:0] odata = 0;\n  reg [8:0] olfsr = 9'h0a7;\n"
+                  "  wire onext, d_own{ow};\n  reg d_drv = 1'b0, d_rep = 1'b0;\n".format(
+                      wm1=s.word - 1, ow=", oclk;\n  reg ogo = 1'b0" if tree else ""),
+            oinst="  // The receiver's own end: its serializer, and its driver on the receiver's pad.\n"
+                  "  {n}_ser  u_sero (.clk(clk_own), .tdata(odata), .tnext(onext),{c} .d(d_own));\n"
+                  "  {n}_drv  u_drvo (.d(d_drv), .pad(pad_rx));\n".format(n=n, c=" .tclk(oclk)," if tree else ""),
+            oport=" .own(d_rep),",
+            ogen="""  // The own end's words: PRBS9 (x^9 + x^5 + 1).
+  task next_oword;
+    begin
+      for (i = 0; i < {w}; i = i + 1) begin
+        odata[i] = olfsr[8] ^ olfsr[4];
+        olfsr = {{olfsr[7:0], olfsr[8] ^ olfsr[4]}};
+      end
+    end
+  endtask
+  initial {first}next_oword;
+  initial begin
+    #({half} + `PGRIN_OWN_FS) ;
+    {oclock}
+  end
+  {otake}
+  always @(d_own) d_drv <= #({base}) d_own;
+  always @(d_own) d_rep <= #({base} + `PGRIN_OWN_LATE_FS) d_own;
+""".format(w=s.word, half=half, first=first, base=base,
+           oclock=clock("clk_own", "ogo"), otake=("always @(negedge oclk) if (onext && ogo) next_oword;" if tree
+                                                   else "always @(posedge clk_own) if (onext) next_oword;")))
     return _header(design, (n + "_tb", "link testbench"), "Testbench") + """`timescale 1fs/1fs
 
 // A PRBS7 stream through {n}_tx, the channel and {n}_rx, checked against
-// itself.{treenote}{dtreenote}  Plusargs are not used: the defines below set the run.
+// itself.{treenote}{dtreenote}{onote}  Plusargs are not used: the defines below set the run.
 //   PGRIN_UI_FS     symbol period, fs
 //   PGRIN_SKEW_FS   receiver clock offset from the transmitter's, fs
-{xhelp}//   PGRIN_COARSE    receiver coarse tick (the generator's value by default)
+{xhelp}{ohelp}//   PGRIN_COARSE    receiver coarse tick (the generator's value by default)
 //   PGRIN_NSYM      symbols to send
 //   PGRIN_SETTLE    symbols before errors count
 //   PGRIN_HOLD      defined: the alignment loops stay where they start, as in
@@ -921,7 +1013,7 @@ def _testbench(design):
 {pathelp}`ifndef PGRIN_SKEW_FS
  `define PGRIN_SKEW_FS 0
 `endif
-{xdef}`ifndef PGRIN_COARSE
+{xdef}{odef}`ifndef PGRIN_COARSE
  `define PGRIN_COARSE {coarse}
 `endif
 `ifndef PGRIN_NSYM
@@ -938,7 +1030,7 @@ module {n}_tb;
   wire tnext, {wtclk}bitv, bclk, dub, rvalid;{tgo}
   wire [{wm1}:0] rdata, rdub;
   wire [7:0] coarse = `PGRIN_COARSE;
-{xdecl}`ifdef __VAMS_ENABLE__
+{xdecl}{odecl}`ifdef __VAMS_ENABLE__
   electrical pad_tx, pad_rx, vph, vgn{xnets};
 `else
   wire pad_tx, pad_rx, vph, vgn{xnets};
@@ -947,8 +1039,8 @@ module {n}_tb;
   integer nbits = 0, nerr = 0, ndub = 0, nones = 0, seen = 0;
 {worddecl}{patdecl}
   {n}_tx   u_tx   (.clk(clk_tx), .tdata({tword}), .tnext(tnext),{ctclk} .pad(pad_tx));
-{xinst}  {n}_chan u_chan (.a(pad_tx), .b(pad_rx){xports});
-  {n}_rx   u_rx   (.pad(pad_rx), .clk(clk_rx), .init(init), .sync_en(sync_en), .coarse(coarse),
+{xinst}{oinst}  {n}_chan u_chan (.a(pad_tx), .b(pad_rx){xports});
+  {n}_rx   u_rx   (.pad(pad_rx), .clk(clk_rx), .init(init), .sync_en(sync_en), .coarse(coarse),{oport}
       .bitv(bitv), .bclk(bclk), .dub(dub), .rdata(rdata), .rdub(rdub), .rvalid(rvalid),
       .vph(vph), .vgn(vgn));
 
@@ -972,7 +1064,7 @@ module {n}_tb;
     forever begin clk_rx = 1'b1; #({half}) clk_rx = 1'b0; #({ui} - {half}) ; end
   end
   {take}
-{xgen}  initial begin
+{xgen}{ogen}  initial begin
     #(6 * {ui}) init = 1'b0;
 `ifndef PGRIN_HOLD
     #(6 * {ui}) sync_en = 1'b1;
@@ -1058,4 +1150,4 @@ module {n}_tb;
                    "`else\n"
                    "      if (wseen >= 7 && rdata[j] !== (wchk[6] ^ wchk[5])) nwerr = nwerr + 1;\n"
                    "`endif\n".format(o1=order, o=order - 1, t=tap - 1))) if dtree else ""),
-           **xtext)
+           **xtext, **otext)
