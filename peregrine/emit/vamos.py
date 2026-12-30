@@ -38,8 +38,11 @@ def emit_harness(design, block_files, texts=None):
     texts = texts or emit_blocks(design)
     analog = [f for f in block_files
               if f.endswith(".vams") and re.search(r"^\s*analog\b", texts[f], re.M)]
-    digital = [f for f in block_files if f.endswith(".v")]
+    # (the frames' own testbench is logic alone and has its own script)
+    digital = [f for f in block_files if f.endswith(".v") and not f.endswith("_net_tb.v")]
+    framed = [f for f in digital if re.search(r"_(ftx|frx|conn|net_line)\.v$", f)]
     structural = [f for f in block_files if f.endswith(".vams") and f not in analog]
+    conn_tb = [f for f in structural if f.endswith("_conn_tb.vams")]
 
     shells, cells, uses = [], [], []
     for f in analog:
@@ -70,21 +73,54 @@ def emit_harness(design, block_files, texts=None):
         "map_by_node r=20 node=*;\n"
         % (n, n, "\n".join(uses), num(s.vdd), num(design.t_ctl), num(s.vdd / 2), num(s.vdd / 2)),
         0o644)
-    links = "\n".join('ln -sf "../vams/%s" "%s"' % (f, f[:-5] + ".v") for f in structural)
-    out["run.sh"] = ("""#!/bin/sh
-# Compile and run the link testbench of '%(n)s' on vamos (nvc + VACASK).
-# Usage: ./run.sh [+define+PGRIN_NSYM=1000 ...]
+    def script(what, usage, top, digital_files, structural_files, more=""):
+        links = "\n".join('ln -sf "../vams/%s" "%s"' % (f, f[:-5] + ".v") for f in structural_files)
+        return ("""#!/bin/sh
+# Compile and run %(what)s on vamos (nvc + VACASK).
+# Usage: %(usage)s
 # vamos must be on PATH, or VAMOS must name it.
 set -e
 cd "$(dirname "$0")"
 VAMOS=${VAMOS:-vamos}
 # vamos takes Verilog names: the structural modules are linked as .v.
 %(links)s
-"$VAMOS" -vcs-ams -sverilog "$@" \\
+"$VAMOS" -vcs-ams %(more)s-sverilog "$@" \\
     %(files)s \\
-    shells.v -top %(n)s_tb
+    shells.v -top %(top)s
 ./simv
-""" % dict(n=n, links=links,
-           files=" ".join(["../vams/" + f for f in digital] + [f[:-5] + ".v" for f in structural])),
-        0o755)
+""" % dict(what=what, usage=usage, links=links, more=more, top=top,
+           files=" ".join(["../vams/" + f for f in digital_files] + [f[:-5] + ".v" for f in structural_files])),
+                0o755)
+
+    out["run.sh"] = script("the link testbench of '%s'" % n, "./run.sh [+define+PGRIN_NSYM=1000 ...]", n + "_tb",
+                           [f for f in digital if f not in framed], [f for f in structural if f not in conn_tb])
+    if conn_tb:
+        out["run_conn.sh"] = script(
+            "the connection's testbench of '%s' (%s_conn_tb: end a's frames\n# through the model's lanes, "
+            "end b's back in logic)" % (n, n),
+            "./run_conn.sh [+define+PGRIN_ROWS=100 +define+PGRIN_NOISE=20 ...]", n + "_conn_tb",
+            digital, [f for f in structural if f != n + "_tb.vams"], more="-ad=vcsAD_conn.init ")
+        # The connection's testbench says what came of a run itself, and a run of it is long: it
+        # keeps the two alignment voltages and no other waveform (all of them are gigabytes).
+        out["kept_conn.cfg"] = ("probe_waveform_voltage *.vph\nprobe_waveform_voltage *.vgn\n", 0o644)
+        out["vcsAD_conn.init"] = (out["vcsAD.init"][0]
+                                  .replace("// vamos control file for '%s':" % n,
+                                           "// vamos control file for the connection's testbench of '%s' "
+                                           "(run_conn.sh): as vcsAD.init,\n// but the run keeps only the "
+                                           "waveforms kept_conn.cfg names;" % n)
+                                  .replace("choose xa cells.sp -o ", "choose xa cells.sp -c kept_conn.cfg -o "),
+                                  0o644)
+    if s.frame:
+        logic = [f for f in digital if re.search(r"_(ftx|frx|conn|net_line|ser|frm|tree|fix)\.v$", f)]
+        out["run_frames.sh"] = ("""#!/bin/sh
+# Compile and run the frames' testbench of '%(n)s' (%(n)s_net_tb): two ends of the
+# connection and their lanes in logic alone, on Icarus Verilog.
+# Usage: ./run_frames.sh [-DPGRIN_ROWS=1000 -DPGRIN_ERR=4294967 ...]
+# iverilog and vvp must be on PATH, or IVERILOG and VVP must name them.
+set -e
+cd "$(dirname "$0")"
+"${IVERILOG:-iverilog}" -g2012 "$@" -o frames.vvp -s %(n)s_net_tb \\
+    ../vams/%(n)s_net_tb.v %(files)s
+"${VVP:-vvp}" frames.vvp
+""" % dict(n=n, files=" ".join("../vams/" + f for f in logic)), 0o755)
     return out

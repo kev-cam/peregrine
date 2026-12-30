@@ -169,6 +169,12 @@ class LinkSpec:
                                      # of its least certain bit; 0 = no repair
     repair_common: float = 1.0       # share of the slow noise's variance that is the same for all
                                      # the bits of a block
+    frame: int = 0                   # repair blocks to a frame that carries a check and is sent again
+                                     # if it arrives wrong; 0 = no frames
+    crc: int = 32                    # bits of a frame's check: 16, 24, 32 or 64
+    window: int = 4                  # rows sent again for one that failed: those on their way
+    spares: int = 0                  # of the lanes, how many are to spare: the others carry the data
+    again: float = 0.01              # the largest share of rows that may arrive wrong and be sent again
     word: int = 16                   # parallel word width
     ser: str = "shift"               # the serializer: "shift", a shift register on a clock at the bit
                                      # rate, or "tree", a tree of 2:1 multiplexers on divided clocks,
@@ -218,6 +224,24 @@ class LinkSpec:
     def block(self):
         """Bits a repair block has on the line: its data and their parity."""
         return self.repair + 1 if self.repair else 0
+
+    @property
+    def lane_ber(self):
+        """The error rate a lane must keep, after its repair if it has one.
+        Without frames that is the target itself.  With them the target is
+        for what the frames deliver, and a lane may be wrong as often as
+        still gives that with no more than `again` of the rows sent twice."""
+        if not self.frame:
+            return self.ber
+        from . import frames
+        return frames.lane_target(self.ber, frames.layout(self.repair, self.frame, self.crc, self.window),
+                                  self.lanes - self.spares, self.again, self.pairs)
+
+    @property
+    def pairs(self):
+        """True when a block the repair gets wrong has two wrong bits and no
+        more: none of the noise is the same for all the bits of a block."""
+        return self.noise_slow == 0.0 or self.repair_common == 0.0
 
     @property
     def data_rate(self):
@@ -338,6 +362,19 @@ class LinkSpec:
                                  "at most 1024 bits" % self.word)
         if not 0.0 <= self.repair_common <= 1.0:
             raise ValueError("repair_common is a share: between 0 and 1")
+        if self.frame:
+            from . import frames
+            if not self.repair:
+                raise ValueError("frames are made of repair blocks (frame): they want a repair")
+            frames.layout(self.repair, self.frame, self.crc, self.window)
+            if self.frame > 4096 or self.window > 16:
+                raise ValueError("a frame is at most 4096 blocks, and at most 16 rows are sent again")
+        if not 0.0 < self.again < 0.5:
+            raise ValueError("again is the share of rows that may be sent twice: more than 0, under a half")
+        if self.spares < 0 or self.spares >= self.lanes:
+            raise ValueError("the lanes to spare (spares) are some of the lanes, not all of them")
+        if self.spares and not self.frame:
+            raise ValueError("lanes to spare (spares) are chosen by the frames' logic: they want frames (frame)")
         if self.xtalk_c < 0 or self.xtalk_l < 0:
             raise ValueError("xtalk_c and xtalk_l must not be negative")
         if 2.0 * self.xtalk_c >= self.c_per_m or 2.0 * self.xtalk_l >= self.l_per_m:

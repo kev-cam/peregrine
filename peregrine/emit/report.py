@@ -85,6 +85,27 @@ def repair_text(design):
     return text
 
 
+def frames_text(design):
+    """What a frame is, and what the frames make of the lanes."""
+    s, x = design.spec, design.report["frames"]
+    text = ("frames of %d repair blocks: %d bits of payload, a header of %d and a check of %d (a CRC that sees "
+            "every %d wrong bits or fewer, and any wrong bits within %d of one another); a row is a frame on each of the %d lane%s that carr%s data%s, and one "
+            "that arrives wrong is sent again with those after it, %d rows at the most (%d are kept)"
+            % (s.frame, x["payload"], x["header"], x["crc"], x["distance"] - 1, x["crc"], x["lanes"],
+               "" if x["lanes"] == 1 else "s", "ies" if x["lanes"] == 1 else "y",
+               ", with %d more to spare" % x["spares"] if x["spares"] else "", x["window"], x["kept"]))
+    text += (".  A frame arrives wrong %s, a row %s (one in %.3g may); %s of data delivered (%.1f%% of the "
+             "lines' bits), of which %s is wrong (target %.3g): %s"
+             % (_once_in(x["p_frame"]), _once_in(x["p_row"]), 1.0 / s.again, eng(x["data_rate"], "b/s"),
+                100.0 * x["data"], ber_text(x["delivered"]), s.ber,
+                "met" if x["meets_ber"] and x["p_row"] <= s.again else "NOT met"))
+    return text
+
+
+def _once_in(p):
+    return "never to speak of" if p < 1e-30 else "once in %.3g" % (1.0 / p) if p < 0.5 else "more often than not"
+
+
 def ser_text(spec):
     """What a tree serializer is, in a line."""
     k = spec.word.bit_length() - 1
@@ -230,10 +251,12 @@ def report_text(design):
             eng(r["tau"], "s"), r["integrate_ticks"], s.ticks),
         "| Worst margin | %s at the integrator outputs, %.1f sigma |" % (
             eng(r["v_margin_min"], "V"), r["q_min"]),
-        "| Estimated BER | %s (target %.3g): %s |" % (
+        "| Estimated BER | %s (%s %.3g): %s |" % (
             (ber_text(r["ber"]) + " for the data after repair, %s on the line" % ber_text(r["ber_raw"]))
-            if s.repair else ber_text(r["ber"]), r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
-    ] + (["| Repair | %s |" % (repair_text(design)[0].upper() + repair_text(design)[1:])] if s.repair else []) + [
+            if s.repair else ber_text(r["ber"]), "what the frames allow a lane is" if s.frame else "target",
+            r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
+    ] + (["| Repair | %s |" % (repair_text(design)[0].upper() + repair_text(design)[1:])] if s.repair else []) + (
+        ["| Frames | %s |" % (frames_text(design)[0].upper() + frames_text(design)[1:])] if s.frame else []) + [
         "| Receiver noise | %s |" % rx_noise_text(design),
         "| Timing lock | %+.2f%% of a symbol from the designed window |" % (
             100.0 * r["lock_offset"] / r["ui"]),

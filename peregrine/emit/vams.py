@@ -899,6 +899,9 @@ endmodule
         # receiver comes apart into lanes and what they share.
         from .module import module_blocks
         module_blocks(design, out)
+    if s.frame:
+        from .frames import frame_blocks
+        frame_blocks(design, out)
     return out
 
 

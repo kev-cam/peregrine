@@ -8,7 +8,8 @@ import os
 import sys
 
 from . import __version__
-from .emit.report import (ber_text, channel_text, des_text, echo_text, module_lines, pattern_text, repair_text,
+from .emit.report import (ber_text, channel_text, des_text, echo_text, frames_text, module_lines, pattern_text,
+                          repair_text,
                           rx_noise_text,
                           ser_text, tolerance_text,
                           xtalk_text)
@@ -66,6 +67,8 @@ _NUMBERS = [
     ("--repair-common", "repair_common", "", "share of the slow noise's variance that is the same for "
                                              "all the bits of a repair block, 0 to 1: a repair does "
                                              "nothing against that part (default 1: all of it)"),
+    ("--again", "again", "", "the largest share of rows that may arrive wrong and be sent again, with "
+                             "frames (default 0.01)"),
 ]
 _INTEGERS = [
     ("--history", "history", "earlier symbols each template knows: 0 or 1 (default 1)"),
@@ -92,6 +95,14 @@ _INTEGERS = [
                            "number of words): each lane keeps the place of the block's least margin "
                            "and flips that bit if the parity fails.  The BER target is then for the "
                            "data after repair; 0 = no repair (default 0)"),
+    ("--frame", "frame", "repair blocks to a frame, e.g. 16: the lanes' data goes in frames with a check, "
+                         "and a row of them that arrives wrong is sent again (wants --repair); 0 = no "
+                         "frames (default 0)"),
+    ("--crc", "crc", "bits of a frame's check: 16, 24, 32 or 64 (default 32)"),
+    ("--window", "window", "rows sent again for one that failed: those on their way when it was found "
+                           "(default 4)"),
+    ("--spares", "spares", "of the lanes, how many are to spare: the others carry the data, and a lane "
+                           "that does not work has its place taken (wants --frame; default 0)"),
 ]
 
 
@@ -177,6 +188,7 @@ def _summary(design):
         "%s: %s%s NRZ over %s of %s" % (s.name, "%d lanes of " % s.lanes if s.lanes > 1 else "",
                                         eng(s.rate, "b/s"), eng(s.length, "m"), s.channel),
     ] + (["  repair            " + repair_text(design)] if s.repair else []) + (
+        ["  frames            " + frames_text(design)] if s.frame else []) + (
         ["  serializer        " + ser_text(s)] if s.ser == "tree" else []) + (
         ["  deserializer      " + des_text(s)] if s.des == "tree" else []) + (
         ["  test pattern      " + pattern_text(s)] if s.pattern else []) + [
@@ -184,9 +196,10 @@ def _summary(design):
         "  matchers          %d (history %d)" % (r["matchers"], s.history),
         "  window            starts %s after the data edge" % eng(r["tau"], "s"),
         "  worst margin      %s at the integrators, %.1f sigma" % (eng(r["v_margin_min"], "V"), r["q_min"]),
-        "  estimated BER     %s (target %.3g): %s" % (
+        "  estimated BER     %s (%s %.3g): %s" % (
             (ber_text(r["ber"]) + " after repair, %s on the line" % ber_text(r["ber_raw"])) if s.repair
-            else ber_text(r["ber"]), r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
+            else ber_text(r["ber"]), "what the frames allow a lane is" if s.frame else "target",
+            r["ber_target"], "met" if r["meets_ber"] else "NOT met"),
         "  timing lock       %+.2f%% of a symbol from the designed window" % (
             100.0 * r["lock_offset"] / r["ui"]),
         "  amplitude lock    template gain %.3f" % r["gain_lock"],
@@ -287,11 +300,13 @@ def cmd_swing(args):
 
 def cmd_net(args):
     from . import net
+    # The frame's blocks and the window are the plan's to use: a lane's own specification has no frames.
+    blocks, window, args.frame, args.window, args.spares = args.frame, args.window, None, None, None
     spec = _spec(args)
     try:
         plan = net.plan(spec, parse_si(args.throughput, "b/s"), defect=args.lane_defect or 0.0,
                         share=args.parts if args.parts is not None else 0.999,
-                        repair=spec.repair or None, blocks=args.frame or net.FRAME, window=args.window or net.WINDOW,
+                        repair=spec.repair or None, blocks=blocks or net.FRAME, window=window or net.WINDOW,
                         most_lanes=args.most_lanes or net.MOST_LANES,
                         most_again=args.most_again if args.most_again is not None else net.AGAIN,
                         lane_energy=parse_si(args.lane_energy, "J") if args.lane_energy else None)
@@ -300,16 +315,46 @@ def cmd_net(args):
         return 2
     print(net.format_plan(plan))
     c = plan["chosen"]
-    if c:
-        print("These are the engine's figures for a lane alone, with the alignment where it locks.  The line's "
-              "noise also moves the timing and gain loops about, the more the lower the swing: that is not in "
-              "them.")
-        print("A lane of it: pgrin gen --rate %s --swing %s%s%s%s" % (
-            eng(c["rate"], "").replace(" ", ""), eng(c["swing"], "").replace(" ", ""),
-            " --repair %d" % c["repair"] if c["repair"] else "",
-            " --process %s" % spec.process if spec.process else "",
-            " --channel %s --length %s" % (spec.channel, eng(spec.resolved().length, "").replace(" ", ""))))
-    return 0 if c else 1
+    if not c:
+        return 1
+    print("These are the engine's figures for a lane alone, with the alignment where it locks.  The line's "
+          "noise also moves the timing and gain loops about, the more the lower the swing: that is not in "
+          "them.")
+    # The connection as a specification: the lanes that carry data and those to spare (which the
+    # frames' logic chooses among: without frames there are none to choose).
+    framed = plan["way"] == "resend"
+    extra = (c["spares"] or 0) if framed else 0
+    kw = dict(rate=c["rate"], swing=c["swing"], v_term=spec.v_term, repair=c["repair"], lanes=c["lanes"] + extra,
+              c_int=c["c_int"])
+    if framed:
+        kw.update(frame=c["blocks"], crc=c["crc"], window=c["window"], spares=extra, again=plan["most_again"])
+    print("The connection: pgrin gen --rate %s --swing %s%s%s%s%s%s --lanes %d%s" % (
+        eng(c["rate"], "").replace(" ", ""), eng(c["swing"], "").replace(" ", ""),
+        " --c-int %s" % eng(c["c_int"], "").replace(" ", "") if c["smaller"] != 1.0 else "",
+        " --repair %d" % c["repair"] if c["repair"] else "",
+        " --frame %d --crc %d --window %d" % (c["blocks"], c["crc"], c["window"]) if framed else "",
+        " --process %s" % spec.process if spec.process else "",
+        " --channel %s --length %s" % (spec.channel, eng(spec.resolved().length, "").replace(" ", "")),
+        kw["lanes"], " --spares %d" % extra if extra else ""))
+    if c["spares"] and not framed:
+        print("Its %d lane%s to spare are not in that: lanes are chosen by the frames' logic."
+              % (c["spares"], "" if c["spares"] == 1 else "s"))
+    if args.output:
+        from dataclasses import replace
+        from .engine import design_link
+        from .emit import write_all
+        try:
+            design = design_link(replace(spec, **kw))
+        except ValueError as e:
+            print("pgrin: %s" % e, file=sys.stderr)
+            return 2
+        print(_summary(design))
+        for rel in write_all(design, args.output):
+            print("  wrote %s" % os.path.join(args.output, rel))
+        if not design.report["meets_ber"]:
+            print("pgrin: warning: as a module of lanes the estimated BER does not meet what the frames allow",
+                  file=sys.stderr)
+    return 0
 
 
 def cmd_check(args):
@@ -463,10 +508,7 @@ def main(argv=None):
                    help="the chance that a lane does not work after assembly, e.g. 1e-3 (default: none do not)")
     p.add_argument("--parts", type=float, metavar="SHARE",
                    help="the share of assembled parts that must have the lanes they need (default 0.999)")
-    p.add_argument("--frame", type=int, metavar="BLOCKS", help="repair blocks to a frame that is checked and "
-                                                               "may be sent again (default 16)")
-    p.add_argument("--window", type=int, metavar="FRAMES", help="frames sent again for one that failed "
-                                                                "(default 4)")
+    p.add_argument("--output", "-o", metavar="DIR", help="write the connection's IP there (as pgrin gen would)")
     p.add_argument("--most-lanes", type=int, metavar="N", help="the most lanes to consider (default 64)")
     p.add_argument("--most-again", type=float, metavar="SHARE",
                    help="the largest share of frames that may fail their check and be sent again (default 0.01)")

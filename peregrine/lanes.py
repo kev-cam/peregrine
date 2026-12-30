@@ -732,7 +732,7 @@ def analyse(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0=0
     s = design.spec
     mod = Module(design, levels, tau_idx, lock_shift, g_lock, k_int, z_range, code0)
     osr = design.osr
-    target = s.ber
+    target = s.lane_ber
 
     # --- the lanes as designed: no errors, every lane at an end of the skew ---
     clean = mod.none()

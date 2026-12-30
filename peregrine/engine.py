@@ -68,6 +68,16 @@ def receiver_noise(spec):
                 keep=kt / C_HOLD + comparator)
 
 
+def _frames_report(s, lay, ber):
+    """What the frames make of lanes with error rate `ber` after repair."""
+    from . import frames
+    lanes = s.lanes - s.spares
+    got = frames.reckon(ber, lay, lanes, s.pairs)
+    return dict(got, lanes=lanes, spares=s.spares, payload=lay["payload"], header=lay["header"], crc=lay["crc"],
+                bits=lay["bits"], line=lay["line"], window=lay["window"], kept=lay["kept"],
+                data_rate=lanes * s.rate * got["data"], meets_ber=bool(got["delivered"] <= s.ber))
+
+
 def timing_class(history, ctx, sym):
     """'late', 'early' or 'nom': which way a matcher's template is skewed.
 
@@ -600,7 +610,7 @@ def design_link(spec):
     # template gain; each with the other where it locks.
     def meets(shift, scale):
         return all(_figure(ev, d, _used_templates(d, levels, g_lock * scale * (1 + sign * eps)),
-                           lock_shift + shift)[1] <= s.ber for sign in (+1, -1))
+                           lock_shift + shift)[1] <= s.lane_ber for sign in (+1, -1))
 
     def reach(ok, limit):
         """Largest n in 0..limit with ok(n), taking ok to fail from some n on."""
@@ -612,7 +622,7 @@ def design_link(spec):
             lo, hi = (mid, hi) if ok(mid) else (lo, mid)
         return lo
 
-    if ber <= s.ber:
+    if ber <= s.lane_ber:
         t_tol = [reach(lambda k: meets(sign * k, 1.0), osr // 2) * dt for sign in (-1, +1)]
         g_tol = [reach(lambda pc: meets(0, 1.0 + sign * pc / 100.0), 50) / 100.0 for sign in (-1, +1)]
     else:
@@ -670,6 +680,21 @@ def design_link(spec):
         # volts of one count.
         b["repair"] = dict(c_h=c_h, g_s=6.0 * c_h / tick, v_lin=1e-3, lock=8, lose=8,
                            nz_bits=10, nz_lsb=s.swing / 512.0)
+    if s.frame:
+        # The frames: their sizes, and how many rows are on their way when one
+        # that failed is asked for again.  A frame reaches the other end's
+        # logic after the serializer (three words at the most), the line and
+        # a few bits of the receiver.
+        from . import frames
+        lay = frames.layout(s.repair, s.frame, s.crc, s.window)
+        late = 3 * s.word + 8 + s.length * math.sqrt(s.l_per_m * s.c_per_m) / ui
+        need = frames.rows_needed(lay, late)
+        if s.window < need:
+            raise ValueError("with frames of %d blocks on this line %d rows are on their way when one is asked "
+                             "for again: window must be at least that (it is %d), or the frames longer"
+                             % (s.frame, need, s.window))
+        b["frame"] = dict(lay, late=late, rows_needed=need, fields=frames.fields(lay),
+                          polynomial=frames.POLYS[s.crc], data_lanes=s.lanes - s.spares)
     n_seg, r_seg, l_seg, c_seg = channel.segment_values(s)
     b["chan"] = dict(n=n_seg, r=r_seg, l=l_seg, c=c_seg,
                      cm=s.xtalk_c * s.length / n_seg, lm=s.xtalk_l * s.length / n_seg)
@@ -702,7 +727,7 @@ def design_link(spec):
         notes=notes,
         ui=ui, tick=tick, t_ctl=t_ctl, tau=d.tau, n_post=d.n_post,
         lock_offset=z, gain_lock=g_lock, k_pd=k_pd, k_g=k_g,
-        q_min=qmin, ber=ber, ber_raw=raw, ber_target=s.ber, meets_ber=bool(ber <= s.ber),
+        q_min=qmin, ber=ber, ber_raw=raw, ber_target=s.lane_ber, meets_ber=bool(ber <= s.lane_ber),
         # The repair of each block's least certain bit: what a block is, and
         # the margin in sigma of the bit after a wrong one, which the other
         # history's matchers decide (None: the templates know no history).
@@ -710,6 +735,9 @@ def design_link(spec):
                      q_next=None if math.isinf(q_next) else q_next,
                      energy_data=channel.line_energy_per_bit(s) * s.block / s.repair)
                 if s.repair else None),
+        # The frames: what they make of the lanes' error rate (frames.reckon),
+        # and the data the connection delivers.
+        frames=(_frames_report(s, b["frame"], ber) if s.frame else None),
         vtf=channel.vtf(s),
         xtalk=(dict(k_c=s.xtalk_c / s.c_per_m, k_l=s.xtalk_l / s.l_per_m, q_quiet=q_quiet,
                     v_worst=k_int * xt_max, peak=float(max(np.abs(x).max() for x in xpulses)))
