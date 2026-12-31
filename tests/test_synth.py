@@ -177,9 +177,11 @@ class TestSynthesised(unittest.TestCase):
         lay = self.design.blocks["frame"]
         P, H, C = lay["payload"], lay["header"], lay["crc"]
         ftx, frx, conn = self.syn["ftx"], self.syn["frx"], self.syn["conn"]
-        # a frame's maker: the payload and header held, 58 bits of scrambling, the check, a word, its count
-        self.assertEqual(ftx["flops"], P + H + 58 + C + 8 + 5 + 2)
-        self.assertEqual(ftx["gates"], 1)
+        # a frame's maker: the payload and header held after their first two words, the next word's bits of
+        # them, 58 bits of scrambling, the check, a word, its count
+        self.assertEqual(ftx["flops"], (P + H - 16) + 8 + 58 + C + 8 + 5 + 2)
+        # its clock is let through for a word, and for a frame to what is held
+        self.assertEqual(ftx["gates"], 2)
         # its finder: 58 bits before, three blocks of the frame, the check, the last good frame's payload
         # and header, and counts
         self.assertEqual(frx["flops"], 58 + 3 * 64 + C + P + H + 21)

@@ -119,24 +119,62 @@ def frame_blocks(design, out):
     # a frame's words: those that are all payload and header, the one (if the check does not begin
     # on a word) that has the last of them and the first of the check, and those that are all check
     kd, mx = (P + H) // w, (P + H) % w
-    v.update(kd=kd, mx=mx, wxm1=w + 57, w58=w + 58,
-             ca_lines=_crc_lines(C, w, "ca", "{ba, c}", "      "),
-             cm_decl=", cm" if mx else "", cm_reset=" cm = 0;" if mx else "",
-             dw_lines="\n".join(["        %d: dw = src[%d:%d];" % (j, (j + 1) * w - 1, j * w) for j in range(kd)]
-                                + (["        %d: dw[%d:0] = src[%d:%d];" % (kd, mx - 1, P + H - 1, kd * w)] if mx else [])),
-             cb_lines=_crc_lines(C, s.repair, "c", "{fdata, c0}", "      "),
-             cm_lines=("\n" + _crc_lines(C, mx, "cm", "{ba[%d:0], c}" % (mx - 1), "      ")) if mx else "",
-             mixed=("""      end else if (kk == %(kd)d) begin
+    v.update(kd=kd, mx=mx, wxm1=w + 57, w58=w + 58, cb_lines=_crc_lines(C, s.repair, "c", "{fdata, c0}", "      "))
+    # A frame's maker.  Two things are kept out of the clock a word is made in: its bits of the
+    # payload and header are picked while the word before it is made (dn, held in dq), and the
+    # check takes a word in when the next one is made, from where it stands in td (cp).  Where
+    # the check begins inside a word its first bits are of the check's register, the word in td
+    # and that word's own bits at once (cm).
+    words = []
+    if kd:
+        words.append("""if (k < %(kd)d) begin
+        // payload and header
+        word = ba;
+        c = (k == 0) ? {%(c)d{1'b1}} : cp;
+""" % v)
+    if mx:
+        words.append("""if (k == %(kd)d) begin
         // the last of the payload and header, and the check's first bits
         for (i = 0; i < %(mx)d; i = i + 1) word[i] = ba[i];
         for (i = %(mx)d; i < %(w)d; i = i + 1) word[i] = ~cm[%(cm1)d + %(mx)d - i];
         c = cm << %(wmx)d;
-""" % dict(v, kd=kd, mx=mx, wmx=w - mx)) if mx else "",
-             allcheck=("""      end else begin
-        // the check, its highest bit first
-        for (i = 0; i < %(w)d; i = i + 1) word[i] = ~c[%(cm1)d - i];
-        c = c << %(w)d;
-""" % v) if kd + (1 if mx else 0) < nw else "")
+""" % dict(v, wmx=w - mx))
+    else:
+        words.append("""if (k == %(kd)d) begin
+        // the check begins, its highest bit first: it has the last word of payload and header in it now
+        for (i = 0; i < %(w)d; i = i + 1) word[i] = ~cp[%(cm1)d - i];
+        c = cp << %(w)d;
+""" % v)
+    if kd + 1 < nw:
+        words.append("""begin
+        // the rest of the check
+        for (i = 0; i < %(w)d; i = i + 1) word[i] = ~crc[%(cm1)d - i];
+        c = crc << %(w)d;
+""" % v)
+    # the payload and header: the first word of them is made, and the second picked, from pay and hdr
+    # as they are when a frame begins; what is after those is held (hp) and picked a word ahead
+    ph = P + H
+    first = ["        dw = now[%d:0];" % (w - 1) if ph >= w else "        dw[%d:0] = now;" % (ph - 1)]
+    if ph >= 2 * w:
+        first.append("        dn = now[%d:%d];" % (2 * w - 1, w))
+    elif ph > w:
+        first.append("        dn[%d:0] = now[%d:%d];" % (ph - w - 1, ph - 1, w))
+    if ph > 2 * w:
+        first.append("        hp <= now[%d:%d];" % (ph - 1, 2 * w))
+    dn = (["          %d: dn = hp[%d:%d];" % (j - 1, (j + 1) * w - 1, j * w) for j in range(2, kd)]
+          + (["          %d: dn[%d:0] = hp[%d:%d];" % (kd - 1, mx - 1, ph - 1, kd * w)] if mx and kd >= 2 else []))
+    v.update(cp_decl=", cp" if kd else "", cp_reset=" cp = 0;" if kd else "",
+             cm_decl=", cm" if mx else "", cm_reset=" cm = 0;" if mx else "",
+             hp_decl=("  reg [%d:%d] hp;                         // the frame that is going, after its "
+                      "first two words\n" % (ph - 1, 2 * w)) if ph > 2 * w else "",
+             hp_reset=" hp <= 0;" if ph > 2 * w else "",
+             ftx_first="\n".join(first),
+             ftx_next=("\n        case (k)\n%s\n          default: dn = 0;\n        endcase"
+                       % "\n".join(dn)) if dn else "",
+             ftx_cp=("\n" + _crc_lines(C, w, "cp", "{td, crc}", "      ")) if kd else "",
+             ftx_cm=("\n" + _crc_lines(C, w + mx, "cm", "{ba[%d:0], td, crc}" % (mx - 1), "      ") if mx and kd else
+                     "\n" + _crc_lines(C, mx, "cm", "{ba[%d:0], {%d{1'b1}}}" % (mx - 1, C), "      ") if mx else ""),
+             ftx_words="      " + "      end else ".join(words) + "      end")
     v["pwnote"] = ("""//
 // The swing.  This end asks a swing of the other end's drivers, as a code in
 // its frames' headers (ask): %(top)d is the swing as designed, each code down
@@ -258,6 +296,14 @@ def frame_blocks(design, out):
 // row.  After the reset (rstb low) a frame's time goes by with the
 // scrambling alone on the line, and the first frame follows it: the
 // serializer counts its blocks from the start, and a frame is whole blocks.
+//
+// A word's clock has the scrambling in it and little else.  The word's bits
+// of the payload and header are picked while the word before it is made: a
+// frame's first word, and the pick of its second, are of pay and hdr as they
+// then are, and what is after those is held for the frame's time.  And the
+// check takes each word in when the next is made, from where it stands in
+// tdata: so the check's register is a word behind, and the check's first
+// bits are made of it and that word together.
 module %(n)s_ftx (%(ck)s, rstb, tnext, tdata, pay, hdr, start, soon);
   input %(ck)s, rstb, tnext;
   output [%(wm1)d:0] tdata;
@@ -265,58 +311,51 @@ module %(n)s_ftx (%(ck)s, rstb, tnext, tdata, pay, hdr, start, soon);
   input [%(hm1)d:0] hdr;
   input [57:0] start;                         // where the lane's scrambling starts: each lane its own
   output soon;
-  reg [%(phm1)d:0] hp, src;                   // the payload and the header of the frame that is going
-  reg [%(wm1)d:0] dw;                         // the word's bits of them
+  wire [%(phm1)d:0] now = {hdr, pay};          // the payload and the header as they are
+%(hp_decl)s  reg [%(wm1)d:0] dw, dq, dn;                 // a word's bits of them, and (dn, held in dq) the next word's
   reg [57:0] scr, s;                          // the last 58 bits sent (scr: XORed with start)
   reg [%(wxm1)d:0] ext;                       // those, and the word after them
-  reg [%(cm1)d:0] crc, c, ca%(cm_decl)s;
+  reg [%(cm1)d:0] crc, c%(cp_decl)s%(cm_decl)s;                 // the check, of the frame's words before the one in td
   reg [%(wm1)d:0] td, word, ba;
-  reg [%(kbm1)d:0] k, kk;                     // the word of the frame that is going
+  reg [%(kbm1)d:0] k, kn;                     // the word of the frame that is to be made, and the one after
   reg soon_r, live, lv;
   integer i;
   assign tdata = td;
   assign soon = soon_r;
   always @(%(edge)s or negedge rstb)
     if (!rstb) begin
-      hp <= 0; scr <= 0; crc <= 0; td <= 0; k <= 0; soon_r <= 1'b0; live <= 1'b0;
-      src = 0; dw = 0; s = 0; c = 0; word = 0; kk = 0; lv = 1'b0; ext = 0; ba = 0; ca = 0;%(cm_reset)s
+      scr <= 0; crc <= 0; td <= 0; k <= 1; dq <= 0; soon_r <= 1'b0; live <= 1'b0;%(hp_reset)s
+      dw = 0; dn = 0; s = 0; c = 0; word = 0; kn = 0; lv = 1'b0; ext = 0; ba = 0;%(cp_reset)s%(cm_reset)s
     end else if (tnext) begin
-      if (k == %(nw)d - 1) begin
-        kk = 0;
-        src = {hdr, pay};
-        c = {%(c)d{1'b1}};
+      dw = 0;
+      dn = 0;
+      if (k == 0) begin
+        // a frame begins: its first word, and the pick of its second, from what pay and hdr are now
+%(ftx_first)s
         lv = 1'b1;
         soon_r <= 1'b0;
       end else begin
-        kk = k + 1'b1;
-        src = hp;
-        c = crc;
+        // the bits picked for this word, and the pick of the next from what is held
+        dw = dq;%(ftx_next)s
         lv = live;
-        if (kk == %(first)d) soon_r <= 1'b1;
+        if (k == %(first)d) soon_r <= 1'b1;
       end
-      // the word as payload and header: each bit XORed with those 39 and 58 before it
-      dw = 0;
-      case (kk)
-%(dw_lines)s
-        default: dw = 0;
-      endcase
+      kn = (k == %(nw)d - 1) ? 0 : k + 1'b1;
+      // this word: each bit XORed with those 39 and 58 before it
       s = scr ^ start;
       ext = {%(w)d'b0, s};
       for (i = 0; i < %(w)d; i = i + 1) begin
         ba[i] = (lv & dw[i]) ^ ext[19 + i] ^ ext[i];
         ext[58 + i] = ba[i];
       end
-      // the check with that word in it
-%(ca_lines)s%(cm_lines)s
-      if (!lv) word = ba;                       // nothing to send yet: the scrambling alone
-      else if (kk < %(kd)d) begin
-        word = ba;
-        c = ca;
-%(mixed)s%(allcheck)s      end
+      // the check with the word in td in it%(ftx_cp)s%(ftx_cm)s
+      c = crc;
+%(ftx_words)s
+      if (!lv) word = ba;                       // nothing to send yet: the scrambling alone (the check runs, to no end)
       ext = {word, s};
       s = ext[%(wxm1)d:%(w)d];
-      k <= kk;
-      hp <= src;
+      k <= kn;
+      dq <= dn;
       scr <= s ^ start;
       crc <= c;
       td <= word;

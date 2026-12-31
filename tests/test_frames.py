@@ -300,12 +300,27 @@ class TestGenerated(unittest.TestCase):
             for names in re.findall(r"^\s*integer ([^;]+);", text, re.M):
                 self.assertTrue(set(n.strip() for n in names.split(",")) <= {"i", "k", "ri", "rk"}, (b, names))
             self.assertNotRegex(text, r"reg [^;]*= ")
-        # a frame is made a word at a time from the payload held, and its check is a tree of XORs
+        # a frame is made a word at a time and its check is a tree of XORs.  A word's bits of the payload
+        # and header are picked while the word before it is made: the first two words' from pay and hdr
+        # as they are when the frame begins, the others' from what is held of them
         ftx = self.out["f_ftx.v"]
         self.assertIn("module f_ftx (clk, rstb, tnext, tdata, pay, hdr, start, soon);", ftx)
         self.assertIn("input [57:0] start;", ftx)
-        self.assertIn("        27: dw = src[223:216];", ftx)
-        self.assertRegex(ftx, r"ca\[31\] = \^\(\{ba, c\} & 40'h[0-9a-f]+\);")
+        for text in ("wire [223:0] now = {hdr, pay};", "reg [223:16] hp;", "        dw = now[7:0];",
+                     "        dn = now[15:8];", "        hp <= now[223:16];", "        dw = dq;",
+                     "          1: dn = hp[23:16];", "          26: dn = hp[223:216];", "      dq <= dn;"):
+            self.assertIn(text, ftx)
+        self.assertNotIn("27: dn", ftx)
+        # the check takes a word in when the next is made, from where it stands in the output: its first
+        # bits are of the register and that word together
+        self.assertRegex(ftx, r"cp\[31\] = \^\(\{td, crc\} & 40'h[0-9a-f]+\);")
+        self.assertIn("for (i = 0; i < 8; i = i + 1) word[i] = ~cp[31 - i];", ftx)
+        self.assertIn("for (i = 0; i < 8; i = i + 1) word[i] = ~crc[31 - i];", ftx)
+        # where the check begins inside a word, of that word's own bits as well
+        mixed = emit_blocks(engine.design_link(LinkSpec(**{**BASE, "word": 16, "crc": 24})))["f_ftx.v"]
+        self.assertRegex(mixed, r"cm\[23\] = \^\(\{ba\[7:0\], td, crc\} & 48'h[0-9a-f]+\);")
+        self.assertIn("          13: dn[7:0] = hp[231:224];", mixed)
+        self.assertIn("for (i = 8; i < 16; i = i + 1) word[i] = ~cm[23 + 8 - i];", mixed)
         self.assertRegex(self.out["f_frx.v"], r"c\[0\] = \^\(\{fdata, c0\} & 96'h[0-9a-f]+\);")
         # the rows kept are six registers, and a lane's payload its own place in the row or the one before
         conn = self.out["f_conn.v"]
@@ -621,10 +636,111 @@ class TestTwoEndsInLogic(unittest.TestCase):
         for changes in (dict(ser="tree", des="tree", lanes=2, spares=0),
                         dict(word=16, history=0, lanes=2, spares=0, frame=8, crc=16),
                         dict(lanes=1, spares=0, frame=16, crc=64, window=6),
-                        dict(lanes=2, spares=0, repair=8, frame=16, crc=16)):
+                        dict(lanes=2, spares=0, repair=8, frame=16, crc=16),
+                        # a check that begins inside a word: after others, and in a frame's last
+                        dict(word=16, lanes=2, spares=0, crc=24),
+                        dict(word=32, lanes=2, spares=0, crc=16, window=5)):
             ok, ends, lanes, text = self.run_it(dict(ROWS=150, ERR=2147483), **changes)
             self.assertTrue(ok, "%r\n%s" % (changes, text))
             self.assertEqual(ends["a"]["wrong"] + ends["b"]["wrong"], 0, changes)
+
+
+# A frame's maker alone: it is given rows as the connection gives them (a new one when soon rises) and
+# every word it hands its serializer is said.
+MAKER = r"""`timescale 1ns/1ps
+module f_maker;
+  reg ck = 1'b0, rstb = 1'b1, tnext = 1'b0;
+  reg [%(phm1)d:0] rows [0:%(n)d];
+  reg [%(phm1)d:0] row;
+  wire [%(wm1)d:0] td;
+  wire soon;
+  integer at = 0, words = 0, gap = 0;
+  f_ftx dut (.%(ck)s(ck), .rstb(rstb), .tnext(tnext), .tdata(td), .pay(row[%(pm1)d:0]), .hdr(row[%(phm1)d:%(p)d]),
+             .start(58'h%(start)x), .soon(soon));
+  always #5 ck = ~ck;
+  initial begin
+    $readmemh("%(file)s", rows);
+    row = rows[0];
+    #1 rstb = 1'b0;                           // an edge, for the registers' resets
+    #11 rstb = 1'b1;
+  end
+  always @(posedge soon) begin
+    at = at + 1;
+    row <= #3 rows[at];
+  end
+  // a word is taken now and then, as a serializer that shifts takes them
+  always @(%(other)s ck) if (rstb && $time > 15) begin
+    gap = (gap == 2) ? 0 : gap + 1;
+    tnext = (gap != 1);
+  end
+  always @(%(edge)s ck) if (rstb && tnext) begin
+    #1 $display("WORD %%h", td);
+    words = words + 1;
+    if (words == %(words)d) $finish;
+  end
+endmodule
+"""
+
+
+@unittest.skipUnless(all(_icarus()), "no Icarus Verilog")
+class TestAFramesMakerAlone(unittest.TestCase):
+    """What a frame's maker sends is the frame of frames.py, bit for bit."""
+
+    def sent(self, spec, rows, words):
+        """The words the maker of `spec` sends when it is given `rows` (each the payload and
+        header as one number, the payload's first bit the lowest)."""
+        tmp = tempfile.mkdtemp(prefix="pgrin-maker-")
+        try:
+            design = engine.design_link(spec)
+            ftx = emit_blocks(design)["f_ftx.v"]
+            lay = design.blocks["frame"]
+            P, H, w = lay["payload"], lay["header"], spec.word
+            tree = "tclk" in ftx.split("module f_ftx")[1].split(")")[0]
+            with open(os.path.join(tmp, "f_ftx.v"), "w") as h:
+                h.write(ftx)
+            with open(os.path.join(tmp, "rows.hex"), "w") as h:
+                h.write("".join("%x\n" % r for r in rows))
+            with open(os.path.join(tmp, "tb.v"), "w") as h:
+                h.write(MAKER % dict(phm1=P + H - 1, pm1=P - 1, p=P, wm1=w - 1, n=len(rows) - 1,
+                                     ck="tclk" if tree else "clk", edge="negedge" if tree else "posedge",
+                                     other="posedge" if tree else "negedge", start=frames.start(1),
+                                     file=os.path.join(tmp, "rows.hex"), words=words))
+            exe, vvp = _icarus()
+            out = os.path.join(tmp, "tb.vvp")
+            r = subprocess.run([exe, "-g2012", "-o", out, os.path.join(tmp, "tb.v"), os.path.join(tmp, "f_ftx.v")],
+                               capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            text = subprocess.run([vvp, out], capture_output=True, text=True, timeout=300).stdout
+            return [int(x, 16) for x in re.findall(r"^WORD ([0-9a-f]+)$", text, re.M)], lay
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_its_words_are_the_frame(self):
+        import random
+        for changes in (dict(), dict(word=16, crc=24), dict(word=32, crc=16, window=5), dict(ser="tree", des="tree"),
+                        dict(word=32, repair=32, frame=2, crc=16, window=9)):
+            spec = LinkSpec(**{**BASE, "lanes": 2, "spares": 0, **changes}).resolved()
+            rnd = random.Random(5)
+            n, w = 12, spec.word
+            nw = spec.frame * spec.repair // w
+            lay = frames.layout(spec.repair, spec.frame, spec.crc, spec.window, spec.power)
+            P, H, C = lay["payload"], lay["header"], lay["crc"]
+            rows = [rnd.getrandbits(P + H) for _ in range(n + 2)]
+            got, _ = self.sent(spec, rows, nw * (n + 1) - 1)
+            # the line as frames.py has it: a frame's time of the scrambling alone (less the word the
+            # reset stands for), then the frames; each bit of payload and header XORed with those sent
+            # 39 and 58 before it, the first 58 the lane's own, and the check of the bits as sent
+            line = [(frames.start(1) >> i) & 1 for i in range(58)]
+            for _ in range((nw - 1) * w):
+                line.append(line[-39] ^ line[-58])
+            for row in rows[1:n + 1]:                           # the row given at the first soon is the first sent
+                first = len(line)
+                for i in range(P + H):
+                    line.append(((row >> i) & 1) ^ line[-39] ^ line[-58])
+                line += frames.crc_bits(line[first:], C)
+            want = [sum(b << i for i, b in enumerate(line[58 + j * w:58 + (j + 1) * w])) for j in range(len(got))]
+            self.assertEqual(len(got), nw * (n + 1) - 1, changes)
+            self.assertEqual(got, want, changes)
 
 
 # One end's connection block alone.  Rows come as close as a clock apart (the two ends' own
