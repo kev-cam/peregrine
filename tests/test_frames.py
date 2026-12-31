@@ -427,6 +427,22 @@ class TestTwoEndsInLogic(unittest.TestCase):
             steps = [b - a for a, b in zip(x["codes"], x["codes"][1:])]
             self.assertIn(2, steps)
             self.assertTrue(set(steps) <= {-1, 2}, steps)
+            # each change is said with the counts so far, so that what came of a code can be read
+            # from a run: they only grow, and end no higher than the run's own
+            said = [[int(n) for n in m.groups()] for m in re.finditer(
+                r"PGRIN net swing end=%s code=\d+ rows=(\d+) sent=(\d+) again=(\d+) lost=(\d+) frames=(\d+) "
+                r"bad=(\d+) blocks=(\d+) repairs=(\d+)\n" % e, text)]
+            self.assertEqual(len(said), len(x["codes"]))
+            for a, b in zip(said, said[1:]):
+                self.assertTrue(all(p <= q for p, q in zip(a, b)), (a, b))
+            total = [x["rows"], x["sent"], x["again"], x["lost"]] + [
+                sum(v[k] for (end, _), v in lanes.items() if end == e) for k in ("frames", "bad", "blocks", "repairs")]
+            self.assertTrue(all(p <= q for p, q in zip(said[-1], total)), (said[-1], total))
+            self.assertGreater(said[-1][7], 0)
+            # two codes up follows rows that could not be taken
+            for a, b, step in zip(said, said[1:], steps):
+                if step == 2:
+                    self.assertGreater(b[3], a[3])
 
     def test_lines_that_are_right_take_the_swing_all_the_way_down(self):
         ok, ends, lanes, text = self.run_it(dict(ROWS=700, PWIN=32, PHI=1, PLO=1), power=15)

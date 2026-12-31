@@ -748,8 +748,14 @@ def _testbench(design, lay, v, model=False):
         slow = "" if end == "a" else " + `PGRIN_SLOW_B"
         e = dict(v, e=end, o=far, sd=sd, ui=ui, slow=slow,
                  pwset=" #(.PWIN(`PGRIN_PWIN), .PHI(`PGRIN_PHI), .PLO(`PGRIN_PLO))" if s.power else "",
-                 pwsay=('  always @(sw_%s) if ($time > 0) $display("PGRIN net swing end=%s code=%%0d rows=%%0d", '
-                        'sw_%s, nrow_%s);\n' % (end, end, end, end)) if s.power else "",
+                 # each change of an end's swing, with the counts so far: what came of a code is the
+                 # difference between two of these lines
+                 pwsay=('  always @(sw_%s) if ($time > 0) $display("PGRIN net swing end=%s code=%%0d rows=%%0d '
+                        'sent=%%0d again=%%0d lost=%%0d frames=%%0d bad=%%0d blocks=%%0d repairs=%%0d",\n'
+                        '      sw_%s, nrow_%s, nsent_%s, nagain_%s, nlost_%s, %s);\n'
+                        % (end, end, end, end, end, end, far,
+                           ", ".join(" + ".join("%s_%s%d" % (c, far, k) for k in range(nl))
+                                     for c in ("nfr", "nbf", "nbk", "nrp")))) if s.power else "",
                  half=("(%d%s)" % (ui, slow)) if tree else ("(%d%s) / 2" % (ui, slow)),
                  off="0" if end == "a" else "%d + `PGRIN_LATE_B * %d" % ((5 * ui) // 16, ui))
         ends.append("""  // end %(e)s: its clocks, its data and the check of what end %(o)s delivers of it

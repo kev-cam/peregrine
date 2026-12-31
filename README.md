@@ -645,16 +645,65 @@ bit in a million wrong at the full swing and the rows counted over 128:
 | lines that are right | the code goes down a step a window to 0 and stays; no bit delivered wrong |
 | twice the wrong bits a code | the code comes down from 15 a step a window to 5 and then goes round 5, 7, 6 (once to 4), where one bit in 1000 to 4000 is wrong on the line; of 5188 rows the ends went back 48 and 37 times (0.9% and 0.7%: above 1.6% it asks for more swing), the lanes stayed up, and no bit of 5000 rows each way was delivered wrong |
 
-That is the logic of it. Through the model's lanes, where the swing is
-the driver's (two lanes, frames of four blocks, no noise on the lines, the
-rows counted over two so that it moves in a short run): the code that end
-b asks of end a's drivers comes down a step every six rows, from 15 to 7
-in 45 rows, the swing with it from 400 mV to 305 mV; both ends stay up and
-no bit is delivered wrong. That shows the driver taking the code and the
-lanes working at the lower swing. Whether the expected waveforms' gain
-followed it down was not looked at, and where the code settles against
-noise, with the matchers' own errors, has not been run.
+That is the logic of it. Through the model's lanes the swing is the
+driver's (two lanes at 4 Gb/s, frames of four blocks; end b asks the swing
+of end a's drivers, whose frames go through the model). With no noise on
+the lines and the rows counted over two, so that it moves in a short run,
+the code comes down a step every six rows, from 15 to 5 in 57 rows, the
+swing with it from 400 mV to 285 mV; both ends stay up and no bit is
+delivered wrong. The gain of the expected waveforms follows it: at every
+code from 14 to 6 the receiver's gain control comes to within 0.1% of
+where the swing's ratio puts it, in about 100 ns (400 symbols) from the
+step. A step pulls the timing by 1.1% of a symbol, and it is back in
+200 ns.
 
+With the testbench's noise on the lines to end b, and the rows counted
+over 64 (none that it could not take and end b asks one code less, two or
+more and it asks two more), one run for each noise:
+
+| noise on a line, rms | rows end b took | the code end b asks | the swing there | rows end b could not take, of those sent | rows that were new, of those sent | blocks the repair put right | bits delivered wrong |
+|---|---|---|---|---|---|---|---|
+| 50 mV | 500 | 15, 14, 15, 14: it stays at the top | 400 and 387 mV | 10 of 536 (1.9%) | 93% | 45 of 4288 | 0 |
+| 44 mV | 1000 | down to 10 in five windows, then 12, 11, 10 twice round and 12 again | 361 to 337 mV | 10 of 1036 (1.0%) | 96% | 76 of 8288 | 0 |
+| 37.5 mV | 1500 | down to 6 in nine windows, where the first row is lost; then 5, 4 (five windows), 3 (three), 2, and up again to 4 and 6 | 294 to 257 mV | 16 of 1572 (1.0%) | 95% | 153 of 12 576 | 0 |
+| 31 mV | 1500 | down to 0 in fifteen windows; 0 for six windows, then 2 and 1 | 240 to 257 mV | 5 of 1516 (0.3%) | 99% | 38 of 12 128 | 0 |
+
+Whatever the noise, it comes to rest where the swing is seven to eight
+times the noise's rms. Rows begin to be lost at eight times: 5 of 401 at
+50 mV and the full swing, 2 of 340 at 44 mV and code 11, 2 of 219 at
+37.5 mV and code 6, 1 of 95 at 31 mV and code 1. A code or two under
+that, between one and four in a hundred are. With 31 mV, where 50 mV is
+what the swing as designed stands, the connection has the line at 0.6 of
+the swing, which is as far as the driver goes: 36% of the line's energy.
+
+The repair has work to do before rows are lost. The testbench says each
+change of the code with its counts so far (`PGRIN net swing end=a code=...
+sent=... lost=... blocks=... repairs=...`), so what came of a code is the
+difference between two of those lines. With 44 mV on the lines:
+
+| code | swing | blocks the repair put right | rows end b could not take |
+|---|---|---|---|
+| 15 and 14 | 400 and 387 mV | 1 of 1032 | 0 of 129 |
+| 13 | 374 mV | 6 of 544 | 0 of 68 |
+| 12 | 361 mV | 8 of 1816 | 0 of 227 |
+| 11 | 349 mV | 31 of 2720 | 2 of 340 |
+| 10 | 337 mV | 30 of 2176 | 8 of 272 |
+
+The connection goes by the rows it could not take and not by the blocks
+repaired, which are five to ten times as many and begin two codes sooner
+(at 37.5 mV as well: code 8 and code 6).
+
+What these runs are. The noise is a coarse one (a count that is new every
+symbol, 16 coin tosses), so a line's wrong bits rise in jumps as the swing
+comes down, seventeen times at the one where rows begin to be lost, and
+the place is sharper than Gaussian noise would leave it. The rows are
+counted over 64 and the code moves over two to four codes; over 1024, as
+the connection is generated, it has not been run (a window is then 67 us
+of the link, over an hour of simulation). Each level was run once. The
+counts by code include rows lost in the four rows after a change, while
+the gain settles, which the connection leaves out of its own count. And
+the noise is on the lines of one direction: the other direction's lines
+are the stand-in with no wrong bits, and its code goes down to 0.
 
 What this is and is not. The plans are the engine's figures for a lane
 alone, and arithmetic on them. What the frames' logic takes in area and
@@ -3695,8 +3744,10 @@ which `pgrin twin` puts in the `twins` directory).
   least certain bit. Frames that fail their check are sent again and data
   is kept off lanes that do not work (`--frame`, `--spares`), and the
   connection turns its drivers' swing down while few rows are sent again
-  (`--power`): through the model's lanes that has been run without noise
-  only, and nothing turns a receiver's currents down. The frames' logic has not been
+  (`--power`): through the model's lanes that has been run against the
+  testbench's coarse noise, the rows counted over 64. It goes by rows
+  sent again and not by the blocks repaired, which climb sooner, and
+  nothing turns a receiver's currents down. The frames' logic has not been
   through synthesis, and an end has no way to say it has nothing to send.
 - Expected waveforms set at run time from a down-sampled capture: here they
   are fixed when the IP is generated.
