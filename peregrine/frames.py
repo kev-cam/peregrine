@@ -90,6 +90,54 @@ def swing_at(code, power):
     return LOWEST ** ((power - min(max(code, 0), power)) / float(power))
 
 
+ROWS = 1024                 # rows an end counts over for the swing it asks, at the least
+REPAIRS = 16                # the repairs that are too many must be at least this many: the rows are doubled until
+MOST_ROWS = 2 ** 20         # they are, to this many at the most
+
+
+def gauge(spec):
+    """What an end of a connection goes by for the swing it asks of the other
+    end's drivers (emit/frames.py has the logic), for a specification with
+    frames: dict(
+
+        repaired  the share of a lane's blocks in which the repair turns a
+                  bit over when the lane is as bad as it may be
+                  (spec.lane_ber after the repair, which is what both the
+                  error rate to deliver and the rows that may be sent again
+                  allow): repair.repaired()
+        rows      the rows it counts over
+        blocks    the blocks in them, of the lanes that carry data
+        rhi       more blocks repaired than this, and it asks more swing
+        rlo       fewer, and it asks less
+        step      how many times the repairs one code more swing leaves are
+                  in those before it, at rhi
+        phi       more rows than this that it could not take, and it asks
+                  more: the rows that may be sent again
+        plo       fewer, and it asks less: a quarter of phi)
+
+    The repairs are the gauge: they are counted in every block, they begin
+    well before a row is lost, and where the error rate to deliver is what
+    holds the lanes they are all there is to count (a row is then lost too
+    seldom to be seen).  The rows are the requirement itself, kept beside
+    them: lanes whose blocks come out wrong more often than their repairs
+    say are caught by those.
+
+    rlo is a quarter of rhi, or half of what one code more swing leaves of
+    rhi where that is less (few steps, each a large one): the code under
+    one that is left for too few repairs must not have too many."""
+    from . import repair
+    share = repair.repaired(spec.block, spec.lane_ber)
+    step = share / repair.repaired(spec.block, spec.lane_ber, 1.0 / swing_at(spec.power - 1, spec.power))
+    each = (spec.lanes - spec.spares) * spec.frame
+    rows = ROWS
+    while share * rows * each < REPAIRS and rows < MOST_ROWS:
+        rows *= 2
+    rhi = max(1, int(round(share * rows * each)))
+    phi = max(1, int(round(spec.again * rows)))
+    return dict(repaired=share, rows=rows, blocks=rows * each, rhi=rhi, rlo=max(1, int(rhi / max(4.0, 2.0 * step))),
+                step=step, phi=phi, plo=max(1, phi // 4))
+
+
 def fields(lay):
     """Where the header's fields are, as (low bit, bits) from the header's
     first bit: dict(seq, ack, nak, lok, act, st, pw)."""

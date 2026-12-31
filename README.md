@@ -624,26 +624,74 @@ logic and the circuit, about a gigabyte for a microsecond of the link
 ### The swing, turned down by the connection
 
 Power can come down until the errors that are put right begin to climb,
-and the connection can find that place itself: it knows how many of its
-rows it had to ask for again. With `--power` (steps, 15 say) each end asks
-a swing of the other end's drivers, as a code in its frames' headers: the
-highest is the swing as designed, each code down the same ratio less
-(3.3% for 15 steps), the lowest 0.6 of it, which the gain of the expected
-waveforms follows. An end counts the rows it could not take over 1024
-rows. Fewer than a quarter of the rows that may be sent again (`--again`),
-and it asks one code less; more than may be, two codes more; if it loses a
-lane's frames altogether, two more at once. The first four rows after a
-change are not counted. The driver block takes the code (`<name>_drv`),
-through the transmitter.
+and the connection can find that place itself: each lane's repair says
+when it has turned a bit over, and the connection counts those. With
+`--power` (steps, 15 say) each end asks a swing of the other end's
+drivers, as a code in its frames' headers: the highest is the swing as
+designed, each code down the same ratio less (3.3% for 15 steps), the
+lowest 0.6 of it, which the gain of the expected waveforms follows. The
+driver block takes the code (`<name>_drv`), through the transmitter.
 
-In logic, where the stand-in for a line has twice the wrong bits for each
-code down (a 3.3% step in swing is about that, near four sigma), with one
-bit in a million wrong at the full swing and the rows counted over 128:
+What an end goes by is the blocks repaired on the lanes that carry data,
+counted over so many rows (each lane's frames say how many of their blocks
+were repaired: `nfix` of `<name>_frx`). The count that is too many follows
+from the requirement. A lane may be wrong as often as still delivers the
+error rate asked for with no more rows sent again than may be (`--again`),
+and a lane that bad has a known share of its blocks repaired: a block
+comes out wrong when two of its bits are bad together, which is far rarer
+than one, so by the rule for noise that is new for every bit the share
+repaired follows from the share that come out wrong. More blocks repaired
+than that, and the end asks one code more; fewer than a quarter of it, one
+code less. The rows it could not take are counted beside them: more than
+may be sent again, and it asks two codes more, and it asks for less only
+while those are under a quarter too. If it loses a lane's frames
+altogether, two more at once. The first four rows after a change are not
+counted. For two lanes that carry data and frames of four blocks of 64
+bits:
 
-| | what came of it |
-|---|---|
-| lines that are right | the code goes down a step a window to 0 and stays; no bit delivered wrong |
-| twice the wrong bits a code | the code comes down from 15 a step a window to 5 and then goes round 5, 7, 6 (once to 4), where one bit in 1000 to 4000 is wrong on the line; of 5188 rows the ends went back 48 and 37 times (0.9% and 0.7%: above 1.6% it asks for more swing), the lanes stayed up, and no bit of 5000 rows each way was delivered wrong |
+| the requirement | what holds the lanes | blocks repaired on a lane as wrong as it may be | rows counted over | repairs that are too many | too few |
+|---|---|---|---|---|---|
+| 1e-15 delivered, a check of 32 bits (as given) | the error rate to deliver: a row is lost three times in 100 000 | 0.094% | 4096 | 31 | 7 |
+| the same with a check of 64 bits, or 1e-12 delivered | the rows sent again: one in a hundred | 1.9% | 1024 | 156 | 39 |
+| one row in ten sent again, a check of 64 bits | the rows sent again | 6.1% | 1024 | 503 | 125 |
+| 1e-18 delivered, a check of 32 bits | the error rate to deliver | 0.0028% | 131 072 | 29 | 5 |
+
+The rows counted over are 1024 or as many more as it takes for the
+repairs that are too many to be 16 at the least (`frames.gauge`).
+
+The repairs are the better gauge on two counts. They can be counted where
+rows cannot: with the requirement as given a row is lost too seldom to be
+seen in any window, because what holds the lanes is what a check of 32
+bits lets through. A connection that goes by the rows alone, as it did
+before 0.28, takes the swing down to where one row in a hundred is lost,
+and there the engine reckons 3.6e-13 of what is delivered wrong where
+1e-15 was asked for. And they are many: where one row in a hundred is
+lost, sixteen blocks are repaired for each, so the count is steadier and
+the code comes to rest where the rows alone leave it going round.
+
+In logic, the stand-in for a line has twice the wrong bits for each code
+down (a 3.3% step in swing is about that, near four sigma), and a block
+comes out wrong when two of its bits are. Two lanes, frames of four
+blocks with a check of 64 bits, one bit in a million wrong at the full
+swing, 5000 rows each way, counted over 128 rows (1024 blocks: more than
+20 repaired are too many and fewer than 5 too few, which is what the
+generator's counts for 1024 rows come to; a row lost and the code does
+not come down, two and it goes up two):
+
+| what it goes by | the code | blocks repaired | rows lost |
+|---|---|---|---|
+| lines that are right | down a step a window to 0, and stays | none | none |
+| the rows alone (the repairs' counts set out of reach) | down a step a window to 5, then round 5, 7, 6 | 2.8% of them; 6.0% at code 5 | 34 and 27 of 5132 sent, most of them at code 5, where about one row in fifty is lost; 97% of the rows sent were new |
+| the repairs | down to 8 in seven windows; one direction stays there, the other goes between 8 and 7 | 0.8% of them; 0.7% to 0.9% at code 8, 1.7% at code 7 | none and 1 of 5000 sent |
+
+No bit was delivered wrong in any of them. And with the counts as they
+are generated for the requirement as given (4096 rows, 31 repairs too
+many and 7 too few), one bit in ten million wrong at the full swing: the
+code comes down a step a window to 8 (one direction waits a window at 10),
+where 0.08% of the blocks are repaired (26 a window), stays there six
+windows in one direction and four in the other, goes to 9 when a window
+has more than 31, and stays for the rest (0.035% repaired). No row was
+lost in 70 000 each way.
 
 That is the logic of it. Through the model's lanes the swing is the
 driver's (two lanes at 4 Gb/s, frames of four blocks; end b asks the swing
@@ -657,9 +705,10 @@ where the swing's ratio puts it, in about 100 ns (400 symbols) from the
 step. A step pulls the timing by 1.1% of a symbol, and it is back in
 200 ns.
 
-With the testbench's noise on the lines to end b, and the rows counted
-over 64 (none that it could not take and end b asks one code less, two or
-more and it asks two more), one run for each noise:
+With the testbench's noise on the lines to end b, counted over 64 rows
+(512 blocks), one run for each noise. First by the rows alone, as it was
+in 0.27 (none that it could not take and end b asks one code less, two or
+more and it asks two more):
 
 | noise on a line, rms | rows end b took | the code end b asks | the swing there | rows end b could not take, of those sent | rows that were new, of those sent | blocks the repair put right | bits delivered wrong |
 |---|---|---|---|---|---|---|---|
@@ -689,21 +738,50 @@ difference between two of those lines. With 44 mV on the lines:
 | 11 | 349 mV | 31 of 2720 | 2 of 340 |
 | 10 | 337 mV | 30 of 2176 | 8 of 272 |
 
-The connection goes by the rows it could not take and not by the blocks
-repaired, which are five to ten times as many and begin two codes sooner
-(at 37.5 mV as well: code 8 and code 6).
+The blocks repaired are five to ten times the rows lost and begin two
+codes sooner (at 37.5 mV as well: code 8 and code 6).
+
+Then by the repairs, the same noise and the same rows, with the counts the
+generator gives where it is the rows sent again that hold the lanes (these
+lanes with a check of 64 bits; brought to 64 rows that is more than 10
+blocks repaired of the 512 and end b asks a code more, fewer than 2 and no
+row lost and it asks one less; two rows lost and it asks two more, as
+before):
+
+| noise on a line, rms | the code end b asks | rows end b could not take, of those sent | by the rows alone | rows that were new, of those sent | blocks the repair put right | bits delivered wrong |
+|---|---|---|---|---|---|---|
+| 50 mV | 15, two windows at 14, and 15 again | 6 of 520 (1.2%) | 10 of 536 | 95% | 49 of 4160 | 0 |
+| 44 mV | down to 11 in five windows, then 13, 12 (five windows), 11, 10 and 12 | 7 of 1024 (0.7%) | 10 of 1036 | 97% | 36 of 8192 | 0 |
+| 37.5 mV | down to 7 in nine windows, then 9, 8, 7, 6, 5 (four windows) and 7 | 10 of 1536 (0.7%) | 16 of 1572 | 97% | 66 of 12 288 | 0 |
+| 31 mV | down a code a window to 0, and there for the last seven windows | 1 of 1500 (0.07%) | 5 of 1516 | 99.7% | 26 of 12 000 | 0 |
+
+It loses fewer rows at every noise, and at 37.5 mV it stays higher: 5 is
+the lowest code it asks, where the rows alone took it to 2. At 31 mV it
+holds the lowest swing the driver has with 0.6% of the blocks repaired and
+one row lost in 487. But a window of 64 rows leaves it small numbers to
+go by, ten repairs and two, and at 44 and 37.5 mV it still moves over
+four or five codes: what sends it up there is two rows lost in a window,
+not the repairs. Counted over the 1024 rows it is generated with, the
+numbers are 156 and 39; that has been run in logic (above), not through
+the model.
 
 What these runs are. The noise is a coarse one (a count that is new every
 symbol, 16 coin tosses), so a line's wrong bits rise in jumps as the swing
 comes down, seventeen times at the one where rows begin to be lost, and
 the place is sharper than Gaussian noise would leave it. The rows are
-counted over 64 and the code moves over two to four codes; over 1024, as
-the connection is generated, it has not been run (a window is then 67 us
-of the link, over an hour of simulation). Each level was run once. The
-counts by code include rows lost in the four rows after a change, while
-the gain settles, which the connection leaves out of its own count. And
-the noise is on the lines of one direction: the other direction's lines
-are the stand-in with no wrong bits, and its code goes down to 0.
+counted over 64; over the 1024 or 4096 a connection is generated with it
+has not been run through the model (a window of 1024 is 67 us of the
+link, over an hour of simulation). Each level was run once for each way
+of counting, and the two sets differ in more than that: those by the rows
+alone were made with 0.27's logic and frames with a check of 32 bits,
+those by the repairs with 0.28's and a check of 64. The lanes, the noise
+and the rows asked for are the same. The counts by code include rows lost
+in the four rows after a change, while the gain settles, which the
+connection leaves out of its own count. The noise is on the lines of one
+direction: the other direction's lines are the stand-in with no wrong
+bits, and its code goes down to 0. And the count of repairs that is too
+many is by the rule for noise that is new for every bit, with all bits of
+one margin: it is not the engine's own figure for these lanes.
 
 What this is and is not. The plans are the engine's figures for a lane
 alone, and arithmetic on them. What the frames' logic takes in area and
@@ -3743,10 +3821,11 @@ which `pgrin twin` puts in the `twins` directory).
   nothing uses them: the repair (`--repair`) keeps its own measure of the
   least certain bit. Frames that fail their check are sent again and data
   is kept off lanes that do not work (`--frame`, `--spares`), and the
-  connection turns its drivers' swing down while few rows are sent again
-  (`--power`): through the model's lanes that has been run against the
-  testbench's coarse noise, the rows counted over 64. It goes by rows
-  sent again and not by the blocks repaired, which climb sooner, and
+  connection turns its drivers' swing down while few blocks are repaired
+  and few rows sent again (`--power`): through the model's lanes that has
+  been run against the testbench's coarse noise, counted over 64 rows and
+  not the thousands it is generated with. The count of repairs it goes by
+  is from a rule and not from the engine's figures for the lanes, and
   nothing turns a receiver's currents down. The frames' logic has not been
   through synthesis, and an end has no way to say it has nothing to send.
 - Expected waveforms set at run time from a down-sampled capture: here they

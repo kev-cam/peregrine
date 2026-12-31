@@ -100,11 +100,14 @@ def frames_text(design):
                 100.0 * x["data"], ber_text(x["delivered"]), s.ber,
                 "met" if x["meets_ber"] and x["p_row"] <= s.again else "NOT met"))
     if s.power:
-        text += (".  The swing is the connection's to turn down: from %s in %d steps of %.2g%% to %s, a step when "
-                 "fewer than a quarter of the rows that may be are sent again, two back up when more are.  These "
-                 "figures are at the swing as given"
+        g = x["gauge"]
+        text += (".  The swing is the connection's to turn down: from %s in %d steps of %.2g%% to %s.  It goes by "
+                 "the blocks repaired, of which lanes as wrong as they may be have %.2g%%: over %d rows (%d blocks) "
+                 "a step down when fewer than %d are repaired and fewer than %d rows lost, a step up when more than "
+                 "%d are repaired, two when more than %d rows are lost.  These figures are at the swing as given"
                  % (eng(s.swing, "V"), s.power, 100.0 * (1.0 - (x["swing_low"] / s.swing) ** (1.0 / s.power)),
-                    eng(x["swing_low"], "V")))
+                    eng(x["swing_low"], "V"), 100.0 * g["repaired"], g["rows"], g["blocks"], g["rlo"], g["plo"],
+                    g["rhi"], g["phi"]))
     return text
 
 

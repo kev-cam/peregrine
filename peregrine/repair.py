@@ -169,6 +169,22 @@ def sure(ber):
     return -ndtri(np.clip(ber, 1e-300, 0.5))
 
 
+def repaired(n, ber, swing=1.0):
+    """The share of blocks of n bits (the parity among them) in which the
+    repair turns a bit over, on a lane whose error rate after the repair is
+    `ber`, if the noise is new for every bit and all the bits have one
+    margin.  The rate on the line is then Q(q) where (n - 1) Q(root 2 q) is
+    `ber` (the rule at the top), and a bit is turned over in every block
+    whose parity fails: one with an odd number of wrong bits.  swing: for
+    the same lane with so many times the swing it has at `ber`, its margin
+    with it and the noise as it was.
+
+    It is what a connection can count while nothing is yet lost: the blocks
+    repaired are many times the blocks that come out wrong."""
+    raw = float(qfunc(swing * sure(ber / (n - 1.0)) / math.sqrt(2.0)))
+    return -0.5 * math.expm1(n * math.log1p(-2.0 * raw)) if raw < 0.5 else 0.5
+
+
 # ---------------------------------------------------------------------------
 # The simulated link: its testbench puts a known noise on each lane's line.
 

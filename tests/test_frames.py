@@ -16,7 +16,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from peregrine import engine, frames
+from peregrine import engine, frames, repair
 from peregrine.emit import write_all
 from peregrine.emit.vams import emit_blocks
 from peregrine.emit.vamos import emit_harness
@@ -196,6 +196,50 @@ class TestTheSpecification(unittest.TestCase):
         self.assertFalse(s.pairs)
         self.assertTrue(LinkSpec(**{**BASE, "repair_common": 0.0}).resolved().pairs)
 
+    def test_the_blocks_repaired_on_a_lane_that_is_as_bad_as_it_may_be(self):
+        # by the rule for noise that is new for every bit: (n - 1) Q(root 2 q) after the repair where
+        # Q(q) is on the line, and a bit turned over in every block with an odd number wrong
+        for ber in (1e-10, 1e-7, 4e-5):
+            share = repair.repaired(65, ber)
+            raw = share / 65.0                                  # nearly: few blocks have three wrong
+            q = float(repair.sure(raw))
+            self.assertAlmostEqual(64 * float(repair.qfunc(math.sqrt(2.0) * q)) / ber, 1.0, delta=0.05)
+            # many blocks are repaired for each that comes out wrong (which has two wrong bits):
+            # fifteen where a row in a hundred is lost, hundreds on a lane held more tightly
+            self.assertGreater(share, (10 if ber > 1e-6 else 200) * ber * 65 / 2.0)
+            # and more swing leaves fewer
+            self.assertLess(repair.repaired(65, ber, 1.05), share)
+        self.assertGreater(repair.repaired(65, 1e-7), repair.repaired(65, 1e-10))
+
+    def test_what_an_end_goes_by_for_the_swing_it_asks(self):
+        # the error rate to deliver is what holds these lanes (a check of 32 bits): a row is then lost
+        # three times in 100 000, far too seldom to count, and a block in a thousand is repaired
+        s = LinkSpec(**{**BASE, "power": 15}).resolved()
+        g = frames.gauge(s)
+        self.assertEqual(g["repaired"], repair.repaired(65, s.lane_ber))
+        self.assertAlmostEqual(g["repaired"], 0.00094, delta=0.00002)
+        self.assertLess(frames.reckon(s.lane_ber, frames.layout(64, 4, 32, 4, 15), 2)["p_row"], 1e-4)
+        # so the rows are counted over 4096, where 31 repairs are too many and fewer than 7 too few
+        self.assertEqual((g["rows"], g["blocks"], g["rhi"], g["rlo"]), (4096, 4096 * 2 * 4, 31, 7))
+        self.assertEqual((g["phi"], g["plo"]), (41, 10))
+        # with a check of 64 bits it is the rows sent again that hold them: one in a hundred lost
+        # goes with a block in fifty repaired, and 1024 rows are enough to count over
+        s = LinkSpec(**{**BASE, "power": 15, "crc": 64}).resolved()
+        g = frames.gauge(s)
+        self.assertAlmostEqual(frames.reckon(s.lane_ber, frames.layout(64, 4, 64, 4, 15), 2)["p_row"], 0.01, delta=1e-4)
+        self.assertAlmostEqual(g["repaired"], 0.019, delta=0.0005)
+        self.assertEqual((g["rows"], g["rhi"], g["rlo"], g["phi"], g["plo"]), (1024, 156, 39, 10, 2))
+        # a code more swing leaves 1.5 times fewer repairs there: a quarter is room enough
+        self.assertAlmostEqual(g["step"], 1.55, delta=0.02)
+        # with four large steps one leaves six times fewer, and the lower count is half of that
+        g = frames.gauge(LinkSpec(**{**BASE, "power": 4, "crc": 64}).resolved())
+        self.assertGreater(g["step"], 6.0)
+        self.assertEqual((g["rhi"], g["rlo"]), (156, int(156 / (2 * g["step"]))))
+        # a stricter requirement is counted over more rows, never fewer repairs
+        g = frames.gauge(LinkSpec(**{**BASE, "power": 15, "ber": 1e-18}).resolved())
+        self.assertGreater(g["rows"], 4096)
+        self.assertGreaterEqual(g["rhi"], frames.REPAIRS)
+
 
 class TestGenerated(unittest.TestCase):
     @classmethod
@@ -241,11 +285,22 @@ class TestGenerated(unittest.TestCase):
         self.assertAlmostEqual(math.exp(-15 * k), frames.LOWEST, places=6)
         self.assertIn("module f_tx (clk, tdata, tnext, pw, pad);", out["f_tx.vams"])
         self.assertIn(".pw0(pw[0]), .pw1(pw[1]), .pw2(pw[2]), .pw3(pw[3]),", out["f_tx.vams"])
-        # the connection counts the rows it could not take: one in a hundred may be
+        # the connection counts the blocks repaired and the rows it could not take (frames.gauge)
         conn = out["f_conn.v"]
-        for text in ("parameter integer PWIN = 1024;", "parameter integer PHI = 10;", "parameter integer PLO = 2;",
-                     "output [3:0] swing, ask;", "reg [3:0] swing_r = 15, ask_r = 15;"):
+        for text in ("parameter integer PWIN = 4096;", "parameter integer PHI = 41;", "parameter integer PLO = 10;",
+                     "parameter integer RHI = 31;", "parameter integer RLO = 7;",
+                     "output [3:0] swing, ask;", "reg [3:0] swing_r = 15, ask_r = 15;",
+                     "input [8:0] rfix;", "0.094% of their blocks, 32768 in PWIN rows"):
             self.assertIn(text, conn)
+        # each lane's frames say how many of their blocks were repaired: up to four, three bits
+        self.assertIn("module f_frx (bclk, fdata, fvalid, fixed, flock, pay, hdr, good, sync, done, nfix);",
+                      out["f_frx.v"])
+        self.assertIn("output [2:0] nfix;", out["f_frx.v"])
+        for tb in ("f_net_tb.v", "f_conn_tb.vams"):
+            self.assertIn(".RHI(`PGRIN_RHI), .RLO(`PGRIN_RLO))", out[tb])
+            self.assertIn(" `define PGRIN_RHI 31\n", out[tb])
+            self.assertIn(".nfix(rfix_b[8:6]));", out[tb])
+        self.assertIn(".fixed(fixed[2]), .flock(flock[2]),", out["f_conn_tb.vams"])
         # the lanes' own testbench has no connection: its drivers stay at the swing as designed
         self.assertIn("wire [3:0] pwtop = 15;", out["f_tb.vams"])
         self.assertIn(".pw(pwtop),", out["f_tb.vams"])
@@ -253,7 +308,9 @@ class TestGenerated(unittest.TestCase):
         # without it the driver is as it was, and the code stays nothing
         self.assertIn("module f_drv (d, pad);", self.out["f_drv.vams"])
         self.assertNotIn("PWIN", self.out["f_conn.v"])
+        self.assertNotIn("RHI", self.out["f_net_tb.v"])
         self.assertIn("reg [2:0] swing_r = 0, ask_r = 0;", self.out["f_conn.v"])
+        self.assertIn("is not looked at", self.out["f_conn.v"])
 
     def test_how_they_are_run(self):
         h = emit_harness(self.design, sorted(self.out), self.out)
@@ -409,10 +466,58 @@ class TestTwoEndsInLogic(unittest.TestCase):
         self.assertTrue(ok, text)
         self.assertEqual(ends["a"]["wrong"] + ends["b"]["wrong"], 0)
 
-    def test_the_swing_comes_down_until_rows_are_sent_again(self):
+    def said(self, text, end):
+        """The counts with each change of an end's swing: [rows, sent, again, lost, frames, bad,
+        blocks, repairs] for each."""
+        return [[int(n) for n in m.groups()] for m in re.finditer(
+            r"PGRIN net swing end=%s code=\d+ rows=(\d+) sent=(\d+) again=(\d+) lost=(\d+) frames=(\d+) "
+            r"bad=(\d+) blocks=(\d+) repairs=(\d+)\n" % end, text)]
+
+    def test_the_swing_comes_down_until_the_repairs_climb(self):
         # the stand-in line has twice the wrong bits for each code the swing is down; an end counts
-        # the rows it could not take over 64 and asks one code less while there are none
-        ok, ends, lanes, text = self.run_it(dict(ROWS=1500, ERR=42950, PWIN=64, PHI=1, PLO=1), power=15)
+        # over 64 rows (512 blocks of its two lanes): more than ten blocks repaired and it asks a code
+        # more, fewer than two and no row lost and it asks one less
+        how = dict(ROWS=1500, ERR=42950, PWIN=64, PHI=1, PLO=1)
+        ok, ends, lanes, text = self.run_it(dict(how, RHI=10, RLO=2), power=15)
+        self.assertTrue(ok, text)
+        # with the rows alone to go by it comes further down, to where they are lost
+        ok, rows, _, alone = self.run_it(dict(how, RHI=1000000, RLO=1000000), power=15)
+        self.assertTrue(ok, alone)
+        for e in "ab":
+            x = ends[e]
+            self.assertEqual(x["wrong"], 0)
+            self.assertEqual(x["codes"][:3], [14, 13, 12])
+            # it stops where one block in a hundred or so is repaired, and stays within a code of there
+            self.assertGreaterEqual(min(x["codes"]), 10)
+            self.assertLessEqual(max(x["codes"][4:] + [x["swing"]]), 12)
+            said = self.said(text, e)
+            total = [x["rows"], x["sent"], x["again"], x["lost"]] + [
+                sum(v[k] for (end, _), v in lanes.items() if end == e) for k in ("frames", "bad", "blocks", "repairs")]
+            per = {}
+            for code, p, q in zip(x["codes"], said, said[1:] + [total]):
+                per[code] = [n + j - i for n, i, j in zip(per.get(code, [0] * 8), p, q)]
+            most = max(per, key=lambda c: per[c][6])
+            self.assertGreater(per[most][6], total[6] // 2)     # most of the run is spent at one code,
+            self.assertGreater(per[most][7] / float(per[most][6]), 1.5 / 512.0)     # with the repairs between
+            self.assertLess(per[most][7] / float(per[most][6]), 11 / 512.0)         # the two counts
+            # a code more follows more than ten repairs since the change before
+            steps = [b - a for a, b in zip(x["codes"], x["codes"][1:])]
+            self.assertTrue(set(steps) <= {-1, 1, 2}, steps)
+            for a, b, step in zip(said, said[1:], steps):
+                if step == 1:
+                    self.assertGreater(b[7] - a[7], 10)
+            # few rows are lost there: a fifth, at the most, of those lost with the rows alone to go by
+            self.assertLessEqual(x["lost"], 4)
+            self.assertGreater(rows[e]["lost"], 5 * max(1, x["lost"]))
+            self.assertLess(min(rows[e]["codes"]), min(x["codes"]))
+            # and more of the rows sent are new ones
+            self.assertGreater(x["taken"] / float(x["sent"]), rows[e]["taken"] / float(rows[e]["sent"]) + 0.02)
+
+    def test_the_swing_comes_down_until_rows_are_sent_again(self):
+        # the repairs left out of it (counts no window reaches): an end counts the rows it could not
+        # take over 64 and asks one code less while there are none
+        ok, ends, lanes, text = self.run_it(dict(ROWS=1500, ERR=42950, PWIN=64, PHI=1, PLO=1, RHI=1000000,
+                                                 RLO=1000000), power=15)
         self.assertTrue(ok, text)
         for e in "ab":
             x = ends[e]
@@ -429,9 +534,7 @@ class TestTwoEndsInLogic(unittest.TestCase):
             self.assertTrue(set(steps) <= {-1, 2}, steps)
             # each change is said with the counts so far, so that what came of a code can be read
             # from a run: they only grow, and end no higher than the run's own
-            said = [[int(n) for n in m.groups()] for m in re.finditer(
-                r"PGRIN net swing end=%s code=\d+ rows=(\d+) sent=(\d+) again=(\d+) lost=(\d+) frames=(\d+) "
-                r"bad=(\d+) blocks=(\d+) repairs=(\d+)\n" % e, text)]
+            said = self.said(text, e)
             self.assertEqual(len(said), len(x["codes"]))
             for a, b in zip(said, said[1:]):
                 self.assertTrue(all(p <= q for p, q in zip(a, b)), (a, b))

@@ -27,8 +27,8 @@ def frame_blocks(design, out):
     s = design.spec
     n = s.name
     lay = frames.layout(s.repair, s.frame, s.crc, s.window, s.power)
-    pwin = 1024
-    phi = max(1, int(round(s.again * pwin)))
+    g = frames.gauge(s)
+    fb = int(s.frame).bit_length()          # bits of a frame's count of blocks repaired
     f = frames.fields(lay)
     nl, nd = s.lanes, s.lanes - s.spares
     w = s.word
@@ -55,23 +55,32 @@ def frame_blocks(design, out):
              seq_lo=f["seq"][0], ack_lo=f["ack"][0], ack_hi=f["ack"][0] + S - 1, nak=f["nak"][0],
              lok=f["lok"][0], act=f["act"][0], st_lo=f["st"][0], st_hi=f["st"][0] + 1,
              pw_lo=f["pw"][0], pw_hi=f["pw"][0] + lay["pw"] - 1, pwm1=lay["pw"] - 1, pwb=lay["pw"], top=s.power,
-             pwin=pwin, phi=phi, plo=max(1, phi // 4),
+             pwin=g["rows"], phi=g["phi"], plo=g["plo"], rhi=g["rhi"], rlo=g["rlo"], fb=fb, fbm1=fb - 1,
+             nfb=nl * fb, nfbm1=nl * fb - 1, share="%.2g" % (100.0 * g["repaired"]), pblocks=g["blocks"],
              low="%.3g" % (100.0 * frames.swing_at(0, s.power)),
              step="%.2g" % (100.0 * (1.0 - frames.swing_at(s.power - 1, s.power))) if s.power else "0")
     v["pwnote"] = ("""//
 // The swing.  This end asks a swing of the other end's drivers, as a code in
 // its frames' headers (ask): %(top)d is the swing as designed, each code down
-// %(step)s%% less, 0 is %(low)s%% of it.  It counts the rows it could not take over
-// PWIN rows: more than PHI, and it asks PUP codes more; fewer than PLO, one
-// code less.  The first PDEAD rows after are not counted: the swing and the
-// expected waveforms' gain are on their way.  If it loses a lane's frames
-// altogether it asks PUP codes more at once.  What the other end asks comes
-// out on swing, for this end's drivers.""" % v) if s.power else """//
+// %(step)s%% less, 0 is %(low)s%% of it.  Over PWIN rows it counts two things: the
+// blocks in which the repair turned a bit over, on the lanes that carry data
+// (rfix: each lane's count for its last frame, from its %(n)s_frx), and the
+// rows it could not take.  More blocks repaired than RHI, and it asks one
+// code more; more rows than PHI, PUP codes more; fewer blocks than RLO and
+// fewer rows than PLO, one code less.  RHI is what lanes as wrong as they may
+// be have repaired (%(share)s%% of their blocks, %(pblocks)d in PWIN rows), and PHI the
+// rows that may be sent again.  The first PDEAD rows after a change are not
+// counted: the swing and the expected waveforms' gain are on their way.  If
+// it loses a lane's frames altogether it asks PUP codes more at once.  What
+// the other end asks comes out on swing, for this end's drivers.""" % v) if s.power else """//
 // swing and ask are a code for the drivers' swing, which this connection does
-// not turn down: both stay 0."""
+// not turn down: both stay 0, and rfix (each lane's count of the blocks
+// repaired in its last frame) is not looked at."""
     v["pwparams"] = ("""  parameter integer PWIN = %(pwin)d;
   parameter integer PHI = %(phi)d;
   parameter integer PLO = %(plo)d;
+  parameter integer RHI = %(rhi)d;
+  parameter integer RLO = %(rlo)d;
   parameter integer PUP = 2;
   parameter integer PDEAD = 4;
 """ % v) if s.power else ""
@@ -81,16 +90,25 @@ def frame_blocks(design, out):
       ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
       prow = -PDEAD;
       plost = 0;
+      pfix = 0;
     end
 """ % v if s.power else ""
     v["pwcount"] = """        // the swing asked of the other end
-        if (prow >= 0 && !ok && miss && !nak) plost = plost + 1;
+        if (prow >= 0) begin
+          if (!ok && miss && !nak) plost = plost + 1;
+          for (rk = 0; rk < %(nl)d; rk = rk + 1) if (act_r[rk] && got[rk]) begin
+            for (ri = 0; ri < %(fb)d; ri = ri + 1) fw[ri] = rfix[rk * %(fb)d + ri];
+            pfix = pfix + fw;
+          end
+        end
         prow = prow + 1;
         if (prow >= PWIN) begin
           if (plost > PHI) ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
-          else if (plost < PLO && ask_r > 0) ask_r = ask_r - 1;
+          else if (pfix > RHI) ask_r = (ask_r < %(top)d) ? ask_r + 1 : %(top)d;
+          else if (plost < PLO && pfix < RLO && ask_r > 0) ask_r = ask_r - 1;
           prow = -PDEAD;
           plost = 0;
+          pfix = 0;
         end
 """ % v if s.power else ""
 
@@ -179,20 +197,28 @@ endmodule
 // and is not taken (the row it belongs to is sent again in any case).  pay
 // and hdr are the last good frame's.  While the frames are not found done
 // changes about once a frame's time, with good low.
-module %(n)s_frx (bclk, fdata, fvalid, flock, pay, hdr, good, sync, done);
-  input bclk, fvalid, flock;
+//
+// nfix is how many of the frame's blocks the repair turned a bit over in
+// (fixed, with each block), whether the frame checked or not: the connection
+// goes by it for the swing it asks.  (Of the blocks since the frame before,
+// which are the frame's own once the frames are found.)
+module %(n)s_frx (bclk, fdata, fvalid, fixed, flock, pay, hdr, good, sync, done, nfix);
+  input bclk, fvalid, fixed, flock;
   input [%(dm1)d:0] fdata;
   output [%(pm1)d:0] pay;
   output [%(hm1)d:0] hdr;
   output good, sync, done;
+  output [%(fbm1)d:0] nfix;
   parameter integer LOCK = 2;
   parameter integer LOSE = 4;
   reg [%(wnm1)d:0] win = 0;                   // the frame, and the %(xb)d block%(xpl)s before it in the low bits
   reg [%(pm1)d:0] pay_r = 0;
   reg [%(hm1)d:0] hdr_r = 0;
   reg [%(cm1)d:0] crc;
+  reg [%(fbm1)d:0] nfix_r = 0;
   reg good_r = 1'b0, sync_r = 1'b0, done_r = 1'b0, prev = 1'b0, fb, ok;
-  integer cnt = 0, run = 0, miss = 0, slid = 0, i;
+  integer cnt = 0, run = 0, miss = 0, slid = 0, fx = 0, i;
+  assign nfix = nfix_r;
   assign pay = pay_r;
   assign hdr = hdr_r;
   assign good = good_r;
@@ -205,10 +231,11 @@ module %(n)s_frx (bclk, fdata, fvalid, flock, pay, hdr, good, sync, done);
         done_r <= ~done_r;
       end
       sync_r <= 1'b0;
-      cnt = 0; run = 0; miss = 0; slid = 0;
+      cnt = 0; run = 0; miss = 0; slid = 0; fx = 0;
     end else if (fvalid === 1'b1) begin
       win = {fdata, win[%(wnm1)d:%(nd)d]};
       cnt = cnt + 1;
+      if (fixed === 1'b1) fx = fx + 1;
       if (cnt >= %(b)d) begin
         crc = {%(c)d{1'b1}};
         for (i = 0; i < %(ph)d; i = i + 1) begin
@@ -221,6 +248,8 @@ module %(n)s_frx (bclk, fdata, fvalid, flock, pay, hdr, good, sync, done);
         if (sync_r || ok) begin
           // a frame, or where one should be
           cnt = 0; slid = 0;
+          nfix_r <= fx;
+          fx = 0;
           if (ok) begin
             miss = 0;
             run = run + 1;
@@ -244,6 +273,7 @@ module %(n)s_frx (bclk, fdata, fvalid, flock, pay, hdr, good, sync, done);
           run = 0;
           prev = 1'b0;
           cnt = %(b)d - 1;
+          fx = 0;
           slid = slid + 1;
           if (slid >= %(b)d) begin
             slid = 0;
@@ -291,7 +321,7 @@ endmodule
 // to training, this end does too, and the lanes are chosen again.  The rows'
 // numbers and the rows kept go on through that: nothing is lost by it.
 %(pwnote)s
-module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, tpay, thdr, rpay, rhdr, rgood, rsync, rdone,
+module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, tpay, thdr, rpay, rhdr, rgood, rsync, rdone, rfix,
                    up, map, again, lost, swing, ask);
   input soon, clk;
   input [%(rpm1)d:0] sdata;
@@ -303,6 +333,7 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, tpay, thdr, rpay, rhd
   input [%(npm1)d:0] rpay;
   input [%(nhm1)d:0] rhdr;
   input [%(nlm1)d:0] rgood, rsync, rdone;
+  input [%(nfbm1)d:0] rfix;                    // blocks repaired in each lane's last frame: %(fb)d bits a lane
   output up;
   output [%(nlm1)d:0] map;
   output again, lost;                         // change when rows are sent again, and when a row is not taken
@@ -327,7 +358,8 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, tpay, thdr, rpay, rhd
   reg [%(nlm1)d:0] plok = 0, pact = 0, pin = 0, got = 0, seen = 0, tog;
   reg [%(rpm1)d:0] ddata_r = 0;
   reg nak = 1'b0, pnak = 1'b0, pany = 1'b0, dvalid_r = 1'b0, lost_r = 1'b0, ok, miss, first;
-  integer timer = 0, ahead, rslt, ri, rk, prow = 0, plost = 0;
+  integer timer = 0, ahead, rslt, ri, rk, prow = 0, plost = 0, pfix = 0;
+  reg [%(fbm1)d:0] fw;
   reg [%(pwm1)d:0] swing_r = %(top)d, ask_r = %(top)d;
   assign stake = stake_r;
   assign again = again_r;
@@ -586,6 +618,7 @@ def _model_lane(design, v, k, P, H, decl, inst):
     nzb = b["repair"]["nz_bits"]
     e = dict(v, k=k, seed=frames.seed(k), plo=k * P, phi=(k + 1) * P - 1, hlo=k * H, hhi=(k + 1) * H - 1,
              flo=k * s.repair, fhi=(k + 1) * s.repair - 1, nzm1=nzb - 1, mid=2 ** (nzb - 1),
+             xlo=k * v["fb"], xhi=(k + 1) * v["fb"] - 1,
              nseed=(0x2C0FFEE1 + 0x01234567 * k) % 0x7FFFFFFF or 1, tosses=_NOISE_BITS, htoss=_NOISE_BITS // 2,
              fs=_fs(b["module"]["late"][k] * design.ui), half=half, ui=ui,
              tck=".tclk(tclk_a%d)" % k if tree else ".clk(clk_t%d)" % k,
@@ -605,8 +638,8 @@ def _model_lane(design, v, k, P, H, decl, inst):
   %(n)s_tx u_tx%(k)d (.clk(clk_t%(k)d), .tdata(td_a%(k)d), .tnext(tn_a%(k)d),%(wck)s%(pwcon)s .pad(pad_t%(k)d));
   %(n)s_nz u_nz%(k)d (.a(pad_r%(k)d), .b(pad_n%(k)d), %(pins)s);
   %(n)s_frx u_frx_b%(k)d (.bclk(bclk[%(k)d]), .fdata(fdata[%(fhi)d:%(flo)d]), .fvalid(fvalid[%(k)d]),
-      .flock(flock[%(k)d]), .pay(rpay_b[%(phi)d:%(plo)d]), .hdr(rhdr_b[%(hhi)d:%(hlo)d]),
-      .good(rgood_b[%(k)d]), .sync(rsync_b[%(k)d]), .done(rdone_b[%(k)d]));
+      .fixed(fixed[%(k)d]), .flock(flock[%(k)d]), .pay(rpay_b[%(phi)d:%(plo)d]), .hdr(rhdr_b[%(hhi)d:%(hlo)d]),
+      .good(rgood_b[%(k)d]), .sync(rsync_b[%(k)d]), .done(rdone_b[%(k)d]), .nfix(rfix_b[%(xhi)d:%(xlo)d]));
   initial begin
     #(%(half)d + (%(fs)d)) ;
     %(clock)s
@@ -715,6 +748,7 @@ def _testbench(design, lay, v, model=False):
             e = dict(v, e=end, o=far, k=k, seed=frames.seed(k), nseed=1 + (0x1234567 + 0x0F1E2D3 * k
                                                                             + (0x2468ACE if end == "b" else 0)) % 0x7FFFFFFE,
                      plo=k * P, phi=(k + 1) * P - 1, hlo=k * H, hhi=(k + 1) * H - 1, cnm1=cn - 1,
+                     xlo=k * v["fb"], xhi=(k + 1) * v["fb"] - 1,
                      late=(ui // 16) * ((3 * k + (1 if end == "b" else 0)) % 4),
                      tck=".tclk(tclk_%s%d)" % (end, k) if tree else ".clk(clk_%s)" % end,
                      sck=".clk(clk_%s), .tclk(tclk_%s%d)," % (end, end, k) if tree else ".clk(clk_%s)," % end)
@@ -733,8 +767,8 @@ def _testbench(design, lay, v, model=False):
   %(n)s_fix u_fix_%(o)s%(k)d (.smp(smp_%(o)s%(k)d), .c(c_%(o)s%(k)d), .low(low_%(o)s%(k)d), .take(take_%(o)s%(k)d),
       .fdata(fd_%(o)s%(k)d), .fvalid(fv_%(o)s%(k)d), .fixed(fx_%(o)s%(k)d), .flock(fl_%(o)s%(k)d));
   %(n)s_frx u_frx_%(o)s%(k)d (.bclk(smp_%(o)s%(k)d), .fdata(fd_%(o)s%(k)d), .fvalid(fv_%(o)s%(k)d),
-      .flock(fl_%(o)s%(k)d), .pay(rpay_%(o)s[%(phi)d:%(plo)d]), .hdr(rhdr_%(o)s[%(hhi)d:%(hlo)d]),
-      .good(rgood_%(o)s[%(k)d]), .sync(rsync_%(o)s[%(k)d]), .done(rdone_%(o)s[%(k)d]));
+      .fixed(fx_%(o)s%(k)d), .flock(fl_%(o)s%(k)d), .pay(rpay_%(o)s[%(phi)d:%(plo)d]), .hdr(rhdr_%(o)s[%(hhi)d:%(hlo)d]),
+      .good(rgood_%(o)s[%(k)d]), .sync(rsync_%(o)s[%(k)d]), .done(rdone_%(o)s[%(k)d]), .nfix(rfix_%(o)s[%(xhi)d:%(xlo)d]));
   always @(rdone_%(o)s[%(k)d]) if (up_%(o)s && counting) begin
     nfr_%(o)s%(k)d = nfr_%(o)s%(k)d + 1;
     if (!rgood_%(o)s[%(k)d]) nbf_%(o)s%(k)d = nbf_%(o)s%(k)d + 1;
@@ -747,7 +781,8 @@ def _testbench(design, lay, v, model=False):
     for end, far, sd in (("a", "b", 0x5EED5EE), ("b", "a", 0x0BADCAFE & 0x7FFFFFFF)):
         slow = "" if end == "a" else " + `PGRIN_SLOW_B"
         e = dict(v, e=end, o=far, sd=sd, ui=ui, slow=slow,
-                 pwset=" #(.PWIN(`PGRIN_PWIN), .PHI(`PGRIN_PHI), .PLO(`PGRIN_PLO))" if s.power else "",
+                 pwset=(" #(.PWIN(`PGRIN_PWIN), .PHI(`PGRIN_PHI), .PLO(`PGRIN_PLO), .RHI(`PGRIN_RHI), "
+                        ".RLO(`PGRIN_RLO))") if s.power else "",
                  # each change of an end's swing, with the counts so far: what came of a code is the
                  # difference between two of these lines
                  pwsay=('  always @(sw_%s) if ($time > 0) $display("PGRIN net swing end=%s code=%%0d rows=%%0d '
@@ -769,8 +804,8 @@ def _testbench(design, lay, v, model=False):
   end
   %(n)s_conn%(pwset)s u_conn_%(e)s (.soon(soon_%(e)s[0]), .clk(bck_%(e)s), .sdata(sd_%(e)s), .stake(sk_%(e)s), .ddata(dd_%(e)s),
       .dvalid(dv_%(e)s), .tpay(tpay_%(e)s), .thdr(thdr_%(e)s), .rpay(rpay_%(e)s), .rhdr(rhdr_%(e)s),
-      .rgood(rgood_%(e)s), .rsync(rsync_%(e)s), .rdone(rdone_%(e)s), .up(up_%(e)s), .map(map_%(e)s),
-      .again(ag_%(e)s), .lost(lo_%(e)s), .swing(sw_%(e)s), .ask(ask_%(e)s));
+      .rgood(rgood_%(e)s), .rsync(rsync_%(e)s), .rdone(rdone_%(e)s), .rfix(rfix_%(e)s), .up(up_%(e)s),
+      .map(map_%(e)s), .again(ag_%(e)s), .lost(lo_%(e)s), .swing(sw_%(e)s), .ask(ask_%(e)s));
   task src_%(e)s;
     begin
       for (i_%(e)s = 0; i_%(e)s < %(rp)d; i_%(e)s = i_%(e)s + 1) begin
@@ -797,6 +832,7 @@ def _testbench(design, lay, v, model=False):
         decl.append("  reg clk_%(e)s = 1'b0, bck_%(e)s = 1'b0;\n"
                     "  wire [%(nlm1)d:0] soon_%(e)s, rgood_%(e)s, rsync_%(e)s, rdone_%(e)s, map_%(e)s;\n"
                     "  wire [%(npm1)d:0] tpay_%(e)s, rpay_%(e)s;\n  wire [%(nhm1)d:0] thdr_%(e)s, rhdr_%(e)s;\n"
+                    "  wire [%(nfbm1)d:0] rfix_%(e)s;\n"
                     "  reg [%(rpm1)d:0] sd_%(e)s = 0;\n  wire [%(rpm1)d:0] dd_%(e)s;\n"
                     "  wire sk_%(e)s, dv_%(e)s, up_%(e)s, ag_%(e)s, lo_%(e)s;\n  wire [%(pwm1)d:0] sw_%(e)s, ask_%(e)s;\n"
                     "  reg [30:0] sl_%(e)s = 31'h%(sd)08x, cl_%(e)s = 31'h%(sd)08x;\n"
@@ -813,9 +849,14 @@ def _testbench(design, lay, v, model=False):
     t = dict(v, decl="\n".join(([mdecl] if model else []) + decl), inst="\n".join(([minst] if model else []) + inst),
              ends="\n".join(ends), tally="\n".join(tally), ui=ui, mhelp=mhelp, mdefs=mdefs,
              tbname="conn_tb" if model else "net_tb", frame_fs=lay["line"] * ui,
-             pwhelp=("""//   PGRIN_PWIN      rows over which an end counts those it could not take, for the swing it asks
-//   PGRIN_PHI       more of them than this, and it asks more swing
-//   PGRIN_PLO       fewer than this, and it asks less
+             pwhelp=("""//   PGRIN_PWIN      rows over which an end counts, for the swing it asks: the blocks repaired on
+//                   the lanes that carry data, and the rows it could not take
+//   PGRIN_RHI       more blocks repaired than this, and it asks a code more swing
+//   PGRIN_RLO       fewer than this (and fewer rows than PGRIN_PLO), and it asks a code less
+//   PGRIN_PHI       more rows that it could not take than this, and it asks two codes more
+//   PGRIN_PLO       fewer than this (and fewer blocks than PGRIN_RLO), and it asks a code less
+//                   (the four counts are for PGRIN_PWIN rows: a run over fewer wants them less,
+//                   and counts as large as the blocks leave the repairs out of it)
 """ if s.power else ""),
              pwdefs=("""`ifndef PGRIN_PWIN
  `define PGRIN_PWIN %(pwin)d
@@ -825,6 +866,12 @@ def _testbench(design, lay, v, model=False):
 `endif
 `ifndef PGRIN_PLO
  `define PGRIN_PLO %(plo)d
+`endif
+`ifndef PGRIN_RHI
+ `define PGRIN_RHI %(rhi)d
+`endif
+`ifndef PGRIN_RLO
+ `define PGRIN_RLO %(rlo)d
 `endif
 """ % v if s.power else ""),
              what=("""// Two ends of a connection (%(n)s_conn) and their %(nl)d lanes.  End a's frames go

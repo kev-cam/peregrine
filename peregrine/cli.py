@@ -104,8 +104,8 @@ _INTEGERS = [
     ("--spares", "spares", "of the lanes, how many are to spare: the others carry the data, and a lane "
                            "that does not work has its place taken (wants --frame; default 0)"),
     ("--power", "power", "steps the connection may take its drivers' swing down by, from --swing to 0.6 of "
-                         "it, as long as few of its rows are sent again, e.g. 15 (wants --frame; default 0: "
-                         "the swing stays)"),
+                         "it, as long as few of its blocks are repaired and few of its rows sent again, e.g. 15 "
+                         "(wants --frame; default 0: the swing stays)"),
 ]
 
 

@@ -75,6 +75,7 @@ def _frames_report(s, lay, ber):
     got = frames.reckon(ber, lay, lanes, s.pairs)
     return dict(got, lanes=lanes, spares=s.spares, payload=lay["payload"], header=lay["header"], crc=lay["crc"],
                 power=s.power, swing_low=s.swing * frames.swing_at(0, s.power),
+                gauge=frames.gauge(s) if s.power else None,
                 bits=lay["bits"], line=lay["line"], window=lay["window"], kept=lay["kept"],
                 data_rate=lanes * s.rate * got["data"], meets_ber=bool(got["delivered"] <= s.ber))
 

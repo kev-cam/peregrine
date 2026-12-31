@@ -176,7 +176,8 @@ class LinkSpec:
     spares: int = 0                  # of the lanes, how many are to spare: the others carry the data
     again: float = 0.01              # the largest share of rows that may arrive wrong and be sent again
     power: int = 0                   # steps a connection may take its drivers' swing down by, from the swing
-                                     # given to 0.6 of it, as long as few rows are sent again; 0 = it does not
+                                     # given to 0.6 of it, as long as few blocks are repaired and few rows sent
+                                     # again; 0 = it does not
     word: int = 16                   # parallel word width
     ser: str = "shift"               # the serializer: "shift", a shift register on a clock at the bit
                                      # rate, or "tree", a tree of 2:1 multiplexers on divided clocks,
