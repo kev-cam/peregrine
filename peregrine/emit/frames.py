@@ -150,7 +150,14 @@ def frame_blocks(design, out):
 // rows that may be sent again.  The first PDEAD rows after a change are not
 // counted: the swing and the expected waveforms' gain are on their way.  If
 // it loses a lane's frames altogether it asks PUP codes more at once.  What
-// the other end asks comes out on swing, for this end's drivers.""" % v) if s.power else """//
+// the other end asks comes out on swing, for this end's drivers.
+//
+// That is three clocks' work and is done in three: a row is looked at in one
+// (taken or not, which is all the other end waits for), counted in the next,
+// and when the rows counted are PWIN the counts are weighed in the one after.
+// A lane's loss goes the same way a clock behind, so that what is counted,
+// and from where, is as if it were all done at once, with rows a clock apart
+// if they come so.  Neither count goes on once it is past RHI or PHI.""" % v) if s.power else """//
 // swing and ask are a code for the drivers' swing, which this connection does
 // not turn down: both stay 0, and rfix (each lane's count of the blocks
 // repaired in its last frame) is not looked at."""
@@ -161,45 +168,69 @@ def frame_blocks(design, out):
   parameter integer RLO = %(rlo)d;
   parameter integer PUP = 2;
   parameter integer PDEAD = 4;
-  localparam PB = $clog2(PWIN + 2), XB = $clog2(PWIN * %(ndb)d + 2), DB = $clog2(PDEAD + 2);
-  reg [PB-1:0] prow, plost;
-  reg [XB-1:0] pfix;
+  localparam PB = $clog2(PWIN + 2), LB = $clog2(PHI + 2), XB = $clog2(RHI + %(ndb)d + 2), DB = $clog2(PDEAD + 2);
+  reg [PB-1:0] prow;
+  reg [LB-1:0] plost;                         // the rows not taken, and the blocks repaired: neither is counted
+  reg [XB-1:0] pfix;                          // on once it is past what is too many
   reg [DB-1:0] pdead;
   reg [%(fbm1)d:0] fw;
   reg [%(fsbm1)d:0] fs;
+  reg [%(nfbm1)d:0] fq;                        // the row to count: its lanes' blocks repaired,
+  reg cq, lq;                                 // that there is one, that it was not taken;
+  reg kq, wq;                                 // a lane's frames were lost; PWIN rows are counted
 """ % v) if s.power else ""
-    v["pwreset"] = " prow = 0; plost = 0; pfix = 0; pdead = 0; fw = 0; fs = 0;" if s.power else ""
-    v["pwkick"] = """      if (kick != kicked) begin
-        // a lane's frames were lost: more swing asked for at once
-        kicked = kick;
-        ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
+    v["pwreset"] = (" prow = 0; plost = 0; pfix = 0; pdead = 0; fw = 0; fs = 0;\n"
+                    "      cq <= 1'b0; lq <= 1'b0; fq <= 0; kq <= 1'b0; wq = 1'b0;") if s.power else ""
+    v["pwkick"] = """      // the blocks repaired in the row that is to be counted
+      fs = 0;
+      for (rk = 0; rk < %(nl)d; rk = rk + 1) begin
+        for (ri = 0; ri < %(fb)d; ri = ri + 1) fw[ri] = fq[rk * %(fb)d + ri];
+        fs = fs + fw;
+      end
+      if (wq) begin
+        // PWIN rows are counted: more swing, less, or as it is
+        if (plost > PHI) ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
+        else if (pfix > RHI) ask_r = (ask_r < %(top)d) ? ask_r + 1'b1 : %(top)d;
+        else if (plost < PLO && pfix < RLO && ask_r > 0) ask_r = ask_r - 1'b1;
+      end
+      // a lane's frames were lost: more swing asked for at once
+      if (kq) ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
+      if (wq || kq) begin
+        // the counts start again, with the row that is to be counted in this clock if there is one
         prow = 0;
-        pdead = PDEAD;
         plost = 0;
         pfix = 0;
-      end
-""" % v if s.power else ""
-    v["pwcount"] = """          // the swing asked of the other end
-          if (pdead != 0) pdead = pdead - 1'b1;
+        pdead = PDEAD;
+        wq = 1'b0;
+        if (cq) begin
+          if (PDEAD != 0) pdead = PDEAD - 1;
           else begin
-            if (!ok && miss && !nak) plost = plost + 1'b1;
-            fs = 0;
-            for (rk = 0; rk < %(nl)d; rk = rk + 1) if (act_r[rk] && got[rk]) begin
-              for (ri = 0; ri < %(fb)d; ri = ri + 1) fw[ri] = rfix[rk * %(fb)d + ri];
-              fs = fs + fw;
-            end
-            pfix = pfix + fs;
-            prow = prow + 1'b1;
+            plost = lq;
+            pfix = fs;
+            prow = 1'b1;
+            if (PWIN <= 1) wq = 1'b1;
           end
-          if (prow >= PWIN) begin
-            if (plost > PHI) ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
-            else if (pfix > RHI) ask_r = (ask_r < %(top)d) ? ask_r + 1'b1 : %(top)d;
-            else if (plost < PLO && pfix < RLO && ask_r > 0) ask_r = ask_r - 1'b1;
-            prow = 0;
-            pdead = PDEAD;
-            plost = 0;
-            pfix = 0;
-          end
+        end
+      end else if (cq) begin
+        // the row looked at in the clock before this one
+        if (pdead != 0) pdead = pdead - 1'b1;
+        else begin
+          if (lq && plost <= PHI) plost = plost + 1'b1;
+          if (pfix <= RHI) pfix = pfix + fs;
+          prow = prow + 1'b1;
+          if (prow >= PWIN) wq = 1'b1;
+        end
+      end
+      cq <= 1'b0;
+      kq <= (kick != kicked);
+      kicked = kick;
+""" % v if s.power else ""
+    v["pwcount"] = """          // for the swing asked of the other end: the row is counted in the next clock
+          cq <= 1'b1;
+          lq <= !ok && miss && !nak;
+          for (rk = 0; rk < %(nl)d; rk = rk + 1)
+            for (ri = 0; ri < %(fb)d; ri = ri + 1)
+              fq[rk * %(fb)d + ri] <= act_r[rk] && got[rk] && rfix[rk * %(fb)d + ri];
 """ % v if s.power else ""
 
     out[n + "_ftx.v"] = _header(design, (n + "_ftx", "a lane's frames, for its serializer"), "Digital") + """`timescale 1fs/1fs

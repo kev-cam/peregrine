@@ -348,6 +348,13 @@ class TestGenerated(unittest.TestCase):
                      "output [3:0] swing, ask;", "swing_r <= 15; ask_r = 15;",
                      "input [8:0] rfix;", "0.094% of their blocks, 32768 in PWIN rows"):
             self.assertIn(text, conn)
+        # a row is looked at in one clock, counted in the next (cq, lq, fq) and the counts weighed in the one
+        # after (wq), a lane lost a clock behind (kq); neither count goes on past what is too many
+        for text in ("cq <= 1'b1;", "lq <= !ok && miss && !nak;", "kq <= (kick != kicked);",
+                     "if (prow >= PWIN) wq = 1'b1;", "if (lq && plost <= PHI) plost = plost + 1'b1;",
+                     "if (pfix <= RHI) pfix = pfix + fs;", "LB = $clog2(PHI + 2), XB = $clog2(RHI + 8 + 2),",
+                     "reg [LB-1:0] plost;", "reg [XB-1:0] pfix;"):
+            self.assertIn(text, conn)
         # each lane's frames say how many of their blocks were repaired: up to four, three bits
         self.assertIn("module f_frx (bclk, rstb, fdata, fvalid, fixed, flock, pay, hdr, good, sync, done, nfix);",
                       out["f_frx.v"])
@@ -618,6 +625,294 @@ class TestTwoEndsInLogic(unittest.TestCase):
             ok, ends, lanes, text = self.run_it(dict(ROWS=150, ERR=2147483), **changes)
             self.assertTrue(ok, "%r\n%s" % (changes, text))
             self.assertEqual(ends["a"]["wrong"] + ends["b"]["wrong"], 0, changes)
+
+
+# One end's connection block alone.  Rows come as close as a clock apart (the two ends' own
+# testbench never has them so), a lane is lost while the rows are counted, rows come out of
+# turn, and rows time out.  Beside the block the rule for the swing is applied all at once to
+# what the block passes from a row's clock to the next (cq: a row to count, lq: it was not
+# taken, fq: its lanes' blocks repaired) and to the lanes lost (kick), and at quiet moments
+# the two must hold the same; the rows taken must be the ones sent in turn, with their data.
+ALONE = r"""`timescale 1ns/1ps
+module f_alone;
+  parameter integer P = 5, D = 2, RH = 9, RL = 7, SEED = 1, NROWS = 20000, NF = 7;
+  localparam integer PHI = 2, PLO = 1, TOP = %(top)d;
+  reg clk = 1'b0, soon = 1'b0, rstb = 1'b1;
+  reg [%(npm1)d:0] sdata = 0, rpay = 0;
+  reg [%(nhm1)d:0] rhdr = 0;
+  reg [1:0] rgood = 0, rsync = 0, rdone = 0;
+  reg [%(nfbm1)d:0] rfix = 0;
+  wire [%(npm1)d:0] ddata, tpay;
+  wire [%(nhm1)d:0] thdr;
+  wire stake, dvalid, up, again, lost;
+  wire [1:0] map;
+  wire [%(pwm1)d:0] swing, ask;
+  f_conn #(.PWIN(P), .PHI(PHI), .PLO(PLO), .RHI(RH), .RLO(RL), .PDEAD(D)) dut (
+    .soon(soon), .clk(clk), .rstb(rstb), .sdata(sdata), .stake(stake), .ddata(ddata), .dvalid(dvalid),
+    .tpay(tpay), .thdr(thdr), .rpay(rpay), .rhdr(rhdr), .rgood(rgood), .rsync(rsync), .rdone(rdone),
+    .rfix(rfix), .up(up), .map(map), .again(again), .lost(lost), .swing(swing), .ask(ask));
+
+  function [%(hm1)d:0] hdr;                 // the other end's header: it is in data, on this lane
+    input [%(sm1)d:0] seq;
+    begin
+      hdr = 0;
+      hdr[%(sm1)d:0] = seq;
+      hdr[%(lok)d] = 1'b1;
+      hdr[%(act)d] = 1'b1;
+      hdr[%(st_hi)d:%(st_lo)d] = 2'd2;
+      hdr[%(pw_hi)d:%(pw_lo)d] = 9;
+    end
+  endfunction
+
+  integer seed, n, r, r2, phase, gap, quiet, ep, tochk, late1, idle, calm, fin;
+  integer ndv = 0, ntake = 0, nlost = 0, nwrong = 0, nchk = 0, nwin = 0, nkick = 0, nboth = 0, nkw = 0, ntmo = 0;
+  integer rask, rprow, rdead, rlost, rfx, rnot;
+  reg [%(sm1)d:0] exp, sq;
+  reg [15:0] codes;
+  reg good, take, take1, pend, llost, pendchk, rkick;
+  always #5 clk = ~clk;
+
+  // the rule, all at once: a lane lost, then the row, and the window's end with its last row
+  always @(negedge clk) if (rstb && $time > 15) begin
+    if (dut.cq && dut.wq) nboth = nboth + 1;
+    if (dut.kick !== rkick && dut.wq) nkw = nkw + 1;
+    calm = (dut.cq || dut.kick !== rkick || dut.wq) ? 0 : calm + 1;
+    if (dut.kick !== rkick) begin
+      rkick = dut.kick;
+      nkick = nkick + 1;
+      rask = (rask + 2 > TOP) ? TOP : rask + 2;
+      rprow = 0; rdead = D; rlost = 0; rfx = 0;
+    end
+    if (dut.cq) begin
+      if (dut.lq) rnot = rnot + 1;
+      if (rdead != 0) rdead = rdead - 1;
+      else begin
+        if (dut.lq) rlost = rlost + 1;
+        rfx = rfx + dut.fq[%(fbm1)d:0] + dut.fq[%(nfbm1)d:%(fb)d];
+        rprow = rprow + 1;
+      end
+      if (rprow >= P) begin
+        nwin = nwin + 1;
+        if (rlost > PHI) rask = (rask + 2 > TOP) ? TOP : rask + 2;
+        else if (rfx > RH) rask = (rask < TOP) ? rask + 1 : TOP;
+        else if (rlost < PLO && rfx < RL && rask > 0) rask = rask - 1;
+        rprow = 0; rdead = D; rlost = 0; rfx = 0;
+      end
+    end
+  end
+
+  // a row is taken in the clock it is whole in, if it is the one in turn, and no other
+  always @(posedge clk) begin
+    #1;
+    if (dvalid !== pend) begin
+      nwrong = nwrong + 1;
+      $display("WRONG at %%0t: taken %%b, in turn %%b", $time, dvalid, pend);
+    end
+    if (dvalid) begin
+      ndv = ndv + 1;
+      if (ddata !== rpay) begin
+        nwrong = nwrong + 1;
+        $display("WRONG at %%0t: not the row's data", $time);
+      end
+    end
+    pend = 1'b0;
+    if (lost !== llost) begin
+      nlost = nlost + 1;
+      llost = lost;
+    end
+  end
+
+  initial begin
+    seed = SEED;
+    n = 0; phase = 0; gap = 3; quiet = 0; ep = 0; tochk = 12; exp = 0; late1 = 0; idle = 0; calm = 0;
+    rask = TOP; rprow = 0; rdead = 0; rlost = 0; rfx = 0; rnot = 0; codes = 0; fin = 0;
+    llost = 1'b0; pendchk = 1'b0; pend = 1'b0; take1 = 1'b0; rkick = 1'b0;
+    #1 rstb = 1'b0;                           // an edge, for the registers' resets
+    #11 rstb = 1'b1;
+    rsync = 2'b11;
+  end
+
+  always @(negedge clk) if (rstb && $time > 15) begin
+    phase = (phase + 1) %% NF;
+    if (phase == NF - 1) begin               // this end's own frames: a row made a quarter of a clock on
+      soon <= #2.5 1'b1;
+      soon <= #6 1'b0;
+      sdata = {%(rep)d{$random(seed)}};
+    end
+    if (ep > 0) begin                        // the lane that was lost is back
+      ep = ep - 1;
+      if (ep == 0) rsync[1] = 1'b1;
+    end
+    if (late1) begin
+      // the second lane's frame, a clock after the first's
+      rdone[1] = ~rdone[1];
+      late1 = 0;
+      pend = take1;
+    end else if (fin > 0) begin
+      // the rows are all sent: what came of it, once the last is through
+      fin = fin - 1;
+      if (fin == 0) begin
+        if (rnot != nlost) begin
+          nwrong = nwrong + 1;
+          $display("WRONG: %%0d rows passed on as not taken, %%0d said so", rnot, nlost);
+        end
+        $write("ALONE rows=%%0d taken=%%0d sent_in_turn=%%0d lost=%%0d wrong=%%0d looks=%%0d ", n, ndv, ntake, nlost,
+               nwrong, nchk);
+        $display("windows=%%0d kicks=%%0d row_at_end=%%0d kick_at_end=%%0d timeouts=%%0d codes=%%b", nwin, nkick,
+                 nboth, nkw, ntmo, codes);
+        $finish;
+      end
+    end else if (idle > 0) idle = idle - 1;
+    else if (pendchk) begin
+      quiet = quiet + 1;
+      if (quiet >= 3 && calm >= 3) begin
+        // a quiet moment: the block and the rule hold the same
+        if (ask !== rask || dut.prow !== rprow || dut.pdead !== rdead
+            || dut.plost !== ((rlost > PHI) ? PHI + 1 : rlost)
+            || ((rfx > RH) ? (dut.pfix <= RH) : (dut.pfix !== rfx)) || dut.e !== exp) begin
+          nwrong = nwrong + 1;
+          $display("WRONG at row %%0d: code %%0d (%%0d), rows %%0d (%%0d), dead %%0d (%%0d), lost %%0d (%%0d), "
+                   , n, ask, rask, dut.prow, rprow, dut.pdead, rdead, dut.plost, rlost);
+          $display("  repaired %%0d (%%0d), waits for %%0d (%%0d)", dut.pfix, rfx, dut.e, exp);
+        end
+        codes[ask] = 1'b1;
+        nchk = nchk + 1;
+        pendchk = 1'b0;
+        tochk = 6 + ($random(seed) & 15);
+        gap = 0;
+      end
+    end else if (gap > 0) gap = gap - 1;
+    else if (phase != NF - 1) begin
+      // a row: most are the one in turn and good on both lanes
+      n = n + 1;
+      r = $random(seed) & 255;
+      good = 1'b0;
+      sq = exp;
+      rgood = 2'b11;
+      if (r < 226) good = 1'b1;
+      else if (r < 236) rgood[0] = 1'b0;                      // a frame that did not check
+      else if (r < 244) sq = exp + 1 + (r & 3);               // a row ahead
+      else if (r < 250) sq = exp - 1 - (r & 1);               // one taken already
+      rhdr = {hdr(sq), hdr(sq)};
+      r2 = $random(seed) & 255;
+      rfix = 0;
+      rfix[%(fbm1)d:0] = ((r2 & 3) == 0) ? 1 + ((r2 >> 2) & 3) : 0;
+      rfix[%(nfbm1)d:%(fb)d] = ((r2 & 48) == 0) ? 1 + ((r2 >> 6) & 3) : 0;
+      rpay = {%(rep)d{$random(seed)}};
+      take = good && rsync[1] && dut.st == 2'd2;
+      rdone[0] = ~rdone[0];
+      if (!rsync[1]) rgood[1] = 1'b0;                         // the lane is lost: it gives nothing
+      else if (r >= 250) begin                                // it gives nothing this once
+        take = 1'b0;
+        if (r >= 253) begin                                   // and the row is left to time out
+          idle = 60;
+          ntmo = ntmo + 1;
+        end
+      end else if (phase != NF - 2 && ($random(seed) & 15) == 0) late1 = 1;
+      else rdone[1] = ~rdone[1];
+      if (take) begin
+        exp = exp + 1'b1;
+        ntake = ntake + 1;
+      end
+      take1 = take;
+      pend = take && !late1;
+      // the clocks to the next row: most often it is the very next
+      r = $random(seed) & 15;
+      gap = (r < 7) ? 0 : (r < 10) ? 1 : (r < 12) ? 2 : (r < 14) ? 4 : 8;
+      if (late1 && gap == 0) gap = 1;
+      if (rsync[1] && ep == 0 && !late1 && dut.st == 2'd2 && ($random(seed) & 255) < 3) begin
+        rsync[1] = 1'b0;                                      // a lane lost for a few frames' time
+        ep = (2 + ($random(seed) & 3)) * NF + ($random(seed) & 7);
+      end
+      tochk = tochk - 1;
+      if (tochk <= 0 && idle == 0) begin
+        pendchk = 1'b1;
+        quiet = 0;
+      end
+      if (n >= NROWS) fin = 6;
+    end
+  end
+endmodule
+"""
+
+
+@unittest.skipUnless(all(_icarus()), "no Icarus Verilog")
+class TestOneEndAlone(unittest.TestCase):
+    """The connection's block alone: what it counts for the swing over three clocks is what the
+    rule counts all at once, whatever comes in one clock."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pgrin-alone-")
+        design = engine.design_link(LinkSpec(**{**BASE, "lanes": 2, "spares": 0, "power": 15}))
+        write_all(design, os.path.join(cls.tmp, "ip"))
+        lay = design.blocks["frame"]
+        f = frames.fields(lay)
+        fb = int(design.spec.frame).bit_length()
+        with open(os.path.join(cls.tmp, "alone.v"), "w") as h:
+            h.write(ALONE % dict(
+                top=lay["power"], npm1=2 * lay["payload"] - 1, nhm1=2 * lay["header"] - 1, hm1=lay["header"] - 1,
+                nfbm1=2 * fb - 1, fbm1=fb - 1, fb=fb, pwm1=lay["pw"] - 1, sm1=lay["seq"] - 1, lok=f["lok"][0],
+                act=f["act"][0], st_lo=f["st"][0], st_hi=f["st"][0] + 1, pw_lo=f["pw"][0],
+                pw_hi=f["pw"][0] + lay["pw"] - 1, rep=-(-2 * lay["payload"] // 32)))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_it(self, conn=None, **params):
+        exe, vvp = _icarus()
+        out = os.path.join(self.tmp, "alone.vvp")
+        r = subprocess.run([exe, "-g2012", "-o", out] + ["-Pf_alone.%s=%d" % kv for kv in sorted(params.items())]
+                           + [os.path.join(self.tmp, "alone.v"),
+                              conn or os.path.join(self.tmp, "ip", "vams", "f_conn.v")],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        text = subprocess.run([vvp, out], capture_output=True, text=True, timeout=600).stdout
+        m = re.search(r"ALONE rows=(\d+) taken=(\d+) sent_in_turn=(\d+) lost=(\d+) wrong=(\d+) looks=(\d+) "
+                      r"windows=(\d+) kicks=(\d+) row_at_end=(\d+) kick_at_end=(\d+) timeouts=(\d+) "
+                      r"codes=([01]+)", text)
+        self.assertTrue(m, text[-2000:])
+        got = dict(zip(("rows", "taken", "turn", "lost", "wrong", "looks", "windows", "kicks", "row_at_end",
+                        "kick_at_end", "timeouts"), (int(x) for x in m.groups()[:11])), codes=m.group(12).count("1"))
+        return got, text
+
+    def test_rows_a_clock_apart_and_lanes_lost_while_it_counts(self):
+        # windows of 5 rows, 1 and 16; with rows not counted after a change and without
+        for how, windows in ((dict(P=5, D=2, RH=9, RL=7), 1500), (dict(P=1, D=0, RH=1, RL=1, NF=13), 10000),
+                             (dict(P=16, D=4, RH=26, RL=18, SEED=2), 400), (dict(P=3, D=0, RH=5, RL=3, SEED=3), 2500)):
+            got, text = self.run_it(**how)
+            self.assertEqual(got["wrong"], 0, "%r\n%s" % (how, "\n".join(text.splitlines()[:12])))
+            # every row sent in turn was taken, and no other
+            self.assertEqual(got["taken"], got["turn"], how)
+            self.assertGreater(got["taken"], 9000, how)
+            self.assertGreater(got["lost"], 500, how)
+            # it was looked at often, with the windows' ends, the lanes lost and the rows timed out among it
+            self.assertGreater(got["looks"], 1000, how)
+            self.assertGreater(got["windows"], windows, how)
+            self.assertGreater(got["kicks"], 100, how)
+            self.assertGreater(got["timeouts"], 100, how)
+            # a row to count in the clock of a window's end, which the two ends' testbench never has
+            self.assertGreater(got["row_at_end"], windows // 5, how)
+        # and the swing went all the way down and up
+        got, _ = self.run_it(P=5, D=2, RH=9, RL=7)
+        self.assertEqual(got["codes"], 16)
+        self.assertGreater(got["kick_at_end"], 0)
+
+    def test_it_sees_a_count_that_is_wrong(self):
+        # the same block with one thing changed, three times: each is seen
+        with open(os.path.join(self.tmp, "ip", "vams", "f_conn.v")) as h:
+            conn = h.read()
+        for old, new in (("if (PDEAD != 0) pdead = PDEAD - 1;", "if (PDEAD != 0) pdead = PDEAD;"),
+                         ("if (lq && plost <= PHI) plost = plost + 1'b1;",
+                          "if (lq && plost < PHI) plost = plost + 1'b1;"),
+                         ("      kq <= (kick != kicked);", "      kq <= 1'b0;")):
+            self.assertEqual(conn.count(old), 1, old)
+            path = os.path.join(self.tmp, "changed.v")
+            with open(path, "w") as h:
+                h.write(conn.replace(old, new))
+            got, _ = self.run_it(conn=path, P=5, D=2, RH=9, RL=7)
+            self.assertGreater(got["wrong"], 0, old)
 
 
 if __name__ == "__main__":
