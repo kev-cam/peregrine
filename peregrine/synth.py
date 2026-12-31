@@ -12,21 +12,29 @@ hardware.  Here they are
                 mapped to the cells with abc, a buffer on every output that
                 is one net with another
   placed        OpenROAD: placed at 40% of the rows, the long and heavy nets
-                buffered, the paths that are too slow repaired, and timed with
-                wires estimated from where the cells are.  No clock tree and
-                no routing: the clocks are ideal
+                buffered, the paths that are too slow repaired, the clocks'
+                trees built (from each clock's port, and from each clock gate
+                to the registers behind it), and timed with the clocks as the
+                trees bring them and wires estimated from where the cells
+                are.  No routing
   run           Icarus Verilog: the netlists in the IP's own frames'
                 testbench, in place of the blocks as written, with the PDK's
                 models of the cells
   weighed       OpenROAD again: the power of the placed blocks with the
                 switching of such a run (lane 0's two blocks and end a's
-                connection)
+                connection), and the library as power_lib() writes it
 
 The clocks they are timed at are the ones they would have: a frame's maker at
 a word's time, its finder at a block's (it is given the lane's sample clock,
 of which one edge a block does anything: timed and weighed as that clock
 gated to the blocks), the connection's sending half at a frame's and its
 receiving half at a word's.
+
+The trees are not a nicety.  A clock gate of the library that drives the
+hundreds of registers behind it by itself gives them edges of some
+nanoseconds, and OpenROAD's power then goes by those: more energy for each
+edge, and no more edges than such slopes have room for.  Without the trees
+the power of the registers did not follow their clock at all.
 
 Every tool is run under a limit on its memory: a block that is not written as
 hardware takes yosys to tens of gigabytes.
@@ -45,6 +53,8 @@ BLOCKS = ("ftx", "frx", "conn")
 CORNERS = ("typ_1p20V_25C", "slow_1p08V_125C")
 GATE = "sg13g2_lgcp_1"
 LIMIT = 10 * 2 ** 30                # bytes of address space a tool may have
+TREE = ("sg13g2_buf_16", "sg13g2_buf_8", "sg13g2_buf_4", "sg13g2_buf_2")   # a clock tree's cells, the root's first
+FEW = 4                             # loads a clock net may have and get no tree
 # the layers' resistance and capacitance: the values OpenROAD's own test data has for this PDK
 _RC = """set_layer_rc -layer Metal1 -capacitance 3.49E-05 -resistance 0.135e-03
 set_layer_rc -layer Metal2 -capacitance 1.81E-05 -resistance 0.103e-03
@@ -110,6 +120,115 @@ def _sdc(name, block, spec, power=False):
             "set_clock_groups -asynchronous -group frame -group word\n" % (c["frame"], c["word"]))
 
 
+def _ports(block, spec):
+    """The ports a block's clocks come in at."""
+    if block == "ftx":
+        return ("tclk",) if spec.get("ser") == "tree" else ("clk",)
+    return ("bclk",) if block == "frx" else ("soon", "clk")
+
+
+def _trees(block, spec):
+    """The Tcl that builds a block's clock trees.  Where every clock's port
+    has registers of its own, OpenROAD finds the nets itself and brings the
+    clock to those registers and to the ones behind the gates at one time.
+    Where a port has only a gate or a few cells on it (a frame's maker
+    behind a serializer that shifts: the bit clock, and one gate that lets a
+    word's edge through), nothing is put on that net and the trees start at
+    the gates' outputs: a tree from the port would be buffers at the bit
+    rate that bring the clock to one cell."""
+    return ("proc tree_roots {net} {\n"
+            "  set loads [get_pins -of_objects $net -filter \"direction == input\"]\n"
+            "  set out {}\n  if {[llength $loads] > %d} { lappend out [get_full_name $net] }\n"
+            "  foreach p $loads {\n    set c [$p instance]\n"
+            "    if {[string match \"sg13g2_*df*\" [get_property $c ref_name]]} { continue }\n"
+            "    foreach o [get_pins -of_objects $c -filter \"direction == output\"] {\n"
+            "      set n [get_nets -quiet -of_objects $o]\n"
+            "      if {[llength $n]} { set out [concat $out [tree_roots $n]] }\n    }\n  }\n  return $out\n}\n"
+            "set roots {}\nset whole 1\nforeach port {%s} {\n  set r [tree_roots [get_nets $port]]\n"
+            "  if {[lindex $r 0] ne $port} { set whole 0 }\n  set roots [concat $roots $r]\n}\n"
+            "puts \"TREES whole $whole roots $roots\"\n"
+            "if {$whole} {\n  clock_tree_synthesis -root_buf %s -buf_list {%s} -sink_clustering_enable\n"
+            "} elseif {[llength $roots]} {\n"
+            "  clock_tree_synthesis -clk_nets $roots -root_buf %s -buf_list {%s} -sink_clustering_enable\n}\n"
+            % (FEW, " ".join(_ports(block, spec)), TREE[0], " ".join(TREE), TREE[0], " ".join(TREE)))
+
+
+def power_lib(lib, path):
+    """Write the cell library `lib` to `path` as OpenROAD's power is to read
+    it.  The library gives the energy a pin's edge takes inside its cell for
+    each state of the cell's other pins (`when`), and once more without a
+    state: the default, which is for the states that are not named.
+    OpenROAD's timing engine adds the default to every state's where the pin
+    is an input, so a flip-flop's clock, whose states are all named, is
+    reckoned at about twice what the library says.  Here the default is
+    written out for the states that are not named, and is no more a default.
+    Returns the number of defaults done so."""
+    with open(lib) as f:
+        text = f.read()
+    head = re.compile(r"(\w+)\s*\(([^()]*)\)\s*\{")
+
+    def groups(start, end):
+        """(kind, name, body's start, body's end, group's start, group's end) of the groups in text[start:end]."""
+        i = start
+        while True:
+            m = head.search(text, i, end)
+            if not m:
+                return
+            depth, j = 1, m.end()
+            while depth:
+                c = text[j]
+                if c == '"':
+                    j = text.index('"', j + 1)
+                elif c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                j += 1
+            yield m.group(1), m.group(2).strip(), m.end(), j - 1, m.start(), j
+            i = j
+
+    def holds(when, state):
+        expr = re.sub(r"[&*]", " and ", when.replace("!", " not ").replace("+", " or "))
+        return bool(eval(expr, {"__builtins__": {}}, state))
+
+    edits = []
+    lib_ = next(groups(0, len(text)))
+    for kind, _, a, b, _, _ in groups(lib_[2], lib_[3]):
+        if kind != "cell":
+            continue
+        for kind2, _, a2, b2, _, _ in groups(a, b):
+            if kind2 != "pin":
+                continue
+            sets = {}
+            for kind3, _, a3, b3, g0, g1 in groups(a2, b2):
+                if kind3 != "internal_power":
+                    continue
+                body = text[a3:b3]
+                rel = re.search(r'related_pin\s*:\s*"([^"]*)"', body)
+                when = re.search(r'\bwhen\s*:\s*"([^"]*)"', body)
+                sets.setdefault(rel.group(1) if rel else None, []).append(
+                    (when.group(1) if when else None, a3, g0, g1))
+            for found in sets.values():
+                whens = [w for w, _, _, _ in found if w is not None]
+                rest = [x for x in found if x[0] is None]
+                if not whens or len(rest) != 1:
+                    continue
+                names = sorted(set(re.findall(r"[A-Za-z_]\w*", " ".join(whens))))
+                _, a3, g0, g1 = rest[0]
+                copies = []
+                for n in range(2 ** len(names)):
+                    state = {x: bool((n >> i) & 1) for i, x in enumerate(names)}
+                    if not any(holds(w, state) for w in whens):
+                        copies.append(text[g0:a3] + '\n        when : "%s";' % "&".join(
+                            x if state[x] else "!" + x for x in names) + text[a3:g1])
+                edits.append((g0, g1, "\n      ".join(copies)))
+    for g0, g1, new in sorted(edits, reverse=True):
+        text = text[:g0] + new + text[g1:]
+    with open(path, "w") as f:
+        f.write(text)
+    return len(edits)
+
+
 def synthesize(ipdir, work, params=None, pdk_root=None, gate=True):
     """Synthesise the three blocks of the IP in `ipdir` into `work`
     (<block>.syn.v).  params: {parameter: value} of the connection's, where
@@ -159,9 +278,11 @@ def synthesize(ipdir, work, params=None, pdk_root=None, gate=True):
 
 
 def place(ipdir, work, corner=CORNERS[0], pdk_root=None):
-    """Place and buffer the synthesised blocks in `work` at a corner, and
-    time them.  Returns {block: dict(area: um^2 of cells, buffers, slack:
-    {clock: ns}, period: {clock: ns}, netlist, db)}."""
+    """Place and buffer the synthesised blocks in `work` at a corner, build
+    their clocks' trees, and time them.  Returns {block: dict(area: um^2 of
+    cells, buffers, tree: cells of the clocks' trees, slack: {clock: ns},
+    hold: {clock: ns of slack}, period: {clock: ns}, path: {clock: ns, the
+    least its period may be}, netlist, db)}."""
     work = os.path.abspath(work)
     name, spec = load(ipdir)
     openroad = _tool("openroad", "OPENROAD")
@@ -178,11 +299,15 @@ def place(ipdir, work, corner=CORNERS[0], pdk_root=None):
                "place_pins -hor_layers Metal3 -ver_layers Metal2\nglobal_placement -density 0.5\n"
                "detailed_placement\nestimate_parasitics -placement\nrepair_design\ndetailed_placement\n"
                "estimate_parasitics -placement\nrepair_timing -setup\ndetailed_placement\n"
+               "estimate_parasitics -placement\n%s"
+               "set_propagated_clock [all_clocks]\ndetailed_placement\nestimate_parasitics -placement\n"
+               "repair_timing -setup\nrepair_timing -hold\ndetailed_placement\n"
                "estimate_parasitics -placement\nputs \"PLACED\"\nreport_design_area\n"
                "foreach g {frame word block} {\n  if {[llength [get_clocks -quiet $g]]} {\n"
-               "    puts \"GROUP $g\"\n    report_checks -path_delay max -path_group $g -format summary\n  }\n}\n"
+               "    puts \"GROUP $g\"\n    report_checks -path_delay max -path_group $g -format summary\n"
+               "    puts \"HOLD $g\"\n    report_checks -path_delay min -path_group $g -format summary\n  }\n}\n"
                "write_verilog %s.placed_%s.v\nwrite_db %s.%s.odb\n"
-               % (base, base, lib, b, top, _sdc(name, b, spec), _RC, b, corner, b, corner))
+               % (base, base, lib, b, top, _sdc(name, b, spec), _RC, _trees(b, spec), b, corner, b, corner))
         with open(os.path.join(work, "place_%s.tcl" % b), "w") as f:
             f.write(tcl)
         rc, said = _run([openroad, "-exit", "place_%s.tcl" % b], work)
@@ -190,13 +315,16 @@ def place(ipdir, work, corner=CORNERS[0], pdk_root=None):
             f.write(said)
         if "PLACED" not in said:
             raise ValueError("OpenROAD did not place %s:\n%s" % (top, said[-1200:]))
-        slack = {g: float(s) for g, s in re.findall(r"GROUP (\w+)\n(?:.*\n)*?\S+ \(\S+\)\s+\S+ \(\S+\)\s+(-?[0-9.]+)\s*$",
-                                                    said, re.M)}
+        line = r" (\w+)\n(?:.*\n)*?\S+ \(\S+\)\s+\S+ \(\S+\)\s+(-?[0-9.]+)\s*$"
+        slack = {g: float(s) for g, s in re.findall("GROUP" + line, said, re.M)}
+        hold = {g: float(s) for g, s in re.findall("HOLD" + line, said, re.M)}
         period = dict(ftx=dict(word=c["word"]), frx=dict(block=c["block"]),
                       conn=dict(frame=c["frame"], word=c["word"]))[b]
         out[b] = dict(area=float(re.search(r"Design area (\S+) um\^2", said).group(1)),
                       buffers=sum(int(n) for n in re.findall(r"Inserted (\d+) buffers", said)),
-                      slack=slack, period=period, path={g: period[g] - slack[g] for g in slack},
+                      tree=sum(int(n) for t in re.findall(r"Created (\d+) clock buffers|Dummy loads inserted (\d+)",
+                                                          said) for n in t if n),
+                      slack=slack, hold=hold, period=period, path={g: period[g] - slack[g] for g in slack},
                       netlist=os.path.join(work, "%s.placed_%s.v" % (b, corner)),
                       db=os.path.join(work, "%s.%s.odb" % (b, corner)))
     return out
@@ -268,11 +396,13 @@ def power(ipdir, work, corner=CORNERS[0], pdk_root=None):
     work = os.path.abspath(work)
     name, spec = load(ipdir)
     openroad = _tool("openroad", "OPENROAD")
-    _, lib = _lib(pdk_root, corner)
+    lib = os.path.join(work, "power_%s.lib" % corner)
+    power_lib(_lib(pdk_root, corner)[1], lib)
     scope = dict(ftx="u_ftx_a0", frx="u_frx_b0", conn="u_conn_a")
     out = {}
     for b in BLOCKS:
-        tcl = ("read_liberty %s\nread_db %s.%s.odb\n%s%sestimate_parasitics -placement\n"
+        tcl = ("read_liberty %s\nread_db %s.%s.odb\n%sset_propagated_clock [all_clocks]\n%s"
+               "estimate_parasitics -placement\n"
                "read_vcd -scope %s_net_tb/%s frames.vcd\nputs \"POWER\"\nreport_power\n"
                % (lib, b, corner, _sdc(name, b, spec, power=True), _RC, name, scope[b]))
         with open(os.path.join(work, "power_%s.tcl" % b), "w") as f:
@@ -304,9 +434,11 @@ def report(ipdir, work, rows=100, err=42950, pdk_root=None, say=print):
         placed[corner] = place(ipdir, work, corner, pdk_root)
         for b in BLOCKS:
             p = placed[corner][b]
-            say("  placed %s: %s_%s %.0f um^2 of cells, %d buffers; %s" % (
-                corner, name, b, p["area"], p["buffers"], ", ".join(
-                    "its longest path at the %s clock %.2f ns of %.2f" % (g, p["path"][g], p["period"][g])
+            say("  placed %s: %s_%s %.0f um^2 of cells, %d buffers and %d cells in its clocks' trees; %s" % (
+                corner, name, b, p["area"], p["buffers"], p["tree"], ", ".join(
+                    "its longest path at the %s clock %.2f ns of %.2f%s" % (
+                        g, p["path"][g], p["period"][g],
+                        " (a path too short by %.2f ns)" % -p["hold"][g] if p["hold"].get(g, 0.0) < 0.0 else "")
                     for g in sorted(p["path"]))))
     defines = dict(ROWS=rows, ERR=err)
     nets = {b: placed[CORNERS[0]][b]["netlist"] for b in BLOCKS}

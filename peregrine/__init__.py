@@ -3,7 +3,7 @@
 # Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
 """Peregrine -- Smart SERDES IP generator (the tool is `pgrin`)."""
 
-__version__ = "0.29.0"
+__version__ = "0.29.1"
 
 # The license tag that every model and twin file pgrin writes carries, as the
 # sources of pgrin do (see LICENSE and COMMERCIAL.md).

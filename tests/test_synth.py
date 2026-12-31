@@ -50,6 +50,113 @@ class TestTheClocks(unittest.TestCase):
         self.assertIn("set_clock_groups -asynchronous", conn)
 
 
+class TestTheTrees(unittest.TestCase):
+    def test_where_the_trees_start(self):
+        spec = dict(rate=4e9, word=8, repair=64, frame=4, ser="shift")
+        self.assertEqual(synth._ports("ftx", spec), ("clk",))
+        self.assertEqual(synth._ports("ftx", dict(spec, ser="tree")), ("tclk",))
+        self.assertEqual(synth._ports("frx", spec), ("bclk",))
+        self.assertEqual(synth._ports("conn", spec), ("soon", "clk"))
+        tcl = synth._trees("conn", spec)
+        self.assertIn("foreach port {soon clk}", tcl)
+        # a net with only a few loads gets no tree: the trees start at the gates it goes to
+        self.assertIn("[llength $loads] > %d" % synth.FEW, tcl)
+        self.assertIn("clock_tree_synthesis -clk_nets $roots -root_buf sg13g2_buf_16", tcl)
+        self.assertIn("if {$whole} {\n  clock_tree_synthesis -root_buf sg13g2_buf_16", tcl)
+        self.assertEqual(tcl.count("{"), tcl.count("}"))
+
+
+LIB = """library (l) {
+  cell (ff) {
+    pin (CLK) {
+      direction : "input";
+      internal_power () {
+        when : "(D * RESET_B * Q)";
+        rise_power (t) { values ( "1, 2" ); }
+      }
+      internal_power () {
+        when : "!D&RESET_B";
+        rise_power (t) { values ( "3, 4" ); }
+      }
+      internal_power () {
+        rise_power (t) { values ( "5, 6" ); }
+      }
+    }
+    pin (D) {
+      internal_power () {
+        when : "CLK";
+        fall_power (t) { values ( "7" ); }
+      }
+      internal_power () {
+        when : "!CLK";
+        fall_power (t) { values ( "8" ); }
+      }
+      internal_power () {
+        fall_power (t) { values ( "9" ); }
+      }
+    }
+    pin (Q) {
+      internal_power () {
+        related_pin : "CLK";
+        rise_power (t) { values ( "10" ); }
+      }
+    }
+  }
+  cell (buf) {
+    pin (A) {
+      internal_power () {
+        rise_power (t) { values ( "11" ); }
+      }
+    }
+  }
+}
+"""
+
+
+class TestThePowerLibrary(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pgrin-plib-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_a_default_is_for_the_states_not_named(self):
+        src, out = os.path.join(self.tmp, "a.lib"), os.path.join(self.tmp, "b.lib")
+        with open(src, "w") as f:
+            f.write(LIB)
+        self.assertEqual(synth.power_lib(src, out), 2)
+        with open(out) as f:
+            text = f.read()
+        # the clock's: named are D R Q and !D R (Q or not); not named D R !Q and the four with R low
+        self.assertEqual(text.count('"5, 6"'), 5)
+        for when in ("D&!Q&RESET_B", "!D&!Q&!RESET_B", "D&!Q&!RESET_B", "!D&Q&!RESET_B", "D&Q&!RESET_B"):
+            self.assertIn('when : "%s";\n        rise_power (t) { values ( "5, 6" ); }' % when, text)
+        self.assertEqual(text.count('"1, 2"'), 1)
+        self.assertEqual(text.count('"3, 4"'), 1)
+        # the data's: CLK and !CLK are every state, so its default is for none
+        self.assertNotIn('"9"', text)
+        self.assertEqual(text.count('"7"') + text.count('"8"'), 2)
+        # a pin with a default alone keeps it, and so does a cell with nothing else
+        self.assertIn('related_pin : "CLK";\n        rise_power (t) { values ( "10" ); }', text)
+        self.assertEqual(text.count('"11"'), 1)
+        self.assertEqual(text.count("{"), text.count("}"))
+        self.assertEqual(text.count("internal_power"), 2 + 5 + 2 + 1 + 1)
+        # done again, there is nothing left to do
+        self.assertEqual(synth.power_lib(out, src), 0)
+
+    @unittest.skipIf(_have(), _have())
+    def test_the_library_s_flip_flop(self):
+        out = os.path.join(self.tmp, "p.lib")
+        self.assertGreater(synth.power_lib(synth._lib(None)[1], out), 50)
+        with open(out) as f:
+            text = f.read()
+        cell = text[text.index("cell (sg13g2_dfrbpq_1)"):text.index("cell (sg13g2_dfrbpq_2)")]
+        clk = cell[cell.index("pin (CLK)"):cell.index("pin (D)")]
+        # six states named by the library, and its default for the two a reset flip-flop is never in
+        self.assertEqual(clk.count("internal_power"), 8)
+        self.assertEqual(clk.count("when"), 8)
+
+
 @unittest.skipIf(_have(), _have())
 class TestSynthesised(unittest.TestCase):
     @classmethod
