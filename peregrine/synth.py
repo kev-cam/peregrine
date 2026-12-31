@@ -1,0 +1,332 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
+"""The frames' logic on the IHP SG13G2 standard cells: what it takes.
+
+The three blocks of a generated IP that make, find and keep its frames
+(<name>_ftx, <name>_frx, <name>_conn: emit/frames.py) are written as
+hardware.  Here they are
+
+  synthesised   yosys: flattened, the registers that are written only now and
+                then put behind clock gates (the library's sg13g2_lgcp_1),
+                mapped to the cells with abc, a buffer on every output that
+                is one net with another
+  placed        OpenROAD: placed at 40% of the rows, the long and heavy nets
+                buffered, the paths that are too slow repaired, and timed with
+                wires estimated from where the cells are.  No clock tree and
+                no routing: the clocks are ideal
+  run           Icarus Verilog: the netlists in the IP's own frames'
+                testbench, in place of the blocks as written, with the PDK's
+                models of the cells
+  weighed       OpenROAD again: the power of the placed blocks with the
+                switching of such a run (lane 0's two blocks and end a's
+                connection)
+
+The clocks they are timed at are the ones they would have: a frame's maker at
+a word's time, its finder at a block's (it is given the lane's sample clock,
+of which one edge a block does anything: timed and weighed as that clock
+gated to the blocks), the connection's sending half at a frame's and its
+receiving half at a word's.
+
+Every tool is run under a limit on its memory: a block that is not written as
+hardware takes yosys to tens of gigabytes.
+"""
+
+import json
+import os
+import re
+import resource
+import shutil
+import subprocess
+
+from .pdk import sg13g2
+
+BLOCKS = ("ftx", "frx", "conn")
+CORNERS = ("typ_1p20V_25C", "slow_1p08V_125C")
+GATE = "sg13g2_lgcp_1"
+LIMIT = 10 * 2 ** 30                # bytes of address space a tool may have
+# the layers' resistance and capacitance: the values OpenROAD's own test data has for this PDK
+_RC = """set_layer_rc -layer Metal1 -capacitance 3.49E-05 -resistance 0.135e-03
+set_layer_rc -layer Metal2 -capacitance 1.81E-05 -resistance 0.103e-03
+set_layer_rc -layer Metal3 -capacitance 2.14962E-04 -resistance 0.103e-03
+set_layer_rc -layer Metal4 -capacitance 1.48128E-04 -resistance 0.103e-03
+set_layer_rc -layer Metal5 -capacitance 1.54087E-04 -resistance 0.103e-03
+set_wire_rc -signal -layer Metal2
+set_wire_rc -clock -layer Metal5
+"""
+
+
+def _run(cmd, cwd, env=None, timeout=3600):
+    def limit():
+        resource.setrlimit(resource.RLIMIT_AS, (LIMIT, LIMIT))
+    r = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       universal_newlines=True, timeout=timeout, preexec_fn=limit)
+    return r.returncode, r.stdout
+
+
+def _tool(name, var):
+    exe = os.environ.get(var) or shutil.which(name)
+    if not exe:
+        raise ValueError("%s is needed (on PATH, or %s names it)" % (name, var))
+    return exe
+
+
+def _lib(pdk_root, corner=CORNERS[0]):
+    base = os.path.join(sg13g2.pdk_root(pdk_root), sg13g2.PDK, "libs.ref", "sg13g2_stdcell")
+    return base, os.path.join(base, "lib", "sg13g2_stdcell_%s.lib" % corner)
+
+
+def load(ipdir):
+    """(name, spec) of the IP in `ipdir`, from its .json."""
+    for f in sorted(os.listdir(ipdir)):
+        if f.endswith(".json"):
+            with open(os.path.join(ipdir, f)) as h:
+                d = json.load(h)
+            if "spec" in d:
+                return d["spec"]["name"], d["spec"]
+    raise ValueError("%s: no generated IP there" % ipdir)
+
+
+def clocks(spec):
+    """The clocks' periods in ns: dict(word, block, frame, bit)."""
+    ui = 1e9 / spec["rate"]
+    return dict(bit=ui, word=spec["word"] * ui, block=(spec["repair"] + 1) * ui,
+                frame=spec["frame"] * (spec["repair"] + 1) * ui)
+
+
+def _sdc(name, block, spec, power=False):
+    """The clocks of a block.  power: for a frame's maker behind a
+    serializer that shifts, the clock is the bit's and its gate lets a word's
+    edge through: the gate is then weighed with the clock it really has."""
+    c = clocks(spec)
+    tree = spec.get("ser") == "tree"
+    if block == "ftx":
+        return "create_clock -name word -period %.6g [get_ports %s]\n" % (
+            c["bit"] if power and not tree else c["word"], "tclk" if tree else "clk")
+    if block == "frx":
+        return "create_clock -name block -period %.6g [get_ports bclk]\n" % c["block"]
+    return ("create_clock -name frame -period %.6g [get_ports soon]\n"
+            "create_clock -name word -period %.6g [get_ports clk]\n"
+            "set_clock_groups -asynchronous -group frame -group word\n" % (c["frame"], c["word"]))
+
+
+def synthesize(ipdir, work, params=None, pdk_root=None, gate=True):
+    """Synthesise the three blocks of the IP in `ipdir` into `work`
+    (<block>.syn.v).  params: {parameter: value} of the connection's, where
+    the testbench that is to run the netlist sets them (a netlist has none).
+    gate: registers behind clock gates.  Returns {block: dict(cells, flops,
+    gates, area: um^2 of cells, netlist)}."""
+    work = os.path.abspath(work)
+    name, spec = load(ipdir)
+    yosys = _tool("yosys", "YOSYS")
+    _, lib = _lib(pdk_root)
+    c = clocks(spec)
+    os.makedirs(work, exist_ok=True)
+    with open(os.path.join(work, "bb.v"), "w") as f:
+        f.write("(* blackbox *) module %s (output GCLK, input CLK, input GATE); endmodule\n" % GATE)
+    out = {}
+    for b in BLOCKS:
+        src = os.path.abspath(os.path.join(ipdir, "vams", "%s_%s.v" % (name, b)))
+        top = "%s_%s" % (name, b)
+        target = dict(ftx=c["word"], frx=c["block"], conn=2.0 * c["word"])[b]
+        set_ = ("chparam %s %s\n" % (" ".join("-set %s %d" % kv for kv in sorted(params.items())), top)
+                if params and b == "conn" else "")
+        script = ("read_verilog -lib bb.v\nread_verilog %s\n%shierarchy -top %s\nsynth -top %s -flatten\n%s"
+                  "dfflibmap -liberty %s\nabc -D %d -liberty %s\nopt_clean -purge\n"
+                  "hilomap -singleton -hicell sg13g2_tiehi L_HI -locell sg13g2_tielo L_LO\n"
+                  # an output that is one net with another gets a cell of its own: OpenROAD writes
+                  # such a pair back as a loop
+                  "insbuf -buf sg13g2_buf_1 A X\nopt_clean -purge\ntee -o %s.stat stat -liberty %s\n"
+                  "write_verilog -noattr %s.syn.v\n"
+                  % (src, set_, top, top,
+                     "clockgate -pos %s GATE:CLK:GCLK -min_net_size 4\n" % GATE if gate else "",
+                     lib, int(round(1000 * target)), lib, b, lib, b))
+        with open(os.path.join(work, b + ".ys"), "w") as f:
+            f.write(script)
+        rc, said = _run([yosys, "-q", "-l", b + ".log", b + ".ys"], work)
+        if rc != 0:
+            raise ValueError("yosys failed on %s:\n%s" % (top, said[-1200:]))
+        with open(os.path.join(work, b + ".stat")) as f:
+            stat = f.read()
+
+        def count(pat):
+            return sum(int(m) for m in re.findall(r"^\s*(\d+)\s+\S+\s+%s\s*$" % pat, stat, re.M))
+        out[b] = dict(cells=int(re.search(r"^\s*(\d+)\s+\S+\s+cells$", stat, re.M).group(1)),
+                      flops=count(r"sg13g2_s?df\w+"), gates=count(GATE),
+                      area=float(re.search(r"Chip area for module.*?:\s*([0-9.]+)", stat).group(1)),
+                      netlist=os.path.join(work, b + ".syn.v"))
+    return out
+
+
+def place(ipdir, work, corner=CORNERS[0], pdk_root=None):
+    """Place and buffer the synthesised blocks in `work` at a corner, and
+    time them.  Returns {block: dict(area: um^2 of cells, buffers, slack:
+    {clock: ns}, period: {clock: ns}, netlist, db)}."""
+    work = os.path.abspath(work)
+    name, spec = load(ipdir)
+    openroad = _tool("openroad", "OPENROAD")
+    base, lib = _lib(pdk_root, corner)
+    c = clocks(spec)
+    out = {}
+    for b in BLOCKS:
+        top = "%s_%s" % (name, b)
+        tcl = ("read_lef %s/lef/sg13g2_tech.lef\nread_lef %s/lef/sg13g2_stdcell.lef\nread_liberty %s\n"
+               "read_verilog %s.syn.v\nlink_design %s\n%s%s"
+               "initialize_floorplan -utilization 40 -aspect_ratio 1.0 -core_space 10 -site CoreSite\n"
+               "foreach layer {Metal1 Metal2 Metal3 Metal4 Metal5} {\n"
+               "  make_tracks $layer -x_offset 0 -x_pitch 0.48 -y_offset 0 -y_pitch 0.42\n}\n"
+               "place_pins -hor_layers Metal3 -ver_layers Metal2\nglobal_placement -density 0.5\n"
+               "detailed_placement\nestimate_parasitics -placement\nrepair_design\ndetailed_placement\n"
+               "estimate_parasitics -placement\nrepair_timing -setup\ndetailed_placement\n"
+               "estimate_parasitics -placement\nputs \"PLACED\"\nreport_design_area\n"
+               "foreach g {frame word block} {\n  if {[llength [get_clocks -quiet $g]]} {\n"
+               "    puts \"GROUP $g\"\n    report_checks -path_delay max -path_group $g -format summary\n  }\n}\n"
+               "write_verilog %s.placed_%s.v\nwrite_db %s.%s.odb\n"
+               % (base, base, lib, b, top, _sdc(name, b, spec), _RC, b, corner, b, corner))
+        with open(os.path.join(work, "place_%s.tcl" % b), "w") as f:
+            f.write(tcl)
+        rc, said = _run([openroad, "-exit", "place_%s.tcl" % b], work)
+        with open(os.path.join(work, "place_%s_%s.log" % (b, corner)), "w") as f:
+            f.write(said)
+        if "PLACED" not in said:
+            raise ValueError("OpenROAD did not place %s:\n%s" % (top, said[-1200:]))
+        slack = {g: float(s) for g, s in re.findall(r"GROUP (\w+)\n(?:.*\n)*?\S+ \(\S+\)\s+\S+ \(\S+\)\s+(-?[0-9.]+)\s*$",
+                                                    said, re.M)}
+        period = dict(ftx=dict(word=c["word"]), frx=dict(block=c["block"]),
+                      conn=dict(frame=c["frame"], word=c["word"]))[b]
+        out[b] = dict(area=float(re.search(r"Design area (\S+) um\^2", said).group(1)),
+                      buffers=sum(int(n) for n in re.findall(r"Inserted (\d+) buffers", said)),
+                      slack=slack, period=period, path={g: period[g] - slack[g] for g in slack},
+                      netlist=os.path.join(work, "%s.placed_%s.v" % (b, corner)),
+                      db=os.path.join(work, "%s.%s.odb" % (b, corner)))
+    return out
+
+
+def gate_models(work, pdk_root=None):
+    """The PDK's Verilog models of the cells as Icarus Verilog takes them:
+    without their timing, and a flip-flop's output 10 ps after its clock."""
+    base = os.path.join(_lib(pdk_root)[0], "verilog")
+    with open(os.path.join(base, "sg13g2_stdcell.v")) as f:
+        text = re.sub(r"\bspecify\b.*?\bendspecify\b", "", f.read(), flags=re.S)
+
+    def joined(m):
+        names = [x.strip() for x in m.group(1).split(",")]
+        return m.group(0) + "\n" + "".join("\tassign %s = %s;\n" % (x, x[len("delayed_"):])
+                                           for x in names if x.startswith("delayed_"))
+
+    text = re.sub(r"wire\s+(delayed_[^;]*);", joined, text)
+    text = re.sub(r"buf \((Q(?:_N)?), ", r"buf #0.01 (\1, ", text)
+    path = os.path.join(work, "cells.v")
+    with open(path, "w") as f:
+        f.write(text)
+    return [path, os.path.join(base, "sg13g2_udp.v")]
+
+
+def run(ipdir, work, defines=None, netlists=None, pdk_root=None, vcd=None):
+    """Run the IP's frames' testbench on Icarus Verilog and return what it
+    said.  netlists: {block: file} to stand in for the blocks as written
+    (synthesize()'s or place()'s; the connection's is given the parameters
+    the testbench sets, which a netlist does not look at).  vcd: rows after
+    which the blocks' switching is written to `work`/frames.vcd."""
+    work = os.path.abspath(work)
+    name, _ = load(ipdir)
+    iverilog = os.environ.get("IVERILOG") or os.environ.get("VAMOS_IVERILOG") or _tool("iverilog", "IVERILOG")
+    vvp = os.environ.get("VVP") or os.path.join(os.path.dirname(iverilog), "vvp")
+    os.makedirs(work, exist_ok=True)
+    vams = os.path.abspath(os.path.join(ipdir, "vams"))
+    files = [os.path.join(vams, "%s_%s.v" % (name, x)) for x in ("net_tb", "fix", "net_line", "ser")]
+    for b in BLOCKS:
+        if netlists and b in netlists:
+            with open(netlists[b]) as f:
+                text = f.read()
+            if b == "conn":
+                i = text.index(");", text.index("module %s_conn" % name)) + 2
+                text = (text[:i] + "\n  parameter PWIN = 0, PHI = 0, PLO = 0, RHI = 0, RLO = 0;   // not looked at"
+                        + text[i:])
+            path = os.path.join(work, "%s.gl.v" % b)
+            with open(path, "w") as f:
+                f.write(text)
+            files.append(path)
+        else:
+            files.append(os.path.join(vams, "%s_%s.v" % (name, b)))
+    if netlists:
+        files += gate_models(work, pdk_root)
+    defs = dict(defines or {})
+    if vcd is not None:
+        defs["VCD"] = vcd
+    rc, said = _run([iverilog, "-g2012"] + ["-DPGRIN_%s=%s" % kv for kv in sorted(defs.items())]
+                    + ["-o", "frames.vvp", "-s", name + "_net_tb"] + files, work)
+    if rc != 0:
+        raise ValueError("iverilog failed:\n%s" % said[-1200:])
+    return _run([vvp, "frames.vvp"], work)[1]
+
+
+def power(ipdir, work, corner=CORNERS[0], pdk_root=None):
+    """The power of the placed blocks in `work` with the switching of
+    `work`/frames.vcd (run(..., netlists=place()'s, vcd=...)): {block:
+    dict(sequential, combinational, clock, total)} in W."""
+    work = os.path.abspath(work)
+    name, spec = load(ipdir)
+    openroad = _tool("openroad", "OPENROAD")
+    _, lib = _lib(pdk_root, corner)
+    scope = dict(ftx="u_ftx_a0", frx="u_frx_b0", conn="u_conn_a")
+    out = {}
+    for b in BLOCKS:
+        tcl = ("read_liberty %s\nread_db %s.%s.odb\n%s%sestimate_parasitics -placement\n"
+               "read_vcd -scope %s_net_tb/%s frames.vcd\nputs \"POWER\"\nreport_power\n"
+               % (lib, b, corner, _sdc(name, b, spec, power=True), _RC, name, scope[b]))
+        with open(os.path.join(work, "power_%s.tcl" % b), "w") as f:
+            f.write(tcl)
+        rc, said = _run([openroad, "-exit", "power_%s.tcl" % b], work)
+        with open(os.path.join(work, "power_%s_%s.log" % (b, corner)), "w") as f:
+            f.write(said)
+        got = {k.lower(): float(v) for k, v in re.findall(
+            r"^(Sequential|Combinational|Clock|Total)\s+\S+\s+\S+\s+\S+\s+(\S+)", said.split("POWER")[-1], re.M)}
+        if "total" not in got:
+            raise ValueError("OpenROAD gave no power for %s_%s:\n%s" % (name, b, said[-1200:]))
+        out[b] = got
+    return out
+
+
+def report(ipdir, work, rows=100, err=42950, pdk_root=None, say=print):
+    """The whole of it for the IP in `ipdir`: synthesised, placed at both
+    corners, the placed netlists run beside the blocks as written, and
+    weighed.  Returns dict(syn, placed: {corner: ...}, same, power)."""
+    work = os.path.abspath(work)
+    name, spec = load(ipdir)
+    c = clocks(spec)
+    syn = synthesize(ipdir, work, pdk_root=pdk_root)
+    for b in BLOCKS:
+        say("%s_%s  %d cells, %d flip-flops, %d clock gates, %.0f um^2"
+            % (name, b, syn[b]["cells"], syn[b]["flops"], syn[b]["gates"], syn[b]["area"]))
+    placed = {}
+    for corner in CORNERS:
+        placed[corner] = place(ipdir, work, corner, pdk_root)
+        for b in BLOCKS:
+            p = placed[corner][b]
+            say("  placed %s: %s_%s %.0f um^2 of cells, %d buffers; %s" % (
+                corner, name, b, p["area"], p["buffers"], ", ".join(
+                    "its longest path at the %s clock %.2f ns of %.2f" % (g, p["path"][g], p["period"][g])
+                    for g in sorted(p["path"]))))
+    defines = dict(ROWS=rows, ERR=err)
+    nets = {b: placed[CORNERS[0]][b]["netlist"] for b in BLOCKS}
+
+    def lines(text):
+        return [x for x in text.splitlines() if x.startswith("PGRIN")]
+    as_written = lines(run(ipdir, os.path.join(work, "rtl"), defines))
+    as_placed = lines(run(ipdir, work, defines, nets, pdk_root, vcd=(3 * rows) // 5))
+    same = as_written == as_placed and "PGRIN PASS" in as_placed
+    say("  the placed netlists in the frames' testbench, %d rows: %s"
+        % (rows, "as the blocks as written, line for line" if same else "NOT as the blocks as written"))
+    pw = power(ipdir, work, CORNERS[0], pdk_root)
+    for b in BLOCKS:
+        say("  power %s_%s: %.2f mW (the flip-flops %.2f, the gates between %.2f, the clocks' cells %.2f)"
+            % (name, b, 1e3 * pw[b]["total"], 1e3 * pw[b]["sequential"], 1e3 * pw[b]["combinational"],
+               1e3 * pw[b]["clock"]))
+    lanes = spec["lanes"]
+    area = lanes * (placed[CORNERS[0]]["ftx"]["area"] + placed[CORNERS[0]]["frx"]["area"]) \
+        + placed[CORNERS[0]]["conn"]["area"]
+    watts = lanes * (pw["ftx"]["total"] + pw["frx"]["total"]) + pw["conn"]["total"]
+    say("  an end of %d lanes: %.3f mm^2 of cells and %.1f mW, which is %.2f pJ for each bit on its lines"
+        % (lanes, 1e-6 * area, 1e3 * watts, 1e12 * watts / (lanes * spec["rate"])))
+    return dict(syn=syn, placed=placed, same=same, power=pw, area=area, watts=watts, clocks=c)

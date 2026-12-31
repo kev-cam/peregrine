@@ -167,6 +167,31 @@ def seed(lane):
     return 1 + (0x2AAAAB + 0x1F3D5B * lane) % 0x7FFFFE
 
 
+def start(lane):
+    """The 58 bits a lane's scrambling starts from, the first sent the lowest:
+    58 steps of x^23 + x^18 + 1 from the lane's seed."""
+    reg, out = seed(lane), 0
+    for i in range(58):
+        bit = ((reg >> 22) ^ (reg >> 17)) & 1
+        out |= bit << i
+        reg = ((reg << 1) | bit) & 0x7FFFFF
+    return out
+
+
+def residue(crc):
+    """What a check of `crc` bits is left at when it has run over a frame that
+    is right, the frame's own check with it: the same whatever the frame
+    carried (crc_bits sends the register's complement, the highest bit
+    first, so each of those bits shifts it and adds the polynomial)."""
+    poly, top, mask, reg = POLYS[crc], 1 << (crc - 1), (1 << crc) - 1, 0
+    for _ in range(crc):                    # a register of nothing, and its complement after it
+        fb = not reg & top
+        reg = (reg << 1) & mask
+        if fb:
+            reg ^= poly
+    return reg
+
+
 _DISTANCE = {}
 
 

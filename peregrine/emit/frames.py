@@ -22,6 +22,29 @@ from ..repair import NOISE_BITS as _NOISE_BITS
 from .vams import _fs, _header, num
 
 
+def _crc_step(crc, n):
+    """The check's register after n more bits, each of its bits as the mask of
+    what is XORed for it: over the n bits (the first sent the lowest) above
+    the register as it was.  That is the check as hardware makes it: a tree
+    of XORs for each bit, not one bit after another."""
+    poly = frames.POLYS[crc]
+    reg = [1 << j for j in range(crc)]
+    for t in range(n):
+        fb = reg[crc - 1] ^ (1 << (crc + t))
+        reg = [0] + reg[:-1]
+        for j in range(crc):
+            if (poly >> j) & 1:
+                reg[j] ^= fb
+    return reg
+
+
+def _crc_lines(crc, n, to, what, indent):
+    """Verilog for _crc_step: `to`[j] = the XOR of the bits of `what` (the n
+    bits above the register) that its mask has."""
+    return "\n".join("%s%s[%d] = ^(%s & %d'h%x);" % (indent, to, j, what, crc + n, m)
+                     for j, m in enumerate(_crc_step(crc, n)))
+
+
 def frame_blocks(design, out):
     """Add the frames' blocks and their testbench to `out` ({file: text})."""
     s = design.spec
@@ -38,7 +61,7 @@ def frame_blocks(design, out):
     nw, nwb = F // w, s.repair // w
     xb = -(-58 // s.repair)                 # blocks kept before a frame, for the 58 bits its unscrambling wants
     v = dict(n=n, w=w, wm1=w - 1, p=P, pm1=P - 1, h=H, hm1=H - 1, c=C, cm1=C - 1, cm2=C - 2, f=F, fm1=F - 1,
-             ph=P + H, phm1=P + H - 1, poly=frames.POLYS[C], nw=nw, first=nw - nwb, b=s.frame, nd=s.repair,
+             ph=P + H, phm1=P + H - 1, poly=frames.POLYS[C], nw=nw, first=max(1, nw - nwb), b=s.frame, nd=s.repair,
              dm1=s.repair - 1, nb=s.block, s=S, sm1=S - 1, kept=N, m=M, nl=nl, nlm1=nl - 1, ndl=nd,
              rp=nd * P, rpm1=nd * P - 1, np=nl * P, npm1=nl * P - 1, nh=nl * H, nhm1=nl * H - 1,
              rqm1=2 * nl - 1, keepm1=N * nd * P - 1, hold=s.window - 1, settle=2 * s.window + 2,
@@ -59,6 +82,61 @@ def frame_blocks(design, out):
              nfb=nl * fb, nfbm1=nl * fb - 1, share="%.2g" % (100.0 * g["repaired"]), pblocks=g["blocks"],
              low="%.3g" % (100.0 * frames.swing_at(0, s.power)),
              step="%.2g" % (100.0 * (1.0 - frames.swing_at(s.power - 1, s.power))) if s.power else "0")
+    # --- the three blocks, written as hardware -------------------------------
+    # Every register has its width and a reset (rstb, low: all the library's
+    # flip-flops have one), a frame is made and checked a word and a block at
+    # a time, and the rows kept are so many registers.
+    kb = max(1, (nw - 1).bit_length())
+    bb = max(1, (s.frame - 1).bit_length())
+    wsb = max(1, (N - 1).bit_length())
+    lb = nl.bit_length()
+    spare = nl - nd
+    v.update(kbm1=kb - 1, bbm1=bb - 1, bm1=s.frame - 1, wsbm1=wsb - 1, rsb=(2 * N).bit_length(), lbm1=lb - 1,
+             residue=frames.residue(C), am1=max(1, (s.frame - 1) * s.repair) - 1, d57=s.repair + 57,
+             tmo=-(-(3 * lay["line"]) // (2 * w)), ndb=nd * s.frame, keptm1=N - 1, fsbm1=(nd * s.frame).bit_length() - 1,
+             asm_shift=("\n          asm <= {d, asm} >> %d;" % s.repair) if s.frame > 1 else "",
+             full="{d, asm}" if s.frame > 1 else "d",
+             keeps=", ".join("keep%d" % j for j in range(N)),
+             keep_reset=" ".join("keep%d <= 0;" % j for j in range(N)),
+             keep_write="\n".join("          if (wslot == %d) keep%d <= sdata;" % (j, j) for j in range(N)),
+             keep_read="\n".join(["          case (rslot)"]
+                                 + ["            %d: row = keep%d;" % (j, j) for j in range(1, N)]
+                                 + ["            default: row = keep0;", "          endcase"]))
+    # a lane's payload is its own place in the row or one up to `spares` before it: the lanes
+    # before it that carry nothing are no more than that
+    put, take = [], []
+    for k in range(nl):
+        slots = range(max(0, k - spare), min(k, nd - 1) + 1)
+        put.append("      // lane %d\n      tpay_r[%d:%d] = 0;\n      if (st == 2'd2 && act_r[%d]) begin\n%s\n"
+                   "        slot = slot + 1'b1;\n      end"
+                   % (k, (k + 1) * P - 1, k * P, k, "\n".join(
+                       "        if (slot == %d) tpay_r[%d:%d] = row[%d:%d];"
+                       % (j, (k + 1) * P - 1, k * P, (j + 1) * P - 1, j * P) for j in slots)))
+        take.append("          if (act_r[%d]) begin\n%s\n            rslt = rslt + 1'b1;\n          end"
+                    % (k, "\n".join("            if (rslt == %d) ddata_r[%d:%d] <= rpay[%d:%d];"
+                                    % (j, (j + 1) * P - 1, j * P, (k + 1) * P - 1, k * P) for j in slots)))
+    v.update(put="\n".join(put), take="\n".join(take))
+    # a frame's words: those that are all payload and header, the one (if the check does not begin
+    # on a word) that has the last of them and the first of the check, and those that are all check
+    kd, mx = (P + H) // w, (P + H) % w
+    v.update(kd=kd, mx=mx, wxm1=w + 57, w58=w + 58,
+             ca_lines=_crc_lines(C, w, "ca", "{ba, c}", "      "),
+             cm_decl=", cm" if mx else "", cm_reset=" cm = 0;" if mx else "",
+             dw_lines="\n".join(["        %d: dw = src[%d:%d];" % (j, (j + 1) * w - 1, j * w) for j in range(kd)]
+                                + (["        %d: dw[%d:0] = src[%d:%d];" % (kd, mx - 1, P + H - 1, kd * w)] if mx else [])),
+             cb_lines=_crc_lines(C, s.repair, "c", "{fdata, c0}", "      "),
+             cm_lines=("\n" + _crc_lines(C, mx, "cm", "{ba[%d:0], c}" % (mx - 1), "      ")) if mx else "",
+             mixed=("""      end else if (kk == %(kd)d) begin
+        // the last of the payload and header, and the check's first bits
+        for (i = 0; i < %(mx)d; i = i + 1) word[i] = ba[i];
+        for (i = %(mx)d; i < %(w)d; i = i + 1) word[i] = ~cm[%(cm1)d + %(mx)d - i];
+        c = cm << %(wmx)d;
+""" % dict(v, kd=kd, mx=mx, wmx=w - mx)) if mx else "",
+             allcheck=("""      end else begin
+        // the check, its highest bit first
+        for (i = 0; i < %(w)d; i = i + 1) word[i] = ~c[%(cm1)d - i];
+        c = c << %(w)d;
+""" % v) if kd + (1 if mx else 0) < nw else "")
     v["pwnote"] = ("""//
 // The swing.  This end asks a swing of the other end's drivers, as a code in
 // its frames' headers (ask): %(top)d is the swing as designed, each code down
@@ -83,33 +161,45 @@ def frame_blocks(design, out):
   parameter integer RLO = %(rlo)d;
   parameter integer PUP = 2;
   parameter integer PDEAD = 4;
+  localparam PB = $clog2(PWIN + 2), XB = $clog2(PWIN * %(ndb)d + 2), DB = $clog2(PDEAD + 2);
+  reg [PB-1:0] prow, plost;
+  reg [XB-1:0] pfix;
+  reg [DB-1:0] pdead;
+  reg [%(fbm1)d:0] fw;
+  reg [%(fsbm1)d:0] fs;
 """ % v) if s.power else ""
-    v["pwkick"] = """    if (kick != kicked) begin
-      // a lane's frames were lost: more swing asked for at once
-      kicked = kick;
-      ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
-      prow = -PDEAD;
-      plost = 0;
-      pfix = 0;
-    end
+    v["pwreset"] = " prow = 0; plost = 0; pfix = 0; pdead = 0; fw = 0; fs = 0;" if s.power else ""
+    v["pwkick"] = """      if (kick != kicked) begin
+        // a lane's frames were lost: more swing asked for at once
+        kicked = kick;
+        ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
+        prow = 0;
+        pdead = PDEAD;
+        plost = 0;
+        pfix = 0;
+      end
 """ % v if s.power else ""
-    v["pwcount"] = """        // the swing asked of the other end
-        if (prow >= 0) begin
-          if (!ok && miss && !nak) plost = plost + 1;
-          for (rk = 0; rk < %(nl)d; rk = rk + 1) if (act_r[rk] && got[rk]) begin
-            for (ri = 0; ri < %(fb)d; ri = ri + 1) fw[ri] = rfix[rk * %(fb)d + ri];
-            pfix = pfix + fw;
+    v["pwcount"] = """          // the swing asked of the other end
+          if (pdead != 0) pdead = pdead - 1'b1;
+          else begin
+            if (!ok && miss && !nak) plost = plost + 1'b1;
+            fs = 0;
+            for (rk = 0; rk < %(nl)d; rk = rk + 1) if (act_r[rk] && got[rk]) begin
+              for (ri = 0; ri < %(fb)d; ri = ri + 1) fw[ri] = rfix[rk * %(fb)d + ri];
+              fs = fs + fw;
+            end
+            pfix = pfix + fs;
+            prow = prow + 1'b1;
           end
-        end
-        prow = prow + 1;
-        if (prow >= PWIN) begin
-          if (plost > PHI) ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
-          else if (pfix > RHI) ask_r = (ask_r < %(top)d) ? ask_r + 1 : %(top)d;
-          else if (plost < PLO && pfix < RLO && ask_r > 0) ask_r = ask_r - 1;
-          prow = -PDEAD;
-          plost = 0;
-          pfix = 0;
-        end
+          if (prow >= PWIN) begin
+            if (plost > PHI) ask_r = (ask_r + PUP > %(top)d) ? %(top)d : ask_r + PUP;
+            else if (pfix > RHI) ask_r = (ask_r < %(top)d) ? ask_r + 1'b1 : %(top)d;
+            else if (plost < PLO && pfix < RLO && ask_r > 0) ask_r = ask_r - 1'b1;
+            prow = 0;
+            pdead = PDEAD;
+            plost = 0;
+            pfix = 0;
+          end
 """ % v if s.power else ""
 
     out[n + "_ftx.v"] = _header(design, (n + "_ftx", "a lane's frames, for its serializer"), "Digital") + """`timescale 1fs/1fs
@@ -122,88 +212,116 @@ def frame_blocks(design, out):
 // sent 39 and 58 before it (x^58 + x^39 + 1, the frames' bits counted, the
 // check with them), so that the line has no long runs and no two frames are
 // alike on it whatever the data is; the repair finds its blocks by that.  The
-// lanes start from different bits (SEED), and then never send the same.  The
-// check is a CRC of the bits as sent (polynomial %(c)d'h%(poly)x: the register
-// starts all ones and its complement is sent, the highest bit first), so a
-// wrong bit on the line is one wrong bit to it.
+// lanes start from different bits (start: 58 of them, tied for each lane), and
+// then never send the same.  The check is a CRC of the bits as sent
+// (polynomial %(c)d'h%(poly)x: the register starts all ones and its complement is
+// sent, the highest bit first), so a wrong bit on the line is one wrong bit to
+// it.
 //
 // %(how)s
-// A frame is made when the last word of the one before has gone, from what
-// pay and hdr then are; soon is high while that last block goes, which is
-// when the connection's end (%(n)s_conn) makes the next row.  The first frame
-// begins a block after the start: the serializer counts its blocks from the
-// start, and a frame is whole blocks.
-module %(n)s_ftx (%(ck)s, tnext, tdata, pay, hdr, soon);
-  input %(ck)s, tnext;
+// It is made a word at a time: a frame's payload and header are taken when
+// the last word of the frame before goes (from what pay and hdr then are)
+// and held, and each word is the next of them scrambled, the check running
+// with it, and at the end the check itself.  soon is high while a frame's last
+// block goes, which is when the connection's end (%(n)s_conn) makes the next
+// row.  After the reset (rstb low) a frame's time goes by with the
+// scrambling alone on the line, and the first frame follows it: the
+// serializer counts its blocks from the start, and a frame is whole blocks.
+module %(n)s_ftx (%(ck)s, rstb, tnext, tdata, pay, hdr, start, soon);
+  input %(ck)s, rstb, tnext;
   output [%(wm1)d:0] tdata;
   input [%(pm1)d:0] pay;
   input [%(hm1)d:0] hdr;
+  input [57:0] start;                         // where the lane's scrambling starts: each lane its own
   output soon;
-  parameter integer SEED = 1;                 // where the lane's scrambling starts: each lane its own
-  reg [%(xm1)d:0] fr = 0;                     // the 58 bits before the frame, and the frame
-  reg [%(wm1)d:0] td = 0;
-  reg [%(cm1)d:0] crc;
-  reg [22:0] l;
-  reg soon_r = 1'b1, fb;
-  integer k = %(first)d, i;
+  reg [%(phm1)d:0] hp, src;                   // the payload and the header of the frame that is going
+  reg [%(wm1)d:0] dw;                         // the word's bits of them
+  reg [57:0] scr, s;                          // the last 58 bits sent (scr: XORed with start)
+  reg [%(wxm1)d:0] ext;                       // those, and the word after them
+  reg [%(cm1)d:0] crc, c, ca%(cm_decl)s;
+  reg [%(wm1)d:0] td, word, ba;
+  reg [%(kbm1)d:0] k, kk;                     // the word of the frame that is going
+  reg soon_r, live, lv;
+  integer i;
   assign tdata = td;
   assign soon = soon_r;
-  initial begin
-    l = SEED;
-    for (i = 0; i < 58; i = i + 1) begin
-      fr[%(f)d + i] = l[22] ^ l[17];
-      l = {l[21:0], l[22] ^ l[17]};
-    end
-  end
-  always @(%(edge)s) if (tnext) begin
-    if (k == %(nw)d - 1) begin
-      for (i = 0; i < 58; i = i + 1) fr[i] = fr[%(f)d + i];
-      for (i = 0; i < %(p)d; i = i + 1) fr[58 + i] = pay[i] ^ fr[19 + i] ^ fr[i];
-      for (i = 0; i < %(h)d; i = i + 1) fr[%(p58)d + i] = hdr[i] ^ fr[%(p19)d + i] ^ fr[%(p)d + i];
-      crc = {%(c)d{1'b1}};
-      for (i = 0; i < %(ph)d; i = i + 1) begin
-        fb = crc[%(cm1)d] ^ fr[58 + i];
-        crc = {crc[%(cm2)d:0], 1'b0};
-        if (fb) crc = crc ^ %(c)d'h%(poly)x;
+  always @(%(edge)s or negedge rstb)
+    if (!rstb) begin
+      hp <= 0; scr <= 0; crc <= 0; td <= 0; k <= 0; soon_r <= 1'b0; live <= 1'b0;
+      src = 0; dw = 0; s = 0; c = 0; word = 0; kk = 0; lv = 1'b0; ext = 0; ba = 0; ca = 0;%(cm_reset)s
+    end else if (tnext) begin
+      if (k == %(nw)d - 1) begin
+        kk = 0;
+        src = {hdr, pay};
+        c = {%(c)d{1'b1}};
+        lv = 1'b1;
+        soon_r <= 1'b0;
+      end else begin
+        kk = k + 1'b1;
+        src = hp;
+        c = crc;
+        lv = live;
+        if (kk == %(first)d) soon_r <= 1'b1;
       end
-      for (i = 0; i < %(c)d; i = i + 1) fr[%(ph58)d + i] = ~crc[%(cm1)d - i];
-      k = 0;
-      soon_r <= 1'b0;
-    end else begin
-      k = k + 1;
-      if (k == %(first)d) soon_r <= 1'b1;
+      // the word as payload and header: each bit XORed with those 39 and 58 before it
+      dw = 0;
+      case (kk)
+%(dw_lines)s
+        default: dw = 0;
+      endcase
+      s = scr ^ start;
+      ext = {%(w)d'b0, s};
+      for (i = 0; i < %(w)d; i = i + 1) begin
+        ba[i] = (lv & dw[i]) ^ ext[19 + i] ^ ext[i];
+        ext[58 + i] = ba[i];
+      end
+      // the check with that word in it
+%(ca_lines)s%(cm_lines)s
+      if (!lv) word = ba;                       // nothing to send yet: the scrambling alone
+      else if (kk < %(kd)d) begin
+        word = ba;
+        c = ca;
+%(mixed)s%(allcheck)s      end
+      ext = {word, s};
+      s = ext[%(wxm1)d:%(w)d];
+      k <= kk;
+      hp <= src;
+      scr <= s ^ start;
+      crc <= c;
+      td <= word;
+      live <= lv;
     end
-    for (i = 0; i < %(w)d; i = i + 1) td[i] = fr[58 + k * %(w)d + i];
-  end
 endmodule
 """ % v
 
     out[n + "_frx.v"] = _header(design, (n + "_frx", "a lane's frames, found and checked"), "Digital") + """`timescale 1fs/1fs
 
 // Finds the frames in the blocks the lane's repair gives (%(n)s_fix: fdata with
-// fvalid, taken on bclk's falling edge) and checks each.  The last %(b)d blocks
-// are a frame if their check (the CRC of %(n)s_ftx, of the bits as they were
-// sent) comes out.  Its payload and header are then unscrambled: each bit
-// XORed with those 39 and 58 before it, for which the %(xb)d block%(xpl)s before the
-// frame %(xare)s kept too.
+// fvalid, taken on bclk's falling edge) and checks each, a block at a time.
+// The check (the CRC of %(n)s_ftx, of the bits as they were sent) runs over
+// a frame's %(b)d blocks, its own bits with them: a frame that is right leaves
+// it at %(c)d'h%(residue)x whatever it carried.  Each block is unscrambled as it comes
+// (each bit XORed with those 39 and 58 before it, of which the last 58
+// received are kept).
 //
-// Until the frames are found every block is tried as a frame's last.  Where
-// one checks, the next is tried %(b)d blocks on, and LOCK of them right one
-// after another are the frames (sync).  They are lost again after LOSE wrong
-// ones together, or when the repair loses its blocks (flock low).
+// Until the frames are found, %(b)d blocks are tried as a frame; if they do not
+// check a block is passed over and the next %(b)d are tried, so that every
+// place a frame can begin is tried in turn.  Where one checks, the next is
+// taken to follow it, and LOCK of them right one after another are the frames
+// (sync).  They are lost again after LOSE wrong ones together, or when the
+// repair loses its blocks (flock low).  LOCK and LOSE are 15 at the most.
 //
 // For each frame done changes, with good saying that it checked and the one
 // before it did: a frame after a wrong one may be unscrambled with wrong bits,
 // and is not taken (the row it belongs to is sent again in any case).  pay
 // and hdr are the last good frame's.  While the frames are not found done
-// changes about once a frame's time, with good low.
+// changes for each try, with good low.
 //
 // nfix is how many of the frame's blocks the repair turned a bit over in
 // (fixed, with each block), whether the frame checked or not: the connection
-// goes by it for the swing it asks.  (Of the blocks since the frame before,
-// which are the frame's own once the frames are found.)
-module %(n)s_frx (bclk, fdata, fvalid, fixed, flock, pay, hdr, good, sync, done, nfix);
-  input bclk, fvalid, fixed, flock;
+// goes by it for the swing it asks.
+module %(n)s_frx (bclk, rstb, fdata, fvalid, fixed, flock, pay, hdr, good, sync, done, nfix);
+  input bclk, rstb, fvalid, fixed, flock;
   input [%(dm1)d:0] fdata;
   output [%(pm1)d:0] pay;
   output [%(hm1)d:0] hdr;
@@ -211,79 +329,86 @@ module %(n)s_frx (bclk, fdata, fvalid, fixed, flock, pay, hdr, good, sync, done,
   output [%(fbm1)d:0] nfix;
   parameter integer LOCK = 2;
   parameter integer LOSE = 4;
-  reg [%(wnm1)d:0] win = 0;                   // the frame, and the %(xb)d block%(xpl)s before it in the low bits
-  reg [%(pm1)d:0] pay_r = 0;
-  reg [%(hm1)d:0] hdr_r = 0;
-  reg [%(cm1)d:0] crc;
-  reg [%(fbm1)d:0] nfix_r = 0;
-  reg good_r = 1'b0, sync_r = 1'b0, done_r = 1'b0, prev = 1'b0, fb, ok;
-  integer cnt = 0, run = 0, miss = 0, slid = 0, fx = 0, i;
-  assign nfix = nfix_r;
+  reg [57:0] hist;                            // the last 58 bits received
+  reg [%(d57)d:0] ext;
+  reg [%(dm1)d:0] d;                          // the block, unscrambled
+  reg [%(am1)d:0] asm;                        // the frame's blocks before its last, unscrambled
+  reg [%(fm1)d:0] full;
+  reg [%(cm1)d:0] crc, c, c0;
+  reg [%(pm1)d:0] pay_r;
+  reg [%(hm1)d:0] hdr_r;
+  reg [%(fbm1)d:0] nfix_r, fx, fxn;
+  reg [%(bbm1)d:0] cnt;                       // the block of the frame that this is
+  reg [3:0] run, miss;
+  reg good_r, sync_r, done_r, prev, skip, ok;
+  integer i;
   assign pay = pay_r;
   assign hdr = hdr_r;
   assign good = good_r;
   assign sync = sync_r;
   assign done = done_r;
-  always @(negedge bclk) begin
-    if (flock !== 1'b1) begin
+  assign nfix = nfix_r;
+  always @(negedge bclk or negedge rstb)
+    if (!rstb) begin
+      hist <= 0; asm <= 0; crc <= 0; pay_r <= 0; hdr_r <= 0; nfix_r <= 0; fx <= 0; cnt <= 0;
+      good_r <= 1'b0; sync_r <= 1'b0; done_r <= 1'b0; skip <= 1'b0;
+      run = 0; miss = 0; prev = 1'b0; ext = 0; d = 0; full = 0; c = 0; c0 = 0; fxn = 0; ok = 1'b0;
+    end else if (!flock) begin
       if (sync_r) begin
         good_r <= 1'b0;
         done_r <= ~done_r;
       end
       sync_r <= 1'b0;
-      cnt = 0; run = 0; miss = 0; slid = 0; fx = 0;
-    end else if (fvalid === 1'b1) begin
-      win = {fdata, win[%(wnm1)d:%(nd)d]};
-      cnt = cnt + 1;
-      if (fixed === 1'b1) fx = fx + 1;
-      if (cnt >= %(b)d) begin
-        crc = {%(c)d{1'b1}};
-        for (i = 0; i < %(ph)d; i = i + 1) begin
-          fb = crc[%(cm1)d] ^ win[%(e)d + i];
-          crc = {crc[%(cm2)d:0], 1'b0};
-          if (fb) crc = crc ^ %(c)d'h%(poly)x;
-        end
-        ok = 1'b1;
-        for (i = 0; i < %(c)d; i = i + 1) if (win[%(eph)d + i] !== ~crc[%(cm1)d - i]) ok = 1'b0;
+      skip <= 1'b0;
+      cnt <= 0;
+      fx <= 0;
+      run = 0; miss = 0; prev = 1'b0;
+    end else if (fvalid) begin
+      ext = {fdata, hist};
+      for (i = 0; i < %(nd)d; i = i + 1) d[i] = ext[58 + i] ^ ext[19 + i] ^ ext[i];
+      hist <= ext[%(d57)d:%(nd)d];
+      c0 = (cnt == 0) ? {%(c)d{1'b1}} : crc;
+%(cb_lines)s
+      crc <= c;
+      fxn = fx + fixed;
+      full = %(full)s;
+      ok = (c == %(c)d'h%(residue)x);
+      if (skip) skip <= 1'b0;                 // a block passed over: the next is tried as a frame's first
+      else if (cnt != %(bm1)d) begin
+        cnt <= cnt + 1'b1;
+        fx <= fxn;%(asm_shift)s
+      end else begin
+        // a frame's last block, or where one should be
+        cnt <= 0;
+        fx <= 0;
         if (sync_r || ok) begin
-          // a frame, or where one should be
-          cnt = 0; slid = 0;
-          nfix_r <= fx;
-          fx = 0;
+          nfix_r <= fxn;
           if (ok) begin
             miss = 0;
-            run = run + 1;
+            if (run < LOCK) run = run + 1'b1;
             if (!sync_r && run >= LOCK) sync_r <= 1'b1;
           end else begin
             run = 0;
-            miss = miss + 1;
+            if (miss < LOSE) miss = miss + 1'b1;
             if (miss >= LOSE) sync_r <= 1'b0;
           end
           if (ok && prev && (sync_r || run >= LOCK)) begin
             good_r <= 1'b1;
-            for (i = 0; i < %(p)d; i = i + 1) pay_r[i] <= win[%(e)d + i] ^ win[%(e39)d + i] ^ win[%(e58)d + i];
-            for (i = 0; i < %(h)d; i = i + 1)
-              hdr_r[i] <= win[%(ep)d + i] ^ win[%(ep39)d + i] ^ win[%(ep58)d + i];
+            pay_r <= full[%(pm1)d:0];
+            hdr_r <= full[%(phm1)d:%(p)d];
           end else
             good_r <= 1'b0;
           prev = ok;
-          done_r <= ~done_r;
         end else begin
-          // not a frame: try again with the next block
+          // not a frame: try again a block on
           run = 0;
           prev = 1'b0;
-          cnt = %(b)d - 1;
-          fx = 0;
-          slid = slid + 1;
-          if (slid >= %(b)d) begin
-            slid = 0;
-            good_r <= 1'b0;
-            done_r <= ~done_r;
-          end
+          skip <= 1'b1;
+          good_r <= 1'b0;
         end
+        done_r <= ~done_r;
       end
     end
-  end
 endmodule
 """ % v
 
@@ -309,7 +434,8 @@ endmodule
 // (ddata, with dvalid high for a clock) if every lane that carries data gave
 // a good frame of a data row with the number waited for.  A row that is
 // short of that, or ahead of the number, sets nak until the row waited for
-// comes; one already taken is passed over.
+// comes; one already taken is passed over.  clk is any clock that has a few
+// edges to a frame: the word clock here, with TMO a frame and a half of it.
 //
 // The lanes.  A lane works when this end's receiver has found its frames
 // (rsync) and the other end says the same of its own (lok in the header).
@@ -320,10 +446,16 @@ endmodule
 // st 2 (up).  If a lane of the map stops working, or the other end goes back
 // to training, this end does too, and the lanes are chosen again.  The rows'
 // numbers and the rows kept go on through that: nothing is lost by it.
+//
+// As hardware.  The sending half is clocked by soon and the receiving half
+// by clk, and each reads what the other holds as it is: an implementation
+// whose two clocks are not one has to bring those across (the row waited
+// for, the nak, the swing asked; the other end's ack and nak).  rstb low
+// starts both.
 %(pwnote)s
-module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, tpay, thdr, rpay, rhdr, rgood, rsync, rdone, rfix,
+module %(n)s_conn (soon, clk, rstb, sdata, stake, ddata, dvalid, tpay, thdr, rpay, rhdr, rgood, rsync, rdone, rfix,
                    up, map, again, lost, swing, ask);
-  input soon, clk;
+  input soon, clk, rstb;
   input [%(rpm1)d:0] sdata;
   output stake;
   output [%(rpm1)d:0] ddata;
@@ -341,26 +473,32 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, tpay, thdr, rpay, rhd
   parameter integer HOLD = %(hold)d;
   parameter integer SETTLE = %(settle)d;
   parameter integer TMO = %(tmo)d;
+  localparam HB = $clog2(HOLD + 2), SB = $clog2(SETTLE + 2), TB = $clog2(TMO + 2);
 %(pwparams)s  // sending
-  reg [1:0] st = 2'd0;
-  reg [%(nlm1)d:0] map_r = 0, act_r = 0, cand = 0, last = 0;
-  reg [%(sm1)d:0] base = 0, nxt = 0, snd = 0, sq = 0, tick = 0;
-  reg [%(keepm1)d:0] keep = 0;                // the rows sent and not yet acknowledged
-  reg [%(rpm1)d:0] row = 0;
-  reg [%(npm1)d:0] tpay_r = 0;
-  reg [%(nhm1)d:0] thdr_r = 0;
+  reg [1:0] st;
+  reg [%(nlm1)d:0] map_r, act_r, cand, last;
+  reg [%(sm1)d:0] base, nxt, snd, sq, tick, out, gap;
+  reg [%(rpm1)d:0] %(keeps)s;                 // the rows sent and not yet acknowledged
+  reg [%(rpm1)d:0] row;
+  reg [%(npm1)d:0] tpay_r;
+  reg [%(nhm1)d:0] thdr_r;
   reg [%(hm1)d:0] hv, hw;
-  reg stake_r = 1'b0, again_r = 1'b0, kick = 1'b0, kicked = 1'b0;
-  integer hold = 0, stable = 0, wslot = 0, rslot, out, gap, nup, slot, i, k;
+  reg stake_r, again_r, kick, kicked;
+  reg [HB-1:0] hold;
+  reg [SB-1:0] stable;
+  reg [%(wsbm1)d:0] wslot, rslot;
+  reg [%(rsb)d:0] rs;
+  reg [%(lbm1)d:0] nup, slot, rslt;
+  integer i, k;
   // receiving
-  reg [%(sm1)d:0] e = 0, pack = 0;
-  reg [1:0] pst = 2'd0;
-  reg [%(nlm1)d:0] plok = 0, pact = 0, pin = 0, got = 0, seen = 0, tog;
-  reg [%(rpm1)d:0] ddata_r = 0;
-  reg nak = 1'b0, pnak = 1'b0, pany = 1'b0, dvalid_r = 1'b0, lost_r = 1'b0, ok, miss, first;
-  integer timer = 0, ahead, rslt, ri, rk, prow = 0, plost = 0, pfix = 0;
-  reg [%(fbm1)d:0] fw;
-  reg [%(pwm1)d:0] swing_r = %(top)d, ask_r = %(top)d;
+  reg [%(sm1)d:0] e, pack, ahead;
+  reg [1:0] pst;
+  reg [%(nlm1)d:0] plok, pact, pin, got, seen, tog;
+  reg [%(rpm1)d:0] ddata_r;
+  reg nak, pnak, pany, dvalid_r, lost_r, ok, miss, first;
+  reg [TB-1:0] timer;
+  integer ri, rk;
+  reg [%(pwm1)d:0] swing_r, ask_r;
   assign stake = stake_r;
   assign again = again_r;
   assign tpay = tpay_r;
@@ -373,168 +511,168 @@ module %(n)s_conn (soon, clk, sdata, stake, ddata, dvalid, tpay, thdr, rpay, rhd
   assign swing = swing_r;
   assign ask = ask_r;
 
-  always @(posedge soon) begin
-    tick = tick + 1;
-    // which lanes
-    if (st == 2'd0) begin
-      cand = rsync & plok;
-      nup = 0;
-      for (k = 0; k < %(nl)d; k = k + 1) if (cand[k]) nup = nup + 1;
-      if (cand == last && nup >= %(ndl)d) stable = stable + 1; else stable = 0;
-      last = cand;
-      if (stable >= SETTLE) begin
-        map_r = cand;
-        act_r = 0;
+  always @(posedge soon or negedge rstb)
+    if (!rstb) begin
+      st = 2'd0; map_r = 0; act_r = 0; cand = 0; last = 0; base = 0; nxt = 0; snd = 0; sq = 0; tick = 0;
+      out = 0; gap = 0; row = 0; tpay_r = 0; thdr_r = 0; hv = 0; stake_r <= 1'b0; again_r <= 1'b0; kick = 1'b0;
+      hold = 0; stable = 0; wslot = 0; rslot = 0; rs = 0; nup = 0; slot = 0;
+      %(keep_reset)s
+    end else begin
+      tick = tick + 1'b1;
+      // which lanes
+      if (st == 2'd0) begin
+        cand = rsync & plok;
         nup = 0;
-        for (k = 0; k < %(nl)d; k = k + 1) if (cand[k] && nup < %(ndl)d) begin
-          act_r[k] = 1'b1;
-          nup = nup + 1;
+        for (k = 0; k < %(nl)d; k = k + 1) if (cand[k]) nup = nup + 1'b1;
+        if (cand == last && nup >= %(ndl)d) stable = stable + 1'b1; else stable = 0;
+        last = cand;
+        if (stable >= SETTLE) begin
+          map_r = cand;
+          act_r = 0;
+          nup = 0;
+          for (k = 0; k < %(nl)d; k = k + 1) if (cand[k] && nup < %(ndl)d) begin
+            act_r[k] = 1'b1;
+            nup = nup + 1'b1;
+          end
+          st = 2'd1;
         end
-        st = 2'd1;
-      end
-    end else if ((rsync & plok & map_r) != map_r || (st == 2'd2 && pany && pst == 2'd0)) begin
-      if (st == 2'd2 && (rsync & map_r) != map_r) kick = ~kick;     // a lane this end lost: it may want more swing
-      st = 2'd0;
-      stable = 0;
-    end else if (st == 2'd1 && (pin & map_r) == map_r) begin
-      if ((pact & map_r) == act_r) st = 2'd2;
-      else begin
+      end else if ((rsync & plok & map_r) != map_r || (st == 2'd2 && pany && pst == 2'd0)) begin
+        if (st == 2'd2 && (rsync & map_r) != map_r) kick = ~kick;     // a lane this end lost: it may want more swing
         st = 2'd0;
         stable = 0;
-      end
-    end
-    // which row
-    if (st == 2'd2) begin
-      out = nxt - base;
-      if (out < 0) out = out + %(m)d;
-      gap = pack - base;
-      if (gap < 0) gap = gap + %(m)d;
-      if (pany && gap >= 1 && gap <= out) begin
-        base = pack;                          // the other end has the rows before
-        out = out - gap;
-      end
-      if (hold > 0) hold = hold - 1;
-      else if (pnak && out > 0) begin
-        snd = base;
-        hold = HOLD;
-        again_r <= ~again_r;
-      end
-      gap = snd - base;
-      if (gap < 0) gap = gap + %(m)d;
-      if (gap > out) begin                   // what was being sent again has been acknowledged meanwhile
-        snd = base;
-        gap = 0;
-      end
-      if (gap == out && out >= %(kept)d) begin
-        snd = base;
-        gap = 0;
-        hold = HOLD;
-        again_r <= ~again_r;
-      end
-      if (gap == out) begin
-        row = sdata;
-        for (i = 0; i < %(rp)d; i = i + 1) keep[wslot * %(rp)d + i] = sdata[i];
-        wslot = (wslot == %(kept)d - 1) ? 0 : wslot + 1;
-        sq = nxt;
-        nxt = nxt + 1;
-        snd = nxt;
-        stake_r <= ~stake_r;
-      end else begin
-        rslot = wslot - (out - gap);
-        if (rslot < 0) rslot = rslot + %(kept)d;
-        for (i = 0; i < %(rp)d; i = i + 1) row[i] = keep[rslot * %(rp)d + i];
-        sq = snd;
-        snd = snd + 1;
-      end
-    end else begin
-      row = 0;
-      sq = tick;                              // so that the frames of training are not all alike
-    end
-    // the frames
-    slot = 0;
-    for (k = 0; k < %(nl)d; k = k + 1) begin
-      if (st == 2'd2 && act_r[k]) begin
-        for (i = 0; i < %(p)d; i = i + 1) tpay_r[k * %(p)d + i] = row[slot * %(p)d + i];
-        slot = slot + 1;
-      end else
-        for (i = 0; i < %(p)d; i = i + 1) tpay_r[k * %(p)d + i] = 1'b0;
-      hv = 0;
-      hv[%(sm1)d:0] = sq;
-      hv[%(ack_hi)d:%(ack_lo)d] = e;
-      hv[%(nak)d] = nak;
-      hv[%(lok)d] = rsync[k];
-      hv[%(act)d] = (st != 2'd0) && act_r[k];
-      hv[%(st_hi)d:%(st_lo)d] = st;
-      hv[%(pw_hi)d:%(pw_lo)d] = ask_r;
-      for (i = 0; i < %(h)d; i = i + 1) thdr_r[k * %(h)d + i] = hv[i];
-    end
-  end
-
-  always @(posedge clk) begin
-    dvalid_r <= 1'b0;
-%(pwkick)s    tog = rdone ^ seen;
-    seen = rdone;
-    got = got | tog;
-    timer = timer + 1;
-    if ((got != 0 && (rsync & ~got) == 0) || timer >= TMO) begin
-      timer = 0;
-      // what the frames say of the other end
-      first = 1'b1;
-      for (rk = 0; rk < %(nl)d; rk = rk + 1) begin
-        if (got[rk] && rgood[rk]) begin
-          for (ri = 0; ri < %(h)d; ri = ri + 1) hw[ri] = rhdr[rk * %(h)d + ri];
-          plok[rk] = hw[%(lok)d];
-          pact[rk] = hw[%(act)d];
-          pin[rk] = (hw[%(st_hi)d:%(st_lo)d] != 2'd0);
-          if (first) begin
-            pack = hw[%(ack_hi)d:%(ack_lo)d];
-            pnak = hw[%(nak)d];
-            pst = hw[%(st_hi)d:%(st_lo)d];
-            swing_r <= (hw[%(pw_hi)d:%(pw_lo)d] > %(top)d) ? %(top)d : hw[%(pw_hi)d:%(pw_lo)d];
-            pany = 1'b1;
-            first = 1'b0;
-          end
-        end else if (!rsync[rk]) begin
-          plok[rk] = 1'b0;
-          pin[rk] = 1'b0;
+      end else if (st == 2'd1 && (pin & map_r) == map_r) begin
+        if ((pact & map_r) == act_r) st = 2'd2;
+        else begin
+          st = 2'd0;
+          stable = 0;
         end
       end
-      // the row
+      // which row
       if (st == 2'd2) begin
-        ok = 1'b1;
-        miss = 1'b0;
-        for (rk = 0; rk < %(nl)d; rk = rk + 1) if (act_r[rk]) begin
-          if (!(got[rk] && rgood[rk])) begin
-            ok = 1'b0;
-            miss = 1'b1;
-          end else begin
+        out = nxt - base;
+        gap = pack - base;
+        if (pany && gap >= 1 && gap <= out) begin
+          base = pack;                          // the other end has the rows before
+          out = out - gap;
+        end
+        if (hold > 0) hold = hold - 1'b1;
+        else if (pnak && out > 0) begin
+          snd = base;
+          hold = HOLD;
+          again_r <= ~again_r;
+        end
+        gap = snd - base;
+        if (gap > out) begin                   // what was being sent again has been acknowledged meanwhile
+          snd = base;
+          gap = 0;
+        end
+        if (gap == out && out >= %(kept)d) begin
+          snd = base;
+          gap = 0;
+          hold = HOLD;
+          again_r <= ~again_r;
+        end
+        if (gap == out) begin
+          row = sdata;
+%(keep_write)s
+          wslot = (wslot == %(keptm1)d) ? 0 : wslot + 1'b1;
+          sq = nxt;
+          nxt = nxt + 1'b1;
+          snd = nxt;
+          stake_r <= ~stake_r;
+        end else begin
+          rs = wslot + %(kept)d - (out - gap);
+          rslot = (rs >= %(kept)d) ? rs - %(kept)d : rs;
+%(keep_read)s
+          sq = snd;
+          snd = snd + 1'b1;
+        end
+      end else begin
+        row = 0;
+        sq = tick;                              // so that the frames of training are not all alike
+      end
+      // the frames
+      slot = 0;
+%(put)s
+      for (k = 0; k < %(nl)d; k = k + 1) begin
+        hv = 0;
+        hv[%(sm1)d:0] = sq;
+        hv[%(ack_hi)d:%(ack_lo)d] = e;
+        hv[%(nak)d] = nak;
+        hv[%(lok)d] = rsync[k];
+        hv[%(act)d] = (st != 2'd0) && act_r[k];
+        hv[%(st_hi)d:%(st_lo)d] = st;
+        hv[%(pw_hi)d:%(pw_lo)d] = ask_r;
+        for (i = 0; i < %(h)d; i = i + 1) thdr_r[k * %(h)d + i] = hv[i];
+      end
+    end
+
+  always @(posedge clk or negedge rstb)
+    if (!rstb) begin
+      dvalid_r <= 1'b0; lost_r <= 1'b0; ddata_r <= 0; swing_r <= %(top)d; ask_r = %(top)d; kicked = 1'b0;
+      seen = 0; got = 0; tog = 0; timer = 0; plok = 0; pact = 0; pin = 0; pack = 0; pnak = 1'b0; pst = 2'd0;
+      pany = 1'b0; e = 0; nak = 1'b0; hw = 0; first = 1'b0; ok = 1'b0; miss = 1'b0; ahead = 0; rslt = 0;%(pwreset)s
+    end else begin
+      dvalid_r <= 1'b0;
+%(pwkick)s      tog = rdone ^ seen;
+      seen = rdone;
+      got = got | tog;
+      timer = timer + 1'b1;
+      if ((got != 0 && (rsync & ~got) == 0) || timer >= TMO) begin
+        timer = 0;
+        // what the frames say of the other end
+        first = 1'b1;
+        for (rk = 0; rk < %(nl)d; rk = rk + 1) begin
+          if (got[rk] && rgood[rk]) begin
             for (ri = 0; ri < %(h)d; ri = ri + 1) hw[ri] = rhdr[rk * %(h)d + ri];
-            if (hw[%(st_hi)d:%(st_lo)d] != 2'd2 || !hw[%(act)d]) ok = 1'b0;
-            else if (hw[%(sm1)d:0] != e) begin
+            plok[rk] = hw[%(lok)d];
+            pact[rk] = hw[%(act)d];
+            pin[rk] = (hw[%(st_hi)d:%(st_lo)d] != 2'd0);
+            if (first) begin
+              pack = hw[%(ack_hi)d:%(ack_lo)d];
+              pnak = hw[%(nak)d];
+              pst = hw[%(st_hi)d:%(st_lo)d];
+              swing_r <= (hw[%(pw_hi)d:%(pw_lo)d] > %(top)d) ? %(top)d : hw[%(pw_hi)d:%(pw_lo)d];
+              pany = 1'b1;
+              first = 1'b0;
+            end
+          end else if (!rsync[rk]) begin
+            plok[rk] = 1'b0;
+            pin[rk] = 1'b0;
+          end
+        end
+        // the row
+        if (st == 2'd2) begin
+          ok = 1'b1;
+          miss = 1'b0;
+          for (rk = 0; rk < %(nl)d; rk = rk + 1) if (act_r[rk]) begin
+            if (!(got[rk] && rgood[rk])) begin
               ok = 1'b0;
-              ahead = hw[%(sm1)d:0] - e;
-              if (ahead < 0) ahead = ahead + %(m)d;
-              if (ahead <= %(kept)d) miss = 1'b1;
+              miss = 1'b1;
+            end else begin
+              for (ri = 0; ri < %(h)d; ri = ri + 1) hw[ri] = rhdr[rk * %(h)d + ri];
+              if (hw[%(st_hi)d:%(st_lo)d] != 2'd2 || !hw[%(act)d]) ok = 1'b0;
+              else if (hw[%(sm1)d:0] != e) begin
+                ok = 1'b0;
+                ahead = hw[%(sm1)d:0] - e;
+                if (ahead <= %(kept)d) miss = 1'b1;
+              end
             end
           end
-        end
-%(pwcount)s        if (ok) begin
-          rslt = 0;
-          for (rk = 0; rk < %(nl)d; rk = rk + 1) if (act_r[rk]) begin
-            for (ri = 0; ri < %(p)d; ri = ri + 1) ddata_r[rslt * %(p)d + ri] <= rpay[rk * %(p)d + ri];
-            rslt = rslt + 1;
+%(pwcount)s          if (ok) begin
+            rslt = 0;
+%(take)s
+            e = e + 1'b1;
+            nak = 1'b0;
+            dvalid_r <= 1'b1;
+          end else if (miss) begin
+            if (!nak) lost_r <= ~lost_r;
+            nak = 1'b1;
           end
-          e = e + 1;
-          nak = 1'b0;
-          dvalid_r <= 1'b1;
-        end else if (miss) begin
-          if (!nak) lost_r <= ~lost_r;
-          nak = 1'b1;
         end
+        got = 0;
       end
-      got = 0;
     end
-  end
 endmodule
 """ % v
 
@@ -616,7 +754,7 @@ def _model_lane(design, v, k, P, H, decl, inst):
     ui = _fs(design.ui)
     half = ui // 2
     nzb = b["repair"]["nz_bits"]
-    e = dict(v, k=k, seed=frames.seed(k), plo=k * P, phi=(k + 1) * P - 1, hlo=k * H, hhi=(k + 1) * H - 1,
+    e = dict(v, k=k, start=frames.start(k), plo=k * P, phi=(k + 1) * P - 1, hlo=k * H, hhi=(k + 1) * H - 1,
              flo=k * s.repair, fhi=(k + 1) * s.repair - 1, nzm1=nzb - 1, mid=2 ** (nzb - 1),
              xlo=k * v["fb"], xhi=(k + 1) * v["fb"] - 1,
              nseed=(0x2C0FFEE1 + 0x01234567 * k) % 0x7FFFFFFF or 1, tosses=_NOISE_BITS, htoss=_NOISE_BITS // 2,
@@ -633,11 +771,11 @@ def _model_lane(design, v, k, P, H, decl, inst):
                 "  reg [%(nzm1)d:0] nzr%(k)d = %(mid)d;\n  wire [%(nzm1)d:0] nz%(k)d;\n  assign nz%(k)d = nzr%(k)d;"
                 % dict(e, tw=", tclk_a%d" % k if tree else ""))
     inst.append("""  // lane %(k)d, from end a to end b: through the model
-  %(n)s_ftx #(.SEED(%(seed)d)) u_ftx_a%(k)d (%(tck)s, .tnext(tn_a%(k)d), .tdata(td_a%(k)d),
-      .pay(tpay_a[%(phi)d:%(plo)d]), .hdr(thdr_a[%(hhi)d:%(hlo)d]), .soon(soon_a[%(k)d]));
+  %(n)s_ftx u_ftx_a%(k)d (%(tck)s, .rstb(rstb), .tnext(tn_a%(k)d), .tdata(td_a%(k)d),
+      .pay(tpay_a[%(phi)d:%(plo)d]), .hdr(thdr_a[%(hhi)d:%(hlo)d]), .start(58'h%(start)x), .soon(soon_a[%(k)d]));
   %(n)s_tx u_tx%(k)d (.clk(clk_t%(k)d), .tdata(td_a%(k)d), .tnext(tn_a%(k)d),%(wck)s%(pwcon)s .pad(pad_t%(k)d));
   %(n)s_nz u_nz%(k)d (.a(pad_r%(k)d), .b(pad_n%(k)d), %(pins)s);
-  %(n)s_frx u_frx_b%(k)d (.bclk(bclk[%(k)d]), .fdata(fdata[%(fhi)d:%(flo)d]), .fvalid(fvalid[%(k)d]),
+  %(n)s_frx u_frx_b%(k)d (.bclk(bclk[%(k)d]), .rstb(rstb), .fdata(fdata[%(fhi)d:%(flo)d]), .fvalid(fvalid[%(k)d]),
       .fixed(fixed[%(k)d]), .flock(flock[%(k)d]), .pay(rpay_b[%(phi)d:%(plo)d]), .hdr(rhdr_b[%(hhi)d:%(hlo)d]),
       .good(rgood_b[%(k)d]), .sync(rsync_b[%(k)d]), .done(rdone_b[%(k)d]), .nfix(rfix_b[%(xhi)d:%(xlo)d]));
   initial begin
@@ -745,7 +883,7 @@ def _testbench(design, lay, v, model=False):
             if model and end == "a":
                 _model_lane(design, v, k, P, H, decl, inst)
                 continue
-            e = dict(v, e=end, o=far, k=k, seed=frames.seed(k), nseed=1 + (0x1234567 + 0x0F1E2D3 * k
+            e = dict(v, e=end, o=far, k=k, start=frames.start(k), nseed=1 + (0x1234567 + 0x0F1E2D3 * k
                                                                             + (0x2468ACE if end == "b" else 0)) % 0x7FFFFFFE,
                      plo=k * P, phi=(k + 1) * P - 1, hlo=k * H, hhi=(k + 1) * H - 1, cnm1=cn - 1,
                      xlo=k * v["fb"], xhi=(k + 1) * v["fb"] - 1,
@@ -759,14 +897,14 @@ def _testbench(design, lay, v, model=False):
                         "  integer nfr_%(o)s%(k)d = 0, nbf_%(o)s%(k)d = 0, nrp_%(o)s%(k)d = 0, nbk_%(o)s%(k)d = 0;"
                         % dict(e, tw=", tclk_%s%d" % (end, k) if tree else ""))
             inst.append("""  // lane %(k)d, from end %(e)s to end %(o)s
-  %(n)s_ftx #(.SEED(%(seed)d)) u_ftx_%(e)s%(k)d (%(tck)s, .tnext(tn_%(e)s%(k)d), .tdata(td_%(e)s%(k)d),
-      .pay(tpay_%(e)s[%(phi)d:%(plo)d]), .hdr(thdr_%(e)s[%(hhi)d:%(hlo)d]), .soon(soon_%(e)s[%(k)d]));
+  %(n)s_ftx u_ftx_%(e)s%(k)d (%(tck)s, .rstb(rstb), .tnext(tn_%(e)s%(k)d), .tdata(td_%(e)s%(k)d),
+      .pay(tpay_%(e)s[%(phi)d:%(plo)d]), .hdr(thdr_%(e)s[%(hhi)d:%(hlo)d]), .start(58'h%(start)x), .soon(soon_%(e)s[%(k)d]));
   %(n)s_ser u_ser_%(e)s%(k)d (%(sck)s .tdata(td_%(e)s%(k)d), .tnext(tn_%(e)s%(k)d), .d(d_%(e)s%(k)d));
   %(n)s_net_line #(.SEED(%(nseed)d), .LATE(%(late)d)) u_line_%(e)s%(k)d (.ck(clk_%(e)s), .d(d_%(e)s%(k)d),
       .dead(dead_%(e)s[%(k)d]), .err(err), .code(sw_%(e)s), .mark(mark), .take(take_%(o)s%(k)d), .c(c_%(o)s%(k)d), .low(low_%(o)s%(k)d), .smp(smp_%(o)s%(k)d));
   %(n)s_fix u_fix_%(o)s%(k)d (.smp(smp_%(o)s%(k)d), .c(c_%(o)s%(k)d), .low(low_%(o)s%(k)d), .take(take_%(o)s%(k)d),
       .fdata(fd_%(o)s%(k)d), .fvalid(fv_%(o)s%(k)d), .fixed(fx_%(o)s%(k)d), .flock(fl_%(o)s%(k)d));
-  %(n)s_frx u_frx_%(o)s%(k)d (.bclk(smp_%(o)s%(k)d), .fdata(fd_%(o)s%(k)d), .fvalid(fv_%(o)s%(k)d),
+  %(n)s_frx u_frx_%(o)s%(k)d (.bclk(smp_%(o)s%(k)d), .rstb(rstb), .fdata(fd_%(o)s%(k)d), .fvalid(fv_%(o)s%(k)d),
       .fixed(fx_%(o)s%(k)d), .flock(fl_%(o)s%(k)d), .pay(rpay_%(o)s[%(phi)d:%(plo)d]), .hdr(rhdr_%(o)s[%(hhi)d:%(hlo)d]),
       .good(rgood_%(o)s[%(k)d]), .sync(rsync_%(o)s[%(k)d]), .done(rdone_%(o)s[%(k)d]), .nfix(rfix_%(o)s[%(xhi)d:%(xlo)d]));
   always @(rdone_%(o)s[%(k)d]) if (up_%(o)s && counting) begin
@@ -780,12 +918,13 @@ def _testbench(design, lay, v, model=False):
     ends, tally = [], []
     for end, far, sd in (("a", "b", 0x5EED5EE), ("b", "a", 0x0BADCAFE & 0x7FFFFFFF)):
         slow = "" if end == "a" else " + `PGRIN_SLOW_B"
-        e = dict(v, e=end, o=far, sd=sd, ui=ui, slow=slow,
+        e = dict(v, e=end, o=far, sd=sd, ui=ui, slow=slow, wui=s.word * ui,
+                 wslow="" if end == "a" else " + %d * `PGRIN_SLOW_B" % s.word,
                  pwset=(" #(.PWIN(`PGRIN_PWIN), .PHI(`PGRIN_PHI), .PLO(`PGRIN_PLO), .RHI(`PGRIN_RHI), "
                         ".RLO(`PGRIN_RLO))") if s.power else "",
                  # each change of an end's swing, with the counts so far: what came of a code is the
                  # difference between two of these lines
-                 pwsay=('  always @(sw_%s) if ($time > 0) $display("PGRIN net swing end=%s code=%%0d rows=%%0d '
+                 pwsay=('  always @(sw_%s) if ($time > `PGRIN_T0) $display("PGRIN net swing end=%s code=%%0d rows=%%0d '
                         'sent=%%0d again=%%0d lost=%%0d frames=%%0d bad=%%0d blocks=%%0d repairs=%%0d",\n'
                         '      sw_%s, nrow_%s, nsent_%s, nagain_%s, nlost_%s, %s);\n'
                         % (end, end, end, end, end, end, far,
@@ -795,14 +934,15 @@ def _testbench(design, lay, v, model=False):
                  off="0" if end == "a" else "%d + `PGRIN_LATE_B * %d" % ((5 * ui) // 16, ui))
         ends.append("""  // end %(e)s: its clocks, its data and the check of what end %(o)s delivers of it
   initial begin
-    #(%(off)s + 1) ;
+    #(%(off)s + `PGRIN_T0) ;
     forever begin clk_%(e)s = ~clk_%(e)s; #(%(half)s) ; end
   end
   initial begin
-    #(%(off)s + 1) ;
-    forever begin bck_%(e)s = 1'b1; #(%(ui)d / 2) bck_%(e)s = 1'b0; #(%(ui)d - %(ui)d / 2%(slow)s) ; end
+    #(%(off)s + `PGRIN_T0) ;
+    forever begin bck_%(e)s = 1'b1; #(%(wui)d / 2) bck_%(e)s = 1'b0; #(%(wui)d - %(wui)d / 2%(wslow)s) ; end
   end
-  %(n)s_conn%(pwset)s u_conn_%(e)s (.soon(soon_%(e)s[0]), .clk(bck_%(e)s), .sdata(sd_%(e)s), .stake(sk_%(e)s), .ddata(dd_%(e)s),
+  %(n)s_conn%(pwset)s u_conn_%(e)s (.soon(soon_%(e)s[0]), .clk(bck_%(e)s), .rstb(rstb), .sdata(sd_%(e)s), .stake(sk_%(e)s),
+      .ddata(dd_%(e)s),
       .dvalid(dv_%(e)s), .tpay(tpay_%(e)s), .thdr(thdr_%(e)s), .rpay(rpay_%(e)s), .rhdr(rhdr_%(e)s),
       .rgood(rgood_%(e)s), .rsync(rsync_%(e)s), .rdone(rdone_%(e)s), .rfix(rfix_%(e)s), .up(up_%(e)s),
       .map(map_%(e)s), .again(ag_%(e)s), .lost(lo_%(e)s), .swing(sw_%(e)s), .ask(ask_%(e)s));
@@ -815,7 +955,7 @@ def _testbench(design, lay, v, model=False):
     end
   endtask
   initial src_%(e)s;
-  always @(sk_%(e)s) if ($time > 0) src_%(e)s;
+  always @(sk_%(e)s) if ($time > `PGRIN_T0) src_%(e)s;
   always @(posedge soon_%(e)s[0]) if (up_%(e)s && counting) nsent_%(e)s = nsent_%(e)s + 1;
   always @(ag_%(e)s) if (counting) nagain_%(e)s = nagain_%(e)s + 1;
   always @(lo_%(e)s) if (counting) nlost_%(e)s = nlost_%(e)s + 1;
@@ -903,6 +1043,11 @@ def _testbench(design, lay, v, model=False):
 //   PGRIN_KILL_AT   after so many rows delivered
 //   PGRIN_LATE_B    bits end b starts after end a: where its frames fall against end a's
 //   PGRIN_SLOW_B    fs end b's bit is longer than end a's
+//   PGRIN_T0        fs before the ends' clocks start, the reset over by then (the netlists'
+//                   flip-flops take 10 ps to show it)
+//   PGRIN_VCD       defined: once end a has delivered so many rows, what one of each of the
+//                   frames' blocks does is written to frames.vcd (lane 0's two and end a's
+//                   connection), for a power estimate of their netlists
 %(pwhelp)s%(mhelp)s%(mdefs)s%(pwdefs)s`ifndef PGRIN_ROWS
  `define PGRIN_ROWS 200
 `endif
@@ -933,13 +1078,21 @@ def _testbench(design, lay, v, model=False):
 `ifndef PGRIN_SLOW_B
  `define PGRIN_SLOW_B 0
 `endif
+`ifndef PGRIN_T0
+ `define PGRIN_T0 20000
+`endif
 
 module %(n)s_%(tbname)s;
 %(decl)s
   wire [31:0] err = `PGRIN_ERR;
   wire [8:0] mark = `PGRIN_MARK;
-  reg counting = 1'b0;
+  reg counting = 1'b0, rstb = 1'b1;
   integer bad = 0;
+  // the reset: over a femtosecond before the first clock
+  initial begin
+    rstb = 1'b0;
+    #(`PGRIN_T0 - 1) rstb = 1'b1;
+  end
 
 %(inst)s
 
@@ -952,6 +1105,14 @@ module %(n)s_%(tbname)s;
   always @(nrow_a) begin
     if (nrow_a == `PGRIN_KILL_AT && `PGRIN_KILL >= 0) dead_a[`PGRIN_KILL] = 1'b1;
   end
+`ifdef PGRIN_VCD
+  reg dumping = 1'b0;
+  always @(nrow_a) if (nrow_a >= `PGRIN_VCD && !dumping) begin
+    dumping = 1'b1;
+    $dumpfile("frames.vcd");
+    $dumpvars(0, u_ftx_a0, u_frx_b0, u_conn_a);
+  end
+`endif
   always @(nrow_a or nrow_b) begin
     if (nrow_a >= `PGRIN_SKIP && nrow_b >= `PGRIN_SKIP) counting = 1'b1;
     if (nrow_a >= `PGRIN_ROWS && nrow_b >= `PGRIN_ROWS) finish;

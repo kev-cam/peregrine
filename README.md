@@ -681,7 +681,7 @@ not come down, two and it goes up two):
 | what it goes by | the code | blocks repaired | rows lost |
 |---|---|---|---|
 | lines that are right | down a step a window to 0, and stays | none | none |
-| the rows alone (the repairs' counts set out of reach) | down a step a window to 5, then round 5, 7, 6 | 2.8% of them; 6.0% at code 5 | 34 and 27 of 5132 sent, most of them at code 5, where about one row in fifty is lost; 97% of the rows sent were new |
+| the rows alone (the repairs' counts set out of reach) | down a step a window to 5, then round 5, 7, 6, and at times to 4 | 3.4% of them; 6.2% at code 5, 12% at code 4 | 48 and 29 of 5200 sent, nearly all of them at codes 5 and 4; 96% and 98% of the rows sent were new |
 | the repairs | down to 8 in seven windows; one direction stays there, the other goes between 8 and 7 | 0.8% of them; 0.7% to 0.9% at code 8, 1.7% at code 7 | none and 1 of 5000 sent |
 
 No bit was delivered wrong in any of them. And with the counts as they
@@ -785,13 +785,97 @@ one margin: it is not the engine's own figure for these lanes.
 
 What this is and is not. The plans are the engine's figures for a lane
 alone, and arithmetic on them. What the frames' logic takes in area and
-power is not counted, and it has not been through synthesis. The two
+power is not counted in them; for one connection it has been measured
+("The frames' logic as hardware"), and there it is more than the lanes'
+own. The two
 directions carry the same amount: there is no way yet to say that an end
 has nothing to send. The connection turns the drivers' swing down and
 nothing else: the receiver's currents and the integrators' size are set
 once, by the plan, and the driver's transistor twin has no code for its
 swing. A low swing leaves the timing and gain loops less to go by, and
 what the line's noise does to them is not in the plans' figures.
+
+### The frames' logic as hardware
+
+The three blocks that make a lane's frames, find them, and keep an end's
+rows (`<name>_ftx`, `<name>_frx`, `<name>_conn`) are written as hardware:
+every register with its width and a reset (`rstb`), a frame made a word at
+a time and checked a block at a time, the check a tree of XORs for each of
+its bits, the rows kept for sending again as so many registers. `pgrin
+frames DIR` puts them on the IHP SG13G2 standard cells and says what they
+take:
+
+- yosys synthesises each, with the registers that are written only now
+  and then behind the library's clock gate;
+- OpenROAD places it at 40% of the rows, buffers its long and heavy nets,
+  repairs the paths that are too slow and times it with wires estimated
+  from the placement, at 1.2 V and 25 C and at 1.08 V and 125 C. There is
+  no clock tree and no routing: the clocks are ideal;
+- the placed netlists are run in the IP's own frames' testbench in place of
+  the blocks as written (Icarus Verilog, the PDK's models of the cells),
+  and must say the same, line for line;
+- OpenROAD gives the power of the placed blocks with the switching of that
+  run.
+
+For the connection of the runs above (two lanes at 4 Gb/s, words of 8
+bits, frames of four blocks of 64 with a check of 32 bits, six rows kept,
+the swing turned down):
+
+| block | cells | flip-flops | cells' area, placed | its clock | longest path at 1.2 V, 25 C | at 1.08 V, 125 C | power |
+|---|---|---|---|---|---|---|---|
+| `_ftx`, one a lane | 1238 | 329 | 30 188 um2 | a word's, 2 ns | 2.44 ns | 3.85 ns | 6.45 mW |
+| `_frx`, one a lane | 2911 | 527 | 55 927 um2 | a block's, 16.25 ns | 3.70 ns | 5.85 ns | 3.86 mW |
+| `_conn`, one an end | 6830 | 3452 | 211 679 um2 | sending: a frame's, 65 ns; receiving: a word's, 2 ns | 6.13 ns; 3.26 ns | 9.58 ns; 5.14 ns | 4.03 mW |
+
+An end of two lanes is 0.384 mm2 of cells and 24.6 mW: 0.19 mm2 and
+12.3 mW a lane, 3.1 pJ for each bit on its lines. The placed netlists
+said what the blocks as written say over 100 rows each way with wrong bits
+on the lines, and the blocks as written carry the connection through the
+model's lanes on vamos (40 rows with noise on the lines, nothing delivered
+wrong).
+
+Against 0.28 the three blocks have a reset more among their ports, a
+lane's start of scrambling is a port (`start`) and no longer a parameter,
+and the connection's receiving clock is the word's and no longer the
+bit's (`TMO` counts its periods). The first frame goes a frame's time
+after the reset. A finder that has not got the frames tries a frame's
+length and, if that does not check, passes a block over and tries again,
+where it tried every block as a frame's last: frames of B blocks are
+found within B (B + 1) blocks.
+
+What that says:
+
+- **It is more than the lane.** What exists of a lane as layouts takes
+  9.7 mW at this rate, 2.4 pJ a bit ("The comparators and the selection"),
+  and the line itself 20 fJ a bit. The frames' logic takes 12.3 mW a lane.
+  Turning the swing down to 0.6 saves 13 fJ a bit on the line: a two
+  hundredth of what the logic that does it takes. On this process, at
+  this rate, the power to be had is in the lanes' circuits and in this
+  logic, not on the line.
+- **It is mostly registers.** Of the connection's 3452 flip-flops 2484
+  are the six rows kept, and the rest nearly all a row going out and a row
+  coming in; a flip-flop of this library is 49 um2 and takes 60 fJ for each
+  clock it is given. The area goes with the length of a frame times the
+  rows kept: frames of sixteen blocks would be four times this. Without
+  the clock gates, and with a frame's payload shifted along instead of
+  held, the same three blocks took 18.0, 3.9 and 18.4 mW.
+- **Words of 8 bits are too fast for it here.** A frame's maker needs
+  2.44 ns for a word where 8 bits at 4 Gb/s leave 2, and 3.85 ns at the
+  slow corner; the connection's receiving half needs 3.26 and 5.14 ns. A
+  word of 16 bits leaves 4 ns and one of 32 leaves 8 (neither was run: the
+  check's step is then over more bits), and the receiving half wants no
+  more than a few clocks to a frame, so a quarter of the word clock would
+  do for it. The finder of frames and the sending half have time to
+  spare.
+
+What it is not. One connection was measured, at one word. The clocks are
+ideal, nothing is routed, and there is no scan. The finder of frames is
+given the lane's sample clock, of which one edge a block does anything:
+it is timed and weighed as that clock gated to the blocks, and the gate is
+not in it (the library has none for the falling edge it takes). The
+connection's two halves read each other's registers as they are: an
+implementation whose two clocks are not one has to bring those across.
+And the rows kept are flip-flops: a memory would be smaller.
 
 ## Transistor twins
 
@@ -3826,8 +3910,13 @@ which `pgrin twin` puts in the `twins` directory).
   been run against the testbench's coarse noise, counted over 64 rows and
   not the thousands it is generated with. The count of repairs it goes by
   is from a rule and not from the engine's figures for the lanes, and
-  nothing turns a receiver's currents down. The frames' logic has not been
-  through synthesis, and an end has no way to say it has nothing to send.
+  nothing turns a receiver's currents down. The frames' logic has been
+  through synthesis and placement for one connection, where it takes more
+  than the lane ("The frames' logic as hardware"): the plans do not count
+  it, it has no clock tree and is not routed, and its two halves' clocks
+  are not brought to one. An end has no way to say it has nothing to send,
+  and a frame is two blocks or more: a connection of single blocks does
+  not come up, and is refused.
 - Expected waveforms set at run time from a down-sampled capture: here they
   are fixed when the IP is generated.
 - Channel detail: the line is a lumped ladder with constant R, L and C. There

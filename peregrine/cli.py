@@ -467,6 +467,14 @@ def cmd_twin(args):
     return 0
 
 
+def cmd_frames(args):
+    from . import synth
+    work = args.work or os.path.join(args.dir, "syn")
+    got = synth.report(args.dir, work, rows=args.rows, pdk_root=args.pdk_root)
+    print("  wrote %s" % work)
+    return 0 if got["same"] else 1
+
+
 def cmd_lvs(args):
     from .twin import lvs
     found = lvs(args.dir, pdk_root=args.pdk_root, log=print)
@@ -629,6 +637,16 @@ def main(argv=None):
                         "nothing; `pgrin twin DIR BLOCK` then makes the runs, here or where the directory is "
                         "copied to ($PGRIN_JOBS of them at once)")
     p.set_defaults(func=cmd_twin)
+
+    p = sub.add_parser("frames", help="synthesise the frames' logic of a generated IP on the IHP SG13G2 cells "
+                                      "(yosys), place and buffer it (OpenROAD), run the netlists in the frames' "
+                                      "testbench (Icarus Verilog) and say what it takes: cells, the paths against "
+                                      "their clocks at two corners, power")
+    p.add_argument("dir", help="directory written by `pgrin gen` with --frame")
+    p.add_argument("--work", metavar="DIR", help="where the netlists and logs go (default: DIR/syn)")
+    p.add_argument("--rows", type=int, default=100, help="rows the netlists are run for (default 100)")
+    p.add_argument("--pdk-root", help="where ihp-sg13g2 is (default: $PDK_ROOT)")
+    p.set_defaults(func=cmd_frames)
 
     p = sub.add_parser("lvs", help="run the PDK's own layout-versus-schematic check on the layouts an IP's "
                                    "twins have")

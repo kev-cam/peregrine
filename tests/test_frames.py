@@ -144,6 +144,30 @@ class TestWhatTheFramesMakeOfALane(unittest.TestCase):
         self.assertAlmostEqual(chance / (lam ** 3 / 6.0 * 2.0 ** -31), 1.0, delta=1e-3)
         self.assertEqual(frames.unseen(0.0, short)[0], 0.0)
 
+    def test_where_a_right_frame_leaves_the_check(self):
+        import random
+        rnd = random.Random(7)
+        for crc in frames.CRCS:
+            poly, top, mask = frames.POLYS[crc], 1 << (crc - 1), (1 << crc) - 1
+            for n in (1, 40, 224):
+                bits = [rnd.randint(0, 1) for _ in range(n)]
+                reg = mask
+                for b in bits + frames.crc_bits(bits, crc):
+                    fb = bool(reg & top) ^ bool(b)
+                    reg = (reg << 1) & mask
+                    if fb:
+                        reg ^= poly
+                self.assertEqual(reg, frames.residue(crc), (crc, n))
+        self.assertEqual(frames.residue(16), 0x1D0F)            # the CCITT check's own, as everyone has it
+
+    def test_where_a_lane_s_scrambling_starts(self):
+        a = [frames.start(k) for k in range(64)]
+        self.assertEqual(len(set(a)), 64)
+        self.assertTrue(all(0 < x < 2 ** 58 for x in a))
+        # the first of the 58 bits is the first the lane's own 23 give
+        s = frames.seed(3)
+        self.assertEqual(frames.start(3) & 1, ((s >> 22) ^ (s >> 17)) & 1)
+
     def test_what_a_lane_may_do(self):
         for lanes, again in ((1, 0.01), (7, 0.01), (7, 0.001)):
             ber = frames.lane_target(1e-15, self.lay, lanes, again)
@@ -175,6 +199,8 @@ class TestTheSpecification(unittest.TestCase):
             LinkSpec(**{**BASE, "spares": 3}).resolved()
         with self.assertRaisesRegex(ValueError, "16, 24, 32 or 64"):
             LinkSpec(**{**BASE, "crc": 20}).resolved()
+        with self.assertRaisesRegex(ValueError, "two repair blocks or more"):
+            LinkSpec(**{**BASE, "frame": 1, "crc": 16, "window": 6}).resolved()
         with self.assertRaisesRegex(ValueError, "under a half"):
             LinkSpec(**{**BASE, "again": 0.6}).resolved()
         with self.assertRaisesRegex(ValueError, "0 \\(it does not\\) to 31"):
@@ -258,10 +284,40 @@ class TestGenerated(unittest.TestCase):
         self.assertIn("input [415:0] sdata;", conn)             # two lanes' payloads
         self.assertIn("output [623:0] tpay;", conn)             # three lanes'
         self.assertIn("32'h1edc6f41", self.out["f_ftx.v"])
-        self.assertIn("32'h1edc6f41", self.out["f_frx.v"])
+        # the receiver's check runs over the whole frame and is right where it ends at one value
+        self.assertIn("ok = (c == 32'h1c2d19ed);", self.out["f_frx.v"])
         # none of it without frames
         plain = emit_blocks(engine.design_link(LinkSpec(**{**BASE, "frame": 0, "spares": 0})))
         self.assertFalse([f for f in plain if re.search(r"_(ftx|frx|conn|net_tb)\.v$", f)])
+
+    def test_the_blocks_are_written_as_hardware(self):
+        # every register with its width and a reset, nothing set at the start but by that
+        for b in ("f_ftx.v", "f_frx.v", "f_conn.v"):
+            text = self.out[b]
+            self.assertNotIn("initial", text.split("module ")[1], b)
+            self.assertIn("negedge rstb)", text, b)
+            # an integer is a loop's count and nothing else
+            for names in re.findall(r"^\s*integer ([^;]+);", text, re.M):
+                self.assertTrue(set(n.strip() for n in names.split(",")) <= {"i", "k", "ri", "rk"}, (b, names))
+            self.assertNotRegex(text, r"reg [^;]*= ")
+        # a frame is made a word at a time from the payload held, and its check is a tree of XORs
+        ftx = self.out["f_ftx.v"]
+        self.assertIn("module f_ftx (clk, rstb, tnext, tdata, pay, hdr, start, soon);", ftx)
+        self.assertIn("input [57:0] start;", ftx)
+        self.assertIn("        27: dw = src[223:216];", ftx)
+        self.assertRegex(ftx, r"ca\[31\] = \^\(\{ba, c\} & 40'h[0-9a-f]+\);")
+        self.assertRegex(self.out["f_frx.v"], r"c\[0\] = \^\(\{fdata, c0\} & 96'h[0-9a-f]+\);")
+        # the rows kept are six registers, and a lane's payload its own place in the row or the one before
+        conn = self.out["f_conn.v"]
+        self.assertIn("reg [415:0] keep0, keep1, keep2, keep3, keep4, keep5;", conn)
+        self.assertIn("        if (slot == 1) tpay_r[623:416] = row[415:208];", conn)
+        self.assertNotIn("if (slot == 0) tpay_r[623:416]", conn)
+        # the receiving half's clock is the word's: a frame and a half of it before a row is looked at
+        self.assertIn("parameter integer TMO = 49;", conn)
+        tb = self.out["f_net_tb.v"]
+        self.assertIn(".start(58'h%x)" % frames.start(0), tb)
+        self.assertIn("#(`PGRIN_T0 - 1) rstb = 1'b1;", tb)
+        self.assertIn("forever begin bck_a = 1'b1; #(2000000 / 2) bck_a = 1'b0;", tb)
 
     def test_what_the_report_says(self):
         r = self.design.report
@@ -289,11 +345,11 @@ class TestGenerated(unittest.TestCase):
         conn = out["f_conn.v"]
         for text in ("parameter integer PWIN = 4096;", "parameter integer PHI = 41;", "parameter integer PLO = 10;",
                      "parameter integer RHI = 31;", "parameter integer RLO = 7;",
-                     "output [3:0] swing, ask;", "reg [3:0] swing_r = 15, ask_r = 15;",
+                     "output [3:0] swing, ask;", "swing_r <= 15; ask_r = 15;",
                      "input [8:0] rfix;", "0.094% of their blocks, 32768 in PWIN rows"):
             self.assertIn(text, conn)
         # each lane's frames say how many of their blocks were repaired: up to four, three bits
-        self.assertIn("module f_frx (bclk, fdata, fvalid, fixed, flock, pay, hdr, good, sync, done, nfix);",
+        self.assertIn("module f_frx (bclk, rstb, fdata, fvalid, fixed, flock, pay, hdr, good, sync, done, nfix);",
                       out["f_frx.v"])
         self.assertIn("output [2:0] nfix;", out["f_frx.v"])
         for tb in ("f_net_tb.v", "f_conn_tb.vams"):
@@ -309,7 +365,7 @@ class TestGenerated(unittest.TestCase):
         self.assertIn("module f_drv (d, pad);", self.out["f_drv.vams"])
         self.assertNotIn("PWIN", self.out["f_conn.v"])
         self.assertNotIn("RHI", self.out["f_net_tb.v"])
-        self.assertIn("reg [2:0] swing_r = 0, ask_r = 0;", self.out["f_conn.v"])
+        self.assertIn("swing_r <= 0; ask_r = 0;", self.out["f_conn.v"])
         self.assertIn("is not looked at", self.out["f_conn.v"])
 
     def test_how_they_are_run(self):

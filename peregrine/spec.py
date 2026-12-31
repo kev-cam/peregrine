@@ -372,6 +372,10 @@ class LinkSpec:
             frames.layout(self.repair, self.frame, self.crc, self.window, self.power)
             if self.frame > 4096 or self.window > 16:
                 raise ValueError("a frame is at most 4096 blocks, and at most 16 rows are sent again")
+            if self.frame < 2:
+                # the next row is made while a frame's last block goes, and there has to be a block
+                # before it: a connection of single blocks does not come up
+                raise ValueError("a frame is two repair blocks or more: one block to a frame is not built")
         if not 0.0 < self.again < 0.5:
             raise ValueError("again is the share of rows that may be sent twice: more than 0, under a half")
         if not 0 <= self.power <= 31:
