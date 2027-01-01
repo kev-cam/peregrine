@@ -786,9 +786,9 @@ one margin: it is not the engine's own figure for these lanes.
 What this is and is not. The plans are the engine's figures for a lane
 alone, and arithmetic on them. What the frames' logic takes in area and
 power is not counted in them; for one connection it has been measured
-("The frames' logic as hardware"), and there it is from a seventh less
-than the lanes themselves take, with words of 32 bits, to nearly a
-quarter more with words of 8. The two
+("The frames' logic as hardware"), and there it is from a half of what
+the lanes themselves take, with words of 32 bits, to three quarters with
+words of 8. The two
 directions carry the same amount: there is no way yet to say that an end
 has nothing to send. The connection turns the drivers' swing down and
 nothing else: the receiver's currents and the integrators' size are set
@@ -807,13 +807,17 @@ frames DIR` puts them on the IHP SG13G2 standard cells and says what they
 take:
 
 - yosys synthesises each, with the registers that are written only now
-  and then behind the library's clock gate;
-- OpenROAD places it at 40% of the rows, buffers its long and heavy nets,
-  repairs the paths that are too slow, builds the clocks' trees (from each
-  clock's port, and from each clock gate to the registers behind it) and
-  times it with the clocks as the trees bring them and wires estimated
-  from the placement, at 1.2 V and 25 C and at 1.08 V and 125 C. Nothing
-  is routed;
+  and then behind the library's clock gate, and those of a clock's
+  falling edge on that clock inverted once (the library's flip-flops and
+  its gate take the rising edge);
+- OpenROAD places it at 40% of the rows, buffers its long and heavy nets
+  and repairs the paths that are too slow. The clocks' trees are built
+  in it by `pgrin frames` itself: a clock net with more than eight loads
+  gets a buffer for every eight that lie together, and those a buffer for
+  every eight, until what drives the net has eight or fewer. It is timed
+  with the clocks as the trees bring them and wires estimated from the
+  placement, at 1.2 V and 25 C and at 1.08 V and 125 C. Nothing is
+  routed;
 - the placed netlists are run in the IP's own frames' testbench in place of
   the blocks as written (Icarus Verilog, the PDK's models of the cells),
   and must say the same, line for line;
@@ -830,33 +834,33 @@ when one is asked for again, and the connection has to be given `--window
 | | words of 8 bits | 16 | 32 |
 |---|---|---|---|
 | `_ftx`, one a lane: cells, flip-flops | 927, 321 | 1111, 320 | 1366, 319 |
-| `_frx`, one a lane | 2911, 527 | 2911, 527 | 2911, 527 |
+| `_frx`, one a lane | 1648, 527 | 1648, 527 | 1648, 527 |
 | `_conn`, one an end | 6917, 3445 | 6991, 3444 | 7458, 3857 |
-| cells in the clocks' trees: `_ftx`, `_frx`, `_conn` | 97, 191, 928 | 99, 191, 931 | 100, 191, 1088 |
-| cells' area placed: `_ftx`, `_frx`, `_conn` | 25 311, 58 736, 233 816 um2 | 30 680, 58 736, 234 602 | 34 835, 58 736, 261 909 |
-| an end of two lanes | 0.402 mm2 | 0.413 mm2 | 0.449 mm2 |
+| cells in the clocks' trees: `_ftx`, `_frx`, `_conn` | 46, 75, 489 | 45, 75, 489 | 46, 75, 548 |
+| cells' area placed: `_ftx`, `_frx`, `_conn` | 23 999, 42 419, 215 758 um2 | 26 664, 42 419, 216 157 | 30 828, 42 419, 239 804 |
+| an end of two lanes | 0.349 mm2 | 0.354 mm2 | 0.386 mm2 |
 
 The time each clock has, and the least it could be given as placed, at
 1.2 V and 25 C and at 1.08 V and 125 C:
 
 | | words of 8 bits | 16 | 32 |
 |---|---|---|---|
-| `_ftx`, a word's time | 2 ns: 1.96, 2.07 | 4 ns: 1.83, 2.86 | 8 ns: 1.94, 3.05 |
-| `_frx`, a block's | 16.25 ns: 3.71, 5.89 | the same | the same |
-| `_conn` sending, a frame's | 65 ns: 6.19, 9.68 | 65 ns: 6.37, 9.95 | 65 ns: 6.61, 10.32 |
-| `_conn` receiving, a word's | 2 ns: 1.89, 2.59 | 4 ns: 1.86, 2.92 | 8 ns: 1.87, 2.95 |
+| `_ftx`, a word's time | 2 ns: 1.98, 2.10 | 4 ns: 1.85, 2.91 | 8 ns: 1.97, 3.08 |
+| `_frx`, a block's | 16.25 ns: 3.29, 5.15 | the same | the same |
+| `_conn` sending, a frame's | 65 ns: 6.42, 10.03 | 65 ns: 6.60, 10.30 | 65 ns: 6.85, 10.69 |
+| `_conn` receiving, a word's | 2 ns: 1.92, 2.56 | 4 ns: 1.90, 3.03 | 8 ns: 1.90, 3.01 |
 
 The power at 1.2 V and 25 C, with its three parts (the flip-flops, the
 gates between them, the clocks' cells):
 
 | | words of 8 bits | 16 | 32 |
 |---|---|---|---|
-| `_ftx`, one a lane | 5.98 mW (2.94, 1.08, 1.96) | 5.29 mW (1.81, 0.91, 2.57) | 3.39 mW (1.22, 0.73, 1.44) |
-| `_frx`, one a lane | 3.51 mW (1.30, 1.15, 1.06) | 3.50 mW | 3.51 mW |
-| `_conn`, one an end | 4.74 mW (1.52, 0.21, 3.01) | 3.37 mW (1.30, 0.21, 1.86) | 2.74 mW (1.21, 0.20, 1.32) |
-| an end of two lanes | 23.7 mW | 21.0 mW | 16.5 mW |
-| a lane | 11.9 mW | 10.5 mW | 8.3 mW |
-| each bit on the lines | 3.0 pJ | 2.6 pJ | 2.1 pJ |
+| `_ftx`, one a lane | 4.67 mW (2.92, 1.08, 0.67) | 3.15 mW (1.80, 0.91, 0.44) | 2.27 mW (1.21, 0.72, 0.33) |
+| `_frx`, one a lane | 1.62 mW (0.95, 0.48, 0.19) | the same | the same |
+| `_conn`, one an end | 2.14 mW (1.51, 0.21, 0.42) | 1.80 mW (1.29, 0.20, 0.31) | 1.66 mW (1.21, 0.20, 0.25) |
+| an end of two lanes | 14.7 mW | 11.3 mW | 9.4 mW |
+| a lane | 7.4 mW | 5.7 mW | 4.7 mW |
+| each bit on the lines | 1.8 pJ | 1.4 pJ | 1.2 pJ |
 
 At each word the placed netlists said what the blocks as written say over
 100 rows each way with wrong bits on the lines. The connection's block is
@@ -876,14 +880,15 @@ the frames' testbench, line for line.
 What that says:
 
 - **Words of 16 bits meet their clock at both corners, and words of 8 at
-  one.** A frame's maker needs 1.8 to 2.0 ns at 1.2 V and 25 C and 2.1 to
-  3.1 at 1.08 V and 125 C, and the connection's receiving half 1.9 and
-  2.6 to 3.0, whatever the word. Against the 4 ns of 16-bit words and the
-  8 of 32 that is met at both corners with a nanosecond or more to spare.
-  Against the 2 ns of 8-bit words it is met at 1.2 V and 25 C and missed
-  at 1.08 V and 125 C, by 0.07 ns in a frame's maker and 0.59 in the
-  receiving half. And the power goes with the word's clock, though less
-  than it did: an end takes 23.7, 21.0 and 16.5 mW.
+  one.** A frame's maker needs 1.85 to 1.98 ns at 1.2 V and 25 C and
+  2.10 to 3.08 at 1.08 V and 125 C, and the connection's receiving half
+  1.90 to 1.92 and 2.56 to 3.03, whatever the word. Against the 4 ns of
+  16-bit words and the 8 of 32 that is met at both corners with 0.97 ns
+  or more to spare.
+  Against the 2 ns of 8-bit words it is met at 1.2 V and 25 C, in a
+  frame's maker with 0.02 ns over, and missed at 1.08 V and 125 C, by
+  0.10 ns in a frame's maker and 0.56 in the receiving half. And the
+  power goes with the word's clock: an end takes 14.7, 11.3 and 9.4 mW.
 - **A frame's maker has the scrambling and the check in a word's clock,
   and little else.** It had all of it in one: which word it is, that
   word's bits picked from the payload held (or from the payload as it
@@ -897,8 +902,9 @@ What that says:
   loaded once a frame where it was clocked with every word (208 of the
   block's 321 flip-flops with words of 8 bits, behind a clock gate of
   their own): the block is a fifth smaller with words of 8 bits and a
-  twelfth with words of 16, and takes 5.98, 5.29 and 3.39 mW where it
-  took 11.00, 6.03 and 3.69.
+  twelfth with words of 16, and with the clocks' trees as they were then
+  built it took 5.98, 5.29 and 3.39 mW where it had taken 11.00, 6.03 and
+  3.69.
 - **The receiving half's work is over three clocks.** It was in one: a
   row's arrival seen, its headers read and the counts for the swing kept,
   some thirty cells in a row, 3.2 to 4.1 ns at 1.2 V and 25 C and 5.0 to
@@ -912,21 +918,23 @@ What that says:
   would be all at once. The two counts are no wider than what they are
   held against (6 bits each here, where they were 13 and 16: neither goes
   on once it is past what is too many), and more of the block is behind
-  clock gates, 17 where there were 13: it takes 4.74, 3.37 and 2.74 mW
-  where it took 5.50, 3.76 and 2.88. What is longest now is the row's own
+  clock gates, 17 where there were 13: with the trees as they were then
+  built it took 4.74, 3.37 and 2.74 mW where it had taken 5.50, 3.76 and
+  2.88. What is longest now is the row's own
   clock: its arrival seen, the number waited for held against each lane's
   header, and the clock let through to the registers that take it, a
   dozen cells.
-- **It is about what the lane takes.** What exists of a lane as layouts
-  takes 9.7 mW at this rate, 2.4 pJ a bit ("The comparators and the
-  selection"), and the line itself 20 fJ a bit. The frames' logic takes
-  11.9, 10.5 and 8.3 mW a lane. Turning the swing down to 0.6 saves 13 fJ a bit on the line: a
-  hundred and sixtieth of what the logic that does it takes at the
-  best. On this process, at this rate, the power to be had is in the
-  lanes' circuits and in this logic, not on the line.
-- **It is registers and their clocks.** With words of 8 bits the
-  flip-flops take 10 mW of an end's 23.7 and the clocks' cells 9; with
-  words of 32, a little over 6 each of 16.5. Of the connection's 3445
+- **It is a half to three quarters of what the lane takes.** What exists
+  of a lane as layouts takes 9.7 mW at this rate, 2.4 pJ a bit ("The
+  comparators and the selection"), and the line itself 20 fJ a bit. The
+  frames' logic takes 7.4, 5.7 and 4.7 mW a lane. Turning the swing down
+  to 0.6 saves 13 fJ a bit on the line: a ninetieth of what the logic
+  that does it takes at the best. On this process, at this rate, the
+  power to be had is in the lanes' circuits and in this logic, not on the
+  line.
+- **It is the registers.** With words of 8 bits the flip-flops take
+  9.3 mW of an end's 14.7, the gates between them 3.3 and the clocks'
+  cells 2.1; with words of 32, 5.5, 2.6 and 1.3 of 9.4. Of the connection's 3445
   flip-flops 2484 are the six rows kept, and the rest nearly all a row
   going out and a row coming in; a flip-flop of this library is 49 um2 and
   takes 21 to 32 fJ for each clock it is given and does nothing with. The
@@ -934,24 +942,46 @@ What that says:
   sixteen blocks would be four times this, and the seventh row that words
   of 32 bits ask for is 412 flip-flops and a ninth more area in the
   connection.
-- **The finder of frames is the same at every word,** 3.5 mW a lane: it
-  takes the lane's bits a block at a time whatever the word is, and with
-  words of 32 bits it is as much as the frame's maker. It and the
-  connection's sending half have time to spare at both corners.
-- **The clocks' trees are now a third and more of a frame's maker, and
-  they are the tree builder's.** The word's clock reaches 112, 127 and
-  158 of its flip-flops. For those the builder makes a tree of 17 of the
-  library's largest buffers with words of 8 bits and of 49 with words of
-  16 and 32: 1.7, 2.3 and 1.2 mW, which with words of 16 bits is more
-  than all the block's flip-flops take. It is why words of 16 bits take
-  nearly what words of 8 do here, and it is the flow's to put right, not
-  the block's.
+- **The finder of frames is the same at every word,** 1.6 mW a lane: it
+  takes the lane's bits a block at a time whatever the word is. It and
+  the connection's sending half have time to spare at both corners. It
+  is written on its clock's falling edge, for which the library has no
+  flip-flop and no gate. The synthesis gave each of its 527 flip-flops an
+  inverter of its own on the clock and put none of them behind a gate,
+  and the block took 3.5 mW. Now the clock is inverted once, and the last
+  good frame (224 flip-flops), the frame's blocks (192) and what every
+  block changes (90) are each behind a gate: 1648 cells where there were
+  2911, over a quarter less area placed, and less than half the power.
+- **The clocks' trees are built here, and take a quarter to a sixth of
+  what they did.** They were OpenROAD's tree builder's (TritonCTS), with
+  the library's largest buffers, and took more than they served: 17 of
+  those buffers for the 112 flip-flops on the word clock of a frame's
+  maker and 49 for the 127 of 16-bit words, where it halves the
+  flip-flops until a buffer has fewer than eight; and on the
+  connection's word clock 23 of them, 2.3 mW of the block's 4.7, ten of
+  them in chains whose only work was to make the clock as late at the
+  flip-flops behind no gate, and behind the small gates, as it is behind
+  the large ones, at the word's rate. Given small buffers
+  it made deeper trees, and the row's path, which ends at a gate, grew
+  by a tenth of a nanosecond. The trees are now as said above: the
+  library's `buf_2` at the registers and `buf_4` above, eight loads to
+  each, which is the most the library lets a cell drive, and nothing
+  to bring one net level with another. The word clock of a frame's maker
+  has 16, 18 and 23 buffers for its 112, 127 and 158 flip-flops. An
+  end's clocks' cells take 2.1, 1.6 and 1.3 mW where they took 9.1, 9.1
+  and 6.3 (the finder's inverters among them). The word's paths are
+  within 0.05 ns of what they were at 1.2 V and 25 C and within 0.11 at
+  1.08 V and 125 C; the frame's, which have 65 ns, are 0.2 to 0.4 ns
+  longer.
 
-Against 0.29 to 0.29.2. The finder of frames is as it was written in
-0.29. The connection's block is as above since 0.29.2, and before that
-took 5.50, 3.76 and 2.88 mW; a frame's maker since 0.29.3, and before
-that 11.00, 6.03 and 3.69 mW. An end was 34.5, 22.8 and 17.3 mW in
-0.29.1 and 33.8, 22.4 and 17.1 in 0.29.2. What `pgrin frames` says of the blocks was put right in 0.29.1:
+Against 0.29 to 0.29.3. The blocks are as they were written: the finder
+of frames in 0.29, the connection's block in 0.29.2, a frame's maker in
+0.29.3. What is new in 0.29.4 is how `pgrin frames` puts them on the
+cells: the clocks' trees, and the finder's clock inverted once with its
+registers behind gates. An end was 34.5, 22.8 and 17.3 mW in 0.29.1,
+33.8, 22.4 and 17.1 in 0.29.2 and 23.7, 21.0 and 16.5 in 0.29.3, all
+with the trees as TritonCTS built them. What `pgrin frames` says of the
+blocks was put right in 0.29.1:
 0.29 gave 6.45, 3.86 and 4.03 mW for them with words of 8 bits, 24.6 mW
 an end, and that was wrong three ways, which the runs at 16 and 32 bits
 showed (the flip-flops of a frame's maker came to 4.55, 4.06 and 3.19 mW
@@ -975,20 +1005,25 @@ for a clock at a half, a quarter and an eighth of a gigahertz).
   library's table says: 5.3 uW at a quarter of a gigahertz, where it was
   13.2.
 - And the trees themselves take power, which was not counted: 1.0 to
-  3.9 mW in a frame's maker, a third of what it takes.
+  3.9 mW in a frame's maker as they were built then, a third of what it
+  took.
 
-What it is not. One connection was measured, at three words. The trees
-are TritonCTS's with the library's four largest buffers, not tuned, and a
-frame's maker behind a serializer that shifts gets the bit clock and two
-gates, one that lets a word's edge through and one a frame's: its trees
-start at those gates (a tree from the port was eleven buffers at 4 GHz,
-7.7 mW, to bring the clock to one gate and one flip-flop), and the one
-flip-flop left on the bit clock (`soon`) is 0.4 to 0.7 ns ahead of the
-rest. Nothing is routed, and there
+What it is not. One connection was measured, at three words. The clocks'
+trees are not balanced: every load of a clock net is behind as many
+buffers as the rest of that net, but the registers behind a gate get
+their clock later than those behind none, by up to 0.4 ns in a frame's
+maker, 0.5 in its finder and in the connection's receiving half and 0.6
+in its sending half at 1.2 V and 25 C, and by 0.6, 0.7, 0.8 and 1.0 at
+1.08 V and 125 C. The paths are timed with the clocks as they come, and
+none is left too short. A frame's maker behind a serializer that shifts gets
+the bit clock and two gates, one that lets a word's edge through and
+one a frame's: the bit clock goes to those and to one flip-flop (`soon`)
+with no buffer (a tree from the port was eleven buffers at 4 GHz,
+7.7 mW, to bring the clock to three cells), and that flip-flop is the
+one ahead of the rest. Nothing is routed, and there
 is no scan. The finder of frames is given the lane's sample clock, of
 which one edge a block does anything: it is timed and weighed as that
-clock gated to the blocks, and the gate is not in it (the library has none
-for the falling edge it takes). The connection's two halves read each
+clock gated to the blocks, and that gate is not in it. The connection's two halves read each
 other's registers as they are: an implementation whose two clocks are not
 one has to bring those across. And the rows kept are flip-flops: a memory
 would be smaller. The least time a clock could be given is what the tools
@@ -4029,9 +4064,9 @@ which `pgrin twin` puts in the `twins` directory).
   is from a rule and not from the engine's figures for the lanes, and
   nothing turns a receiver's currents down. The frames' logic has been
   through synthesis and placement for one connection at three words, where
-  it takes from a seventh less than the lane to nearly a quarter more
+  it takes from a half of what the lane does to three quarters
   ("The frames' logic as hardware"): the plans do not count it, it is not
-  routed, its clocks' trees are not tuned, words of 8 bits miss their
+  routed, its clocks' trees are not balanced, words of 8 bits miss their
   clock at the slow corner (words of 16 and 32 meet it at both), and the
   connection's two halves' clocks are not brought to one. An end has no way to say it has nothing to send,
   and a frame is two blocks or more: a connection of single blocks does

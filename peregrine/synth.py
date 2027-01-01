@@ -7,16 +7,18 @@ The three blocks of a generated IP that make, find and keep its frames
 (<name>_ftx, <name>_frx, <name>_conn: emit/frames.py) are written as
 hardware.  Here they are
 
-  synthesised   yosys: flattened, the registers that are written only now and
-                then put behind clock gates (the library's sg13g2_lgcp_1),
-                mapped to the cells with abc, a buffer on every output that
-                is one net with another
+  synthesised   yosys: flattened, the registers that take a clock's falling
+                edge given its rising edge through one inverter (the
+                library's flip-flops take the rising edge), the registers
+                that are written only now and then put behind clock gates
+                (the library's sg13g2_lgcp_1), mapped to the cells with abc,
+                a buffer on every output that is one net with another
   placed        OpenROAD: placed at 40% of the rows, the long and heavy nets
                 buffered, the paths that are too slow repaired, the clocks'
-                trees built (from each clock's port, and from each clock gate
-                to the registers behind it), and timed with the clocks as the
-                trees bring them and wires estimated from where the cells
-                are.  No routing
+                trees built (on each clock's port's net, and on each net a
+                clock gate or an inverter drives), and timed with the clocks
+                as the trees bring them and wires estimated from where the
+                cells are.  No routing
   run           Icarus Verilog: the netlists in the IP's own frames'
                 testbench, in place of the blocks as written, with the PDK's
                 models of the cells
@@ -36,6 +38,18 @@ nanoseconds, and OpenROAD's power then goes by those: more energy for each
 edge, and no more edges than such slopes have room for.  Without the trees
 the power of the registers did not follow their clock at all.
 
+And they are built here, not by OpenROAD's tree builder (TritonCTS).  That
+one halves a net of a hundred or two registers until a buffer has fewer than
+eight of them, which leaves it four as often as seven, and puts more buffers
+above those; it makes the clock as late at the registers behind no gate as
+behind one, with chains of buffers that run at the clock's own rate; and it
+does all of it with the buffer it is told is the root's.  With the library's
+largest, as it was used here at first, the clocks' cells took more than the
+flip-flops they served; with small ones its trees were deeper, and the paths
+that end at a clock gate longer.  A tree here is the library's small
+buffers, eight loads to each (the most the library lets a cell drive), the
+loads that lie together together: see _trees().
+
 Every tool is run under a limit on its memory: a block that is not written as
 hardware takes yosys to tens of gigabytes.
 """
@@ -53,8 +67,8 @@ BLOCKS = ("ftx", "frx", "conn")
 CORNERS = ("typ_1p20V_25C", "slow_1p08V_125C")
 GATE = "sg13g2_lgcp_1"
 LIMIT = 10 * 2 ** 30                # bytes of address space a tool may have
-TREE = ("sg13g2_buf_16", "sg13g2_buf_8", "sg13g2_buf_4", "sg13g2_buf_2")   # a clock tree's cells, the root's first
-FEW = 4                             # loads a clock net may have and get no tree
+FAN = 8                             # loads a clock net or a buffer of its tree has at most: the library's limit for a cell
+TREE = ("sg13g2_buf_2", "sg13g2_buf_4")   # a clock tree's cells: those at the registers, and those above them
 # the layers' resistance and capacitance: the values OpenROAD's own test data has for this PDK
 _RC = """set_layer_rc -layer Metal1 -capacitance 3.49E-05 -resistance 0.135e-03
 set_layer_rc -layer Metal2 -capacitance 1.81E-05 -resistance 0.103e-03
@@ -127,30 +141,100 @@ def _ports(block, spec):
     return ("bclk",) if block == "frx" else ("soon", "clk")
 
 
+# A clock net's tree.  @FAN@, @LEAF@, @ABOVE@, @GATE@ and @PORTS@ are filled in by _trees().
+_TREE = r"""proc tree_at {pin} {
+  set box [[sta::sta_to_db_inst [$pin instance]] getBBox]
+  return [list [expr {([$box xMin] + [$box xMax]) / 2.0}] [expr {([$box yMin] + [$box yMax]) / 2.0}] $pin]
+}
+# pins, each as {x y pin}, in n groups: cut across the longer side of where they lie, each side with
+# its share of the groups and as many pins as that share is of them all
+proc tree_split {pins n} {
+  if {$n <= 1} { return [list $pins] }
+  set xs [lsort -real [lmap e $pins {lindex $e 0}]]
+  set ys [lsort -real [lmap e $pins {lindex $e 1}]]
+  set side [expr {([lindex $xs end] - [lindex $xs 0]) >= ([lindex $ys end] - [lindex $ys 0]) ? 0 : 1}]
+  set pins [lsort -real -index $side $pins]
+  set na [expr {($n + 1) / 2}]
+  set cut [expr {int(ceil(double([llength $pins]) * $na / $n))}]
+  return [concat [tree_split [lrange $pins 0 [expr {$cut - 1}]] $na] \
+                 [tree_split [lrange $pins $cut end] [expr {$n - $na}]]]
+}
+# one level: a buffer for every @FAN@ of the pins or fewer, in the middle of them.  Returns the buffers' inputs
+proc tree_level {net pins cell name} {
+  set at {}
+  foreach p $pins { lappend at [tree_at $p] }
+  set new {}
+  set i 0
+  foreach g [tree_split $at [expr {([llength $pins] + @FAN@ - 1) / @FAN@}]] {
+    set x 0.0
+    set y 0.0
+    foreach e $g { set x [expr {$x + [lindex $e 0]}]; set y [expr {$y + [lindex $e 1]}] }
+    set x [ord::dbu_to_microns [expr {int($x / [llength $g])}]]
+    set y [ord::dbu_to_microns [expr {int($y / [llength $g])}]]
+    set b [insert_buffer -buffer_cell [get_lib_cells $cell] -net $net -load_pins [lmap e $g {lindex $e 2}] \
+             -location [list $x $y] -buffer_name "clktree_${name}_${i}_" -net_name "clknet_${name}_${i}_"]
+    lappend new [get_pins [get_full_name $b]/A]
+    incr i
+  }
+  return $new
+}
+proc tree_build {net name} {
+  set pins [get_pins -of_objects $net -filter "direction == input"]
+  set loads [llength $pins]
+  set made 0
+  for {set level 0} {[llength $pins] > @FAN@} {incr level} {
+    set pins [tree_level $net $pins [expr {$level ? "@ABOVE@" : "@LEAF@"}] "${name}_$level"]
+    incr made [llength $pins]
+  }
+  puts "TREE [get_full_name $net]: $loads loads, $made buffers"
+  return $made
+}
+# a clock's nets: the one given, and those that the clock gates, inverters and buffers on it drive
+proc tree_nets {net} {
+  set out [list $net]
+  foreach p [get_pins -of_objects $net -filter "direction == input"] {
+    set c [$p instance]
+    set ref [get_property $c ref_name]
+    if {$ref ne "@GATE@" && ![string match "sg13g2_inv_*" $ref] && ![string match "sg13g2_buf_*" $ref]} { continue }
+    foreach o [get_pins -of_objects $c -filter "direction == output"] {
+      set n [get_nets -quiet -of_objects $o]
+      if {[llength $n]} { set out [concat $out [tree_nets $n]] }
+    }
+  }
+  return $out
+}
+set nets {}
+foreach port {@PORTS@} { set nets [concat $nets [tree_nets [get_nets $port]]] }
+set made 0
+set i 0
+foreach net $nets {
+  incr made [tree_build $net "t$i"]
+  incr i
+}
+puts "TREES $made"
+"""
+
+
 def _trees(block, spec):
-    """The Tcl that builds a block's clock trees.  Where every clock's port
-    has registers of its own, OpenROAD finds the nets itself and brings the
-    clock to those registers and to the ones behind the gates at one time.
-    Where a port has only a gate or a few cells on it (a frame's maker
-    behind a serializer that shifts: the bit clock, and one gate that lets a
-    word's edge through), nothing is put on that net and the trees start at
-    the gates' outputs: a tree from the port would be buffers at the bit
-    rate that bring the clock to one cell."""
-    return ("proc tree_roots {net} {\n"
-            "  set loads [get_pins -of_objects $net -filter \"direction == input\"]\n"
-            "  set out {}\n  if {[llength $loads] > %d} { lappend out [get_full_name $net] }\n"
-            "  foreach p $loads {\n    set c [$p instance]\n"
-            "    if {[string match \"sg13g2_*df*\" [get_property $c ref_name]]} { continue }\n"
-            "    foreach o [get_pins -of_objects $c -filter \"direction == output\"] {\n"
-            "      set n [get_nets -quiet -of_objects $o]\n"
-            "      if {[llength $n]} { set out [concat $out [tree_roots $n]] }\n    }\n  }\n  return $out\n}\n"
-            "set roots {}\nset whole 1\nforeach port {%s} {\n  set r [tree_roots [get_nets $port]]\n"
-            "  if {[lindex $r 0] ne $port} { set whole 0 }\n  set roots [concat $roots $r]\n}\n"
-            "puts \"TREES whole $whole roots $roots\"\n"
-            "if {$whole} {\n  clock_tree_synthesis -root_buf %s -buf_list {%s} -sink_clustering_enable\n"
-            "} elseif {[llength $roots]} {\n"
-            "  clock_tree_synthesis -clk_nets $roots -root_buf %s -buf_list {%s} -sink_clustering_enable\n}\n"
-            % (FEW, " ".join(_ports(block, spec)), TREE[0], " ".join(TREE), TREE[0], " ".join(TREE)))
+    """The Tcl that builds a block's clock trees.  A clock's nets are its
+    port's and those that the clock gates, inverters and buffers on it
+    drive.  Each that has more than FAN loads is given buffers, FAN loads to
+    a buffer at most and the loads that lie together together, level upon
+    level until what drives the net has FAN or fewer: every load of a net is
+    then behind as many buffers as any other of it.  A net with FAN loads or
+    fewer is left as it is (a frame's maker behind a serializer that
+    shifts: the bit clock goes to two gates and one register, and buffers
+    there would run at the bit rate to bring the clock to three cells).
+
+    Nothing brings the registers behind a gate level with those behind
+    none: the paths between them are timed with the clocks as they come, and
+    a path that is then too short is lengthened where the data goes, which
+    switches less than a clock does."""
+    t = _TREE
+    for k, v in (("FAN", str(FAN)), ("LEAF", TREE[0]), ("ABOVE", TREE[1]), ("GATE", GATE),
+                 ("PORTS", " ".join(_ports(block, spec)))):
+        t = t.replace("@%s@" % k, v)
+    return t
 
 
 def power_lib(lib, path):
@@ -250,7 +334,12 @@ def synthesize(ipdir, work, params=None, pdk_root=None, gate=True):
         target = dict(ftx=c["word"], frx=c["block"], conn=2.0 * c["word"])[b]
         set_ = ("chparam %s %s\n" % (" ".join("-set %s %d" % kv for kv in sorted(params.items())), top)
                 if params and b == "conn" else "")
-        script = ("read_verilog -lib bb.v\nread_verilog %s\n%shierarchy -top %s\nsynth -top %s -flatten\n%s"
+        script = ("read_verilog -lib bb.v\nread_verilog %s\n%shierarchy -top %s\nsynth -top %s -flatten\n"
+                  # the library's flip-flops take a clock's rising edge.  Registers written on the falling
+                  # one are made registers of the rising edge of the clock inverted, and the inverters
+                  # one (dfflibmap would give every register its own); they can then go behind the gates
+                  "dfflegalize -cell $_DFF_P_ 01 -cell $_DFFE_P?_ 01 -cell $_DFF_P??_ 01 -cell $_DFFE_P???_ 01\n"
+                  "opt_merge\nopt_clean\n%s"
                   "dfflibmap -liberty %s\nabc -D %d -liberty %s\nopt_clean -purge\n"
                   "hilomap -singleton -hicell sg13g2_tiehi L_HI -locell sg13g2_tielo L_LO\n"
                   # an output that is one net with another gets a cell of its own: OpenROAD writes
@@ -277,19 +366,19 @@ def synthesize(ipdir, work, params=None, pdk_root=None, gate=True):
     return out
 
 
-def place(ipdir, work, corner=CORNERS[0], pdk_root=None):
+def place(ipdir, work, corner=CORNERS[0], pdk_root=None, blocks=None):
     """Place and buffer the synthesised blocks in `work` at a corner, build
     their clocks' trees, and time them.  Returns {block: dict(area: um^2 of
     cells, buffers, tree: cells of the clocks' trees, slack: {clock: ns},
     hold: {clock: ns of slack}, period: {clock: ns}, path: {clock: ns, the
-    least its period may be}, netlist, db)}."""
+    least its period may be}, netlist, db)} for the blocks asked for."""
     work = os.path.abspath(work)
     name, spec = load(ipdir)
     openroad = _tool("openroad", "OPENROAD")
     base, lib = _lib(pdk_root, corner)
     c = clocks(spec)
     out = {}
-    for b in BLOCKS:
+    for b in blocks or BLOCKS:
         top = "%s_%s" % (name, b)
         tcl = ("read_lef %s/lef/sg13g2_tech.lef\nread_lef %s/lef/sg13g2_stdcell.lef\nread_liberty %s\n"
                "read_verilog %s.syn.v\nlink_design %s\n%s%s"
@@ -322,8 +411,7 @@ def place(ipdir, work, corner=CORNERS[0], pdk_root=None):
                       conn=dict(frame=c["frame"], word=c["word"]))[b]
         out[b] = dict(area=float(re.search(r"Design area (\S+) um\^2", said).group(1)),
                       buffers=sum(int(n) for n in re.findall(r"Inserted (\d+) buffers", said)),
-                      tree=sum(int(n) for t in re.findall(r"Created (\d+) clock buffers|Dummy loads inserted (\d+)",
-                                                          said) for n in t if n),
+                      tree=int(re.search(r"^TREES (\d+)$", said, re.M).group(1)),
                       slack=slack, hold=hold, period=period, path={g: period[g] - slack[g] for g in slack},
                       netlist=os.path.join(work, "%s.placed_%s.v" % (b, corner)),
                       db=os.path.join(work, "%s.%s.odb" % (b, corner)))

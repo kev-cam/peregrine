@@ -3,11 +3,15 @@
 # Noncommercial use is free; commercial use needs a license -- see COMMERCIAL.md.
 """The frames' logic synthesised onto the IHP SG13G2 cells (yosys), and its
 netlists run in the frames' testbench beside the blocks as written (Icarus
-Verilog).  Placing them and weighing them (OpenROAD) takes minutes and is not
-done here: `pgrin frames` does it."""
+Verilog).  A frame's maker and its finder are placed and given their clocks'
+trees where there is an OpenROAD; placing all of it at both corners and
+weighing it takes minutes and is not done here: `pgrin frames` does it."""
 
 import os
+import random
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -50,20 +54,78 @@ class TestTheClocks(unittest.TestCase):
         self.assertIn("set_clock_groups -asynchronous", conn)
 
 
+def _clock_nets(text, ports):
+    """Of a netlist: ({clock net: its loads as (cell's type, instance, pin)}, {instance: type} of the
+    flip-flops a clock does not come to).  A clock's nets are its port's and those the clock gates,
+    inverters and buffers on them drive."""
+    cells = {}
+    for m in re.finditer(r"^\s*(sg13g2_\w+)\s+(\S+)\s*\((.*?)\);", text, re.M | re.S):
+        cells[m.group(2)] = (m.group(1), dict(re.findall(r"\.(\w+)\(\s*\\?([^\s)]+)\s*\)", m.group(3))))
+    loads = {}
+    for inst, (ref, pins) in cells.items():
+        for pin, net in pins.items():
+            if pin not in ("X", "Y", "Q", "Q_N", "GCLK"):
+                loads.setdefault(net, []).append((ref, inst, pin))
+    nets, todo = {}, list(ports)
+    while todo:
+        net = todo.pop()
+        nets[net] = loads.get(net, [])
+        for ref, inst, pin in nets[net]:
+            if ref == synth.GATE or ref.startswith(("sg13g2_inv_", "sg13g2_buf_")):
+                todo += [n for p, n in cells[inst][1].items() if p in ("X", "Y", "GCLK")]
+    left = {inst: ref for inst, (ref, pins) in cells.items() if "df" in ref and pins["CLK"] not in nets}
+    return nets, left
+
+
 class TestTheTrees(unittest.TestCase):
-    def test_where_the_trees_start(self):
-        spec = dict(rate=4e9, word=8, repair=64, frame=4, ser="shift")
+    SPEC = dict(rate=4e9, word=8, repair=64, frame=4, ser="shift")
+
+    def test_what_a_tree_is(self):
+        spec = self.SPEC
         self.assertEqual(synth._ports("ftx", spec), ("clk",))
         self.assertEqual(synth._ports("ftx", dict(spec, ser="tree")), ("tclk",))
         self.assertEqual(synth._ports("frx", spec), ("bclk",))
         self.assertEqual(synth._ports("conn", spec), ("soon", "clk"))
         tcl = synth._trees("conn", spec)
         self.assertIn("foreach port {soon clk}", tcl)
-        # a net with only a few loads gets no tree: the trees start at the gates it goes to
-        self.assertIn("[llength $loads] > %d" % synth.FEW, tcl)
-        self.assertIn("clock_tree_synthesis -clk_nets $roots -root_buf sg13g2_buf_16", tcl)
-        self.assertIn("if {$whole} {\n  clock_tree_synthesis -root_buf sg13g2_buf_16", tcl)
+        # the library lets a cell drive eight: a net with no more loads gets no buffers, and no buffer more
+        self.assertEqual(synth.FAN, 8)
+        self.assertIn("{[llength $pins] > 8}", tcl)
+        self.assertIn("[expr {([llength $pins] + 8 - 1) / 8}]", tcl)
+        # small buffers at the registers, the next size above them
+        self.assertIn('[expr {$level ? "sg13g2_buf_4" : "sg13g2_buf_2"}]', tcl)
+        # a clock goes on through its gates, and through inverters and buffers
+        self.assertIn('$ref ne "sg13g2_lgcp_1" && ![string match "sg13g2_inv_*" $ref]', tcl)
+        self.assertNotIn("clock_tree_synthesis", tcl)           # (not OpenROAD's own builder)
+        self.assertNotIn("@", tcl)
         self.assertEqual(tcl.count("{"), tcl.count("}"))
+        self.assertEqual(tcl.count("["), tcl.count("]"))
+
+    @unittest.skipUnless(shutil.which("tclsh"), "no tclsh")
+    def test_the_loads_in_groups(self):
+        # the cut of a net's loads into groups, in a Tcl of its own: every load in one group, none
+        # over eight, none left nearly empty, and two groups on two sides of a line
+        tcl = synth._trees("ftx", self.SPEC)
+        proc = tcl[tcl.index("proc tree_split"):tcl.index("# one level")]
+        rnd = random.Random(7)
+        for n in (9, 16, 17, 64, 65, 112, 127, 207, 414, 458):
+            wide, high = rnd.choice(((500.0, 300.0), (200.0, 450.0)))
+            pts = [(rnd.uniform(0, wide), rnd.uniform(0, high), "p%d" % i) for i in range(n)]
+            want = (n + synth.FAN - 1) // synth.FAN
+            script = proc + "foreach g [tree_split {%s} %d] { puts [lmap e $g {lindex $e 2}] }\n" % (
+                " ".join("{%r %r %s}" % p for p in pts), want)
+            r = subprocess.run(["tclsh"], input=script, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               universal_newlines=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+            groups = [line.split() for line in r.stdout.splitlines()]
+            self.assertEqual(len(groups), want, n)
+            self.assertEqual(sorted(x for g in groups for x in g), sorted(p[2] for p in pts), n)
+            self.assertLessEqual(max(map(len, groups)), synth.FAN, n)
+            self.assertGreaterEqual(min(map(len, groups)), synth.FAN // 2 - 1, n)
+            if want == 2:
+                at = {p[2]: p for p in pts}
+                side = 0 if wide > high else 1
+                self.assertLess(max(at[x][side] for x in groups[0]), min(at[x][side] for x in groups[1]), n)
 
 
 LIB = """library (l) {
@@ -185,7 +247,17 @@ class TestSynthesised(unittest.TestCase):
         # its finder: 58 bits before, three blocks of the frame, the check, the last good frame's payload
         # and header, and counts
         self.assertEqual(frx["flops"], 58 + 3 * 64 + C + P + H + 21)
-        self.assertEqual(frx["gates"], 0)                       # (it takes the falling edge: the library has no gate for that)
+        # it takes the clock's falling edge, which the library has no flip-flop for and no gate: one
+        # inverter, and the good frame, the frame's blocks and what every block changes each behind a gate
+        self.assertGreaterEqual(frx["gates"], 3)
+        with open(frx["netlist"]) as f:
+            text = f.read()
+        self.assertEqual(len(re.findall(r"\(bclk\)", text)), 1)
+        self.assertEqual(len(re.findall(r"sg13g2_inv_\d+\s+\S+\s*\(\s*\.A\(bclk\)", text)), 1)
+        nets, left = _clock_nets(text, ["bclk"])
+        self.assertEqual(left, {})
+        behind = sorted(sum(1 for ref, _, _ in nets[n] if "df" in ref) for n in nets)
+        self.assertEqual(behind[-3:], [58 + C, 3 * 64, P + H])
         # the connection: six rows of two payloads kept, the three lanes' payloads out and a row in
         self.assertGreater(conn["flops"], 6 * 2 * P + 3 * P + 2 * P)
         self.assertLess(conn["flops"], 6 * 2 * P + 3 * P + 2 * P + 260)
@@ -210,6 +282,43 @@ class TestSynthesised(unittest.TestCase):
         gates = lines(synth.run(self.ip, os.path.join(self.tmp, "gl"), defines,
                                 {b: self.syn[b]["netlist"] for b in synth.BLOCKS}))
         self.assertEqual(gates, written)
+
+    @unittest.skipUnless(os.environ.get("OPENROAD") or shutil.which("openroad"), "no OpenROAD")
+    def test_the_clocks_trees(self):
+        # a frame's maker and its finder placed: no clock net with more loads than a cell may drive,
+        # every flip-flop on one, every load of a net behind as many buffers as the rest of it
+        blocks = ("ftx", "frx")
+        placed = synth.place(self.ip, os.path.join(self.tmp, "syn"), blocks=blocks)
+        self.assertEqual(sorted(placed), sorted(blocks))
+        for b in blocks:
+            with open(placed[b]["netlist"]) as f:
+                text = f.read()
+            nets, left = _clock_nets(text, synth._ports(b, synth.load(self.ip)[1]))
+            self.assertEqual(left, {}, b)
+            self.assertLessEqual(max(len(v) for v in nets.values()), synth.FAN, b)
+            tree = [inst for v in nets.values() for ref, inst, pin in v if inst.startswith("clktree_")]
+            self.assertEqual(len(tree), placed[b]["tree"], b)
+            flops = self.syn[b]["flops"]
+            self.assertGreaterEqual(len(tree), flops // synth.FAN, b)       # a buffer to eight registers,
+            self.assertLess(len(tree), flops // 5, b)                       # and a seventh as many above those
+            self.assertFalse([ref for v in nets.values() for ref, inst, pin in v if inst.startswith("clktree_")
+                              and ref not in synth.TREE], b)
+            # a buffer's loads are registers and gates, or buffers, not both
+            for net, v in nets.items():
+                kinds = {inst.startswith("clktree_") for ref, inst, pin in v}
+                self.assertLessEqual(len(kinds), 1, (b, net))
+            for g in placed[b]["path"]:
+                self.assertLess(placed[b]["path"][g], placed[b]["period"][g], (b, g))
+                self.assertGreaterEqual(placed[b]["hold"][g], 0.0, (b, g))
+        # and they do what the blocks do
+        defines = dict(ROWS=40, ERR=42950, **self.params)
+
+        def lines(text):
+            return [x for x in text.splitlines() if x.startswith("PGRIN")]
+        written = lines(synth.run(self.ip, os.path.join(self.tmp, "rtl2"), defines))
+        self.assertIn("PGRIN PASS", written)
+        self.assertEqual(lines(synth.run(self.ip, os.path.join(self.tmp, "pl"), defines,
+                                         {b: placed[b]["netlist"] for b in blocks})), written)
 
 
 if __name__ == "__main__":
